@@ -9,7 +9,8 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [package.metadata.dos]
-dx = ["files", "editor", "settings", "sysmon", "oobe"]
+dx = ["files", "editor", "settings", "sysmon", "oobe", "browse"]
+vendor_libs = ["dosjs"]
 
 [lib]
 crate-type = ["staticlib"]
@@ -25,6 +26,9 @@ dosfont = { path = "../lib/font" }
 dosapp = { path = "../lib/app" }
 dosid = { path = "../lib/identity" }
 dosaudio = { path = "../lib/audio" }
+dosnet = { path = "../lib/net" }
+doscrypt = { path = "../lib/crypto" }
+dosweb = { path = "../lib/web" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

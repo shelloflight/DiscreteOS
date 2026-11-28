@@ -40,7 +40,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "gpu", aliases: &["display"], usage: "gpu [modes [id] | display [id] | mode <w> <h> <hz> [id] | confirm [id] | revert [id] | vrr on|off [id] | hdr on|off [id] | scale <pct|auto> [id]]", description: "GPU adapters, Atomic KMS topology, refresh/mode, confirm/revert, VRR, HDR, and UI scale" },
     Builtin { name: "gui", aliases: &["awmi"], usage: "gui [demo | status | lock | theme dark|contrast | text 100-200 | motion on|off]", description: "start the desktop (D-AWMI), show its status, lock the screen, or change theme, text size and motion" },
     Builtin { name: "identity", aliases: &["id", "whoami"], usage: "identity [list | enroll <pass> | create <name> <display> [standard|operator] | switch <name> [pass] | policy [idle <sec>|sleep on|off|boot on|off]]", description: "user identities, TPM 2.0 credential sealing, and session lock policy" },
-    Builtin { name: "apps", aliases: &["app"], usage: "apps [list | launch <name> | stop <name> | perms <name> | grant <name> <perm> | revoke <name> <perm> | verify <path>]", description: "signed .dapp bundles, launching, and live revocable permissions" },
+    Builtin { name: "apps", aliases: &["app"], usage: "apps [list | launch <name> | stop <name> | perms <name> | grant <name> <perm> | revoke <name> <perm> | verify <path> | keep <path> [name] [prefix]]", description: "signed .dapp bundles, kept foreign apps, launching, and live revocable permissions" },
     Builtin { name: "install", aliases: &[], usage: "install [disks | parts <disk> | plan <disk> [dual|whole|wipe [--confirm]] | delete-part <disk> <index> --confirm | run <disk> [dual|whole|wipe [--confirm]]]", description: "dual-boot safe disk installer, whole-disk install, and partition management" },
     Builtin { name: "setup", aliases: &["oobe"], usage: "setup [status | skip | complete [lang] [keyboard] [timezone] [skip|dhcp]]", description: "first-boot setup status, skip, or complete configuration on an installed disk" },
     Builtin { name: "power", aliases: &[], usage: "power off | restart | sleep", description: "switch off, restart, or sleep after every service stopped cleanly" },
@@ -64,8 +64,8 @@ pub fn run(sh: &mut Shell, name: &str, args: &[String]) -> Option<Res> {
         "help" | "go" | "objects" | "log" => 1,
         "end" | "restart" | "wait" | "power" => 1,
         "ping" | "tls" | "gui" => 2,
-        "audio" | "apps" => 3,
-        "gpu" | "identity" | "install" | "setup" => 5,
+        "audio" => 3,
+        "gpu" | "identity" | "install" | "setup" | "apps" => 5,
         "net" => 6,
         "ssh" => 32,
         _ => 0,
@@ -1663,6 +1663,31 @@ fn apps_cmd(sh: &Shell, args: &[String]) -> Res {
             appmgr::install_check(admin()?, &abs)
                 .map_err(|e| format!("apps: {} rejected ({})", abs, sys::status(e)))?;
             sh.write(&show::ok_line(&format!("{} signature valid (Ed25519)", abs)));
+            Ok(Vec::new())
+        }
+        Some("keep") => {
+            let Some(path) = args.get(1) else {
+                return Err(String::from("apps: usage: apps keep <path> [name] [prefix]"));
+            };
+            let abs = normalize(&sh.place, path);
+            let leaf = abs.rsplit('/').next().unwrap_or("app");
+            let default_name: String = leaf
+                .split('.')
+                .next()
+                .unwrap_or("app")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .map(|c| c.to_ascii_lowercase())
+                .take(20)
+                .collect();
+            let name = args.get(2).map(String::as_str).unwrap_or(if default_name.is_empty() { "kept" } else { &default_name });
+            let prefix = args
+                .get(3)
+                .map(|p| normalize(&sh.place, p))
+                .unwrap_or_else(|| format!("/data/kept-{}", name));
+            appmgr::keep_foreign(admin()?, name, name, &abs, &prefix)
+                .map_err(|e| format!("apps: keep {} failed ({})", abs, sys::status(e)))?;
+            sh.write(&show::ok_line(&format!("kept {} as '{}' in launcher (prefix {})", abs, name, prefix)));
             Ok(Vec::new())
         }
         Some(other) => Err(format!("apps: unknown subcommand '{}'", other)),

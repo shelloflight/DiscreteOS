@@ -846,9 +846,11 @@ impl Mgr {
             "awmi.query",
             "terminal.view",
             "gpu.query",
+            "gpu.render",
             "audio.control",
             "audio.playback",
             "net.status",
+            "net.client",
             "net.control",
             "log.read",
             "clock.time",
@@ -913,6 +915,102 @@ impl Mgr {
         Ok(mine)
     }
 
+    /// Spawn kernel-verified `dcmpl.dx` on behalf of `appmgr` for a Kept foreign app.
+    /// `appmgr` never holds `vmex`; `init` attaches `TAG_VMEX` directly to `dcmpl.dx` along with
+    /// only the whitelisted endpoints permitted by `perms`.
+    fn spawn_foreign_for_appmgr(
+        &mut self,
+        app_name: &str,
+        argv: &str,
+        perms: u32,
+        in_hs: &[Handle],
+    ) -> Result<Handle, i64> {
+        let close_in = || {
+            for &h in in_hs {
+                if h != 0 {
+                    sys::handle_close(h);
+                }
+            }
+        };
+        let Some(dcmpl) = self.find_program("dcmpl.dx") else {
+            close_in();
+            return Err(fp::ERR_NOT_FOUND);
+        };
+        let vmex = libd::startup_handle(sys::TAG_VMEX);
+        if vmex == 0 {
+            close_in();
+            return Err(sys::ERR_ACCESS_DENIED);
+        }
+        let mut hs: Vec<SpawnHandle> = Vec::new();
+        let close_all = |hs: &[SpawnHandle]| {
+            for h in hs {
+                sys::handle_close(h.handle);
+            }
+        };
+        hs.push(SpawnHandle {
+            handle: in_hs[0],
+            rights: sys::RIGHT_READ | sys::RIGHT_MAP | sys::RIGHT_TRANSFER,
+            tag: tool::TAG_IMAGE,
+            reserved: 0,
+        });
+        if in_hs.len() >= 2 && in_hs[1] != 0 {
+            hs.push(SpawnHandle { handle: in_hs[1], rights: sys::RIGHT_READ, tag: fp::TAG_NS_NAMES, reserved: 0 });
+        }
+        for (idx, &dh) in in_hs.iter().skip(2).enumerate() {
+            if dh != 0 {
+                hs.push(SpawnHandle { handle: dh, rights: sys::RIGHTS_SAME, tag: fp::TAG_NS + idx as u32, reserved: 0 });
+            }
+        }
+        if let Ok(dv) = sys::handle_duplicate(vmex, sys::RIGHTS_SAME) {
+            hs.push(SpawnHandle { handle: dv, rights: sys::RIGHTS_SAME, tag: sys::TAG_VMEX, reserved: 0 });
+        }
+        let log = libd::startup_handle(sys::TAG_LOG);
+        if log != 0
+            && let Ok(dl) = sys::handle_duplicate(log, sys::RIGHTS_SAME)
+        {
+            hs.push(SpawnHandle { handle: dl, rights: sys::RIGHTS_SAME, tag: sys::TAG_LOG, reserved: 0 });
+        }
+        let mut ep_names = Vec::new();
+        let mut ep_k = 0u32;
+        let mut add_ep = |ep: &str| {
+            if let Ok(ch) = self.link_app(ep, app_name) {
+                ep_names.extend_from_slice(ep.as_bytes());
+                ep_names.push(0);
+                hs.push(SpawnHandle { handle: ch, rights: sys::RIGHTS_SAME, tag: svc::TAG_ENDPOINT + ep_k, reserved: 0 });
+                ep_k += 1;
+            }
+        };
+        if (perms & (1 << 0)) != 0 {
+            add_ep("awmi.window");
+        }
+        if (perms & (1 << 16)) != 0 {
+            add_ep("net.client");
+            add_ep("clock.time");
+        }
+        if (perms & (1 << 17)) != 0 {
+            add_ep("gpu.render");
+        }
+        if ep_k > 0
+            && let Ok(v) = sys::vmo_create(ep_names.len() as u64)
+        {
+            sys::vmo_write(v, 0, &ep_names);
+            hs.push(SpawnHandle { handle: v, rights: sys::RIGHT_READ, tag: svc::TAG_ENDPOINT_NAMES, reserved: 0 });
+        }
+        let limits = sys::Limits { memory: 256 << 20, handles: 512, threads: 32 };
+        let proc_h = sys::spawn(
+            libd::startup_handle(sys::TAG_PROC_SELF),
+            dcmpl,
+            app_name.as_bytes(),
+            argv.as_bytes(),
+            &hs,
+            &limits,
+        );
+        if proc_h.is_err() {
+            close_all(&hs);
+        }
+        proc_h
+    }
+
     /// Scoped manager requests from a verified `.dapp`:
     /// - `manager.services-ro`: only `MGR_LIST` and `MGR_OBJECTS` are permitted.
     /// - `manager.power-reboot`: only `MGR_POWER` with `POWER_REBOOT` is permitted (Setup/OOBE only).
@@ -971,15 +1069,63 @@ impl Mgr {
             if ch == 0 {
                 return;
             }
-            let n = match sys::channel_read(ch, &mut buf, 0) {
-                Ok(n) => n as usize,
+            let mut in_hs = [0 as Handle; 4];
+            let (n, nh) = match sys::channel_read_h(ch, &mut buf, &mut in_hs, 0) {
+                Ok((n, nh)) => (n, nh),
                 Err(sys::ERR_SHOULD_WAIT) => {
                     self.port.arm(ch, sys::READABLE | sys::PEER_CLOSED, (i as u64) << 8 | KEY_MGR);
                     return;
                 }
                 Err(_) => return,
             };
-            let Some(h) = Header::get(&buf[..n]) else { continue };
+            let close_in = |hs: &[Handle]| {
+                for &hnd in hs {
+                    if hnd != 0 {
+                        sys::handle_close(hnd);
+                    }
+                }
+            };
+            let Some(h) = Header::get(&buf[..n]) else {
+                close_in(&in_hs[..nh]);
+                continue;
+            };
+            if h.op == svc::MGR_SPAWN_FOREIGN {
+                let mut rep = [0u8; HEADER];
+                if !self.svcs[i].m.manage_apps || nh < 1 {
+                    close_in(&in_hs[..nh]);
+                    Header { txid: h.txid, op: h.op, status: sys::ERR_ACCESS_DENIED as i32, a: 0, b: 0 }.put(&mut rep);
+                    sys::channel_write(ch, &rep);
+                    continue;
+                }
+                let body = &buf[HEADER..n];
+                let res = match body.iter().position(|&b| b == 0) {
+                    Some(nul) => match (core::str::from_utf8(&body[..nul]), core::str::from_utf8(&body[nul + 1..])) {
+                        (Ok(app_name), Ok(argv)) if dman::valid_name(app_name) => {
+                            self.spawn_foreign_for_appmgr(app_name, argv, h.a as u32, &in_hs[..nh])
+                        }
+                        _ => {
+                            close_in(&in_hs[..nh]);
+                            Err(sys::ERR_INVALID_ARGS)
+                        }
+                    },
+                    None => {
+                        close_in(&in_hs[..nh]);
+                        Err(sys::ERR_INVALID_ARGS)
+                    }
+                };
+                match res {
+                    Ok(proc_h) => {
+                        Header { txid: h.txid, op: h.op, status: 0, a: 0, b: 0 }.put(&mut rep);
+                        sys::channel_write_h(ch, &rep, &[MsgHandle { handle: proc_h, rights: sys::RIGHTS_SAME }]);
+                    }
+                    Err(e) => {
+                        Header { txid: h.txid, op: h.op, status: e as i32, a: 0, b: 0 }.put(&mut rep);
+                        sys::channel_write(ch, &rep);
+                    }
+                }
+                continue;
+            }
+            close_in(&in_hs[..nh]);
             if h.op == svc::MGR_LINK {
                 let mut rep = [0u8; HEADER];
                 if !self.svcs[i].m.manage_apps {

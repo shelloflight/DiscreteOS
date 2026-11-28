@@ -40,7 +40,7 @@ pub const GIVE_FIRMWARE: u32 = 307;
 
 pub const TAG_ENDPOINT_NAMES: u32 = sys::TAG_USER + 0x1FF;
 pub const TAG_ENDPOINT: u32 = sys::TAG_USER + 0x200;
-pub const MAX_ENDPOINTS: usize = 16;
+pub const MAX_ENDPOINTS: usize = 24;
 
 /// The startup handle of the endpoint `name` (`service.endpoint`), or 0 if none was granted.
 pub fn endpoint(name: &[u8]) -> Handle {
@@ -76,3 +76,7 @@ pub const MGR_POWER: u32 = 314;
 /// `grants.manager = ["apps"]` (`appmgr`): request a fresh verified client channel to a safe
 /// service endpoint (`<service>.<endpoint>\0<verified_app_name>`). Reply carries the channel handle.
 pub const MGR_LINK: u32 = 315;
+/// `grants.manager = ["apps"]` (`appmgr`): ask `init` to spawn kernel-verified `dcmpl.dx` with
+/// `init`'s own VMEX handle (never exposed to `appmgr`) and the caller-supplied narrowed handles
+/// (image VMO + endpoints + namespace). Reply carries the child process handle.
+pub const MGR_SPAWN_FOREIGN: u32 = 316;

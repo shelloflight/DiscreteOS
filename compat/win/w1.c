@@ -9,8 +9,8 @@
  * image was loaded. Exit code 0 = all good.
  *
  * Variants (same file, /D): W1_FAULT writes to NULL after printing (the fault must be reported
- * like a native one); W1_BAD also imports USER32.dll!MessageBoxA (the loader must refuse it,
- * naming the DLL and function).
+ * like a native one); W1_BAD also imports USER32.dll!UnsupportedTestImport (the loader must refuse
+ * it, naming the DLL and function).
  */
 
 typedef void *HANDLE;
@@ -21,7 +21,7 @@ __declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD std_handle);
 __declspec(dllimport) BOOL __stdcall WriteFile(HANDLE h, const void *buf, DWORD len, DWORD *written, void *overlapped);
 __declspec(dllimport) __declspec(noreturn) void __stdcall ExitProcess(unsigned code);
 #ifdef W1_BAD
-__declspec(dllimport) int __stdcall MessageBoxA(HANDLE wnd, const char *text, const char *caption, unsigned type);
+__declspec(dllimport) int __stdcall UnsupportedTestImport(HANDLE wnd, const char *text, const char *caption, unsigned type);
 #endif
 
 #ifdef __clang__
@@ -72,7 +72,7 @@ void __stdcall w1_main(void)
     *(volatile int *)0 = 0x57;
 #endif
 #ifdef W1_BAD
-    MessageBoxA(0, hello, hello, 0);
+    UnsupportedTestImport(0, hello, hello, 0);
 #endif
     ExitProcess(code);
 }

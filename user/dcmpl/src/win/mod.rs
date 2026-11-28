@@ -19,6 +19,8 @@
 //!    entry point on its stack.
 
 pub mod crt;
+pub mod gfx;
+pub mod gui;
 pub mod k32;
 pub mod obj;
 pub mod seh;
@@ -91,6 +93,12 @@ pub const HMOD_NTDLL: u64 = 0x0D05_1002_0000;
 pub const HMOD_UCRTBASE: u64 = 0x0D05_1003_0000;
 pub const HMOD_VCRUNTIME140: u64 = 0x0D05_1004_0000;
 pub const HMOD_VCRUNTIME140_1: u64 = 0x0D05_1005_0000;
+pub const HMOD_USER32: u64 = 0x0D05_1006_0000;
+pub const HMOD_GDI32: u64 = 0x0D05_1007_0000;
+pub const HMOD_VULKAN1: u64 = 0x0D05_1008_0000;
+pub const HMOD_OPENGL32: u64 = 0x0D05_1009_0000;
+pub const HMOD_D3D11: u64 = 0x0D05_100A_0000;
+pub const HMOD_DXGI: u64 = 0x0D05_100B_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinDll {
@@ -100,6 +108,12 @@ pub enum BuiltinDll {
     UcrtBase,
     VcRuntime140,
     VcRuntime140_1,
+    User32,
+    Gdi32,
+    Vulkan1,
+    OpenGl32,
+    D3d11,
+    Dxgi,
 }
 
 impl BuiltinDll {
@@ -111,6 +125,12 @@ impl BuiltinDll {
             Self::UcrtBase => HMOD_UCRTBASE,
             Self::VcRuntime140 => HMOD_VCRUNTIME140,
             Self::VcRuntime140_1 => HMOD_VCRUNTIME140_1,
+            Self::User32 => HMOD_USER32,
+            Self::Gdi32 => HMOD_GDI32,
+            Self::Vulkan1 => HMOD_VULKAN1,
+            Self::OpenGl32 => HMOD_OPENGL32,
+            Self::D3d11 => HMOD_D3D11,
+            Self::Dxgi => HMOD_DXGI,
         }
     }
 
@@ -122,6 +142,12 @@ impl BuiltinDll {
             HMOD_UCRTBASE => Some(Self::UcrtBase),
             HMOD_VCRUNTIME140 => Some(Self::VcRuntime140),
             HMOD_VCRUNTIME140_1 => Some(Self::VcRuntime140_1),
+            HMOD_USER32 => Some(Self::User32),
+            HMOD_GDI32 => Some(Self::Gdi32),
+            HMOD_VULKAN1 => Some(Self::Vulkan1),
+            HMOD_OPENGL32 => Some(Self::OpenGl32),
+            HMOD_D3D11 => Some(Self::D3d11),
+            HMOD_DXGI => Some(Self::Dxgi),
             _ => None,
         }
     }
@@ -134,6 +160,12 @@ impl BuiltinDll {
             Self::UcrtBase => "C:\\Windows\\System32\\ucrtbase.dll",
             Self::VcRuntime140 => "C:\\Windows\\System32\\vcruntime140.dll",
             Self::VcRuntime140_1 => "C:\\Windows\\System32\\vcruntime140_1.dll",
+            Self::User32 => "C:\\Windows\\System32\\user32.dll",
+            Self::Gdi32 => "C:\\Windows\\System32\\gdi32.dll",
+            Self::Vulkan1 => "C:\\Windows\\System32\\vulkan-1.dll",
+            Self::OpenGl32 => "C:\\Windows\\System32\\opengl32.dll",
+            Self::D3d11 => "C:\\Windows\\System32\\d3d11.dll",
+            Self::Dxgi => "C:\\Windows\\System32\\dxgi.dll",
         }
     }
 
@@ -145,6 +177,12 @@ impl BuiltinDll {
             Self::UcrtBase => crt::lookup_ucrt(func),
             Self::VcRuntime140 => crt::lookup_vcruntime(func),
             Self::VcRuntime140_1 => crt::lookup_vcruntime_1(func).or_else(|| crt::lookup_vcruntime(func)),
+            Self::User32 => gui::lookup_user32(func),
+            Self::Gdi32 => gui::lookup_gdi32(func),
+            Self::Vulkan1 => gfx::lookup_vulkan(func),
+            Self::OpenGl32 => gfx::lookup_opengl32(func),
+            Self::D3d11 => gfx::lookup_d3d11(func),
+            Self::Dxgi => gfx::lookup_dxgi(func),
         }
     }
 }
@@ -186,6 +224,24 @@ pub fn builtin_for(raw: &[u8]) -> Option<BuiltinDll> {
     }
     if b == b"vcruntime140_1.dll" || b == b"vcruntime140_1d.dll" {
         return Some(BuiltinDll::VcRuntime140_1);
+    }
+    if b == b"user32.dll" {
+        return Some(BuiltinDll::User32);
+    }
+    if b == b"gdi32.dll" {
+        return Some(BuiltinDll::Gdi32);
+    }
+    if b == b"vulkan-1.dll" {
+        return Some(BuiltinDll::Vulkan1);
+    }
+    if b == b"opengl32.dll" {
+        return Some(BuiltinDll::OpenGl32);
+    }
+    if b == b"d3d11.dll" {
+        return Some(BuiltinDll::D3d11);
+    }
+    if b == b"dxgi.dll" {
+        return Some(BuiltinDll::Dxgi);
     }
     if b.starts_with(b"api-ms-win-core-") || b.starts_with(b"api-ms-win-security-") {
         return Some(BuiltinDll::KernelBase);

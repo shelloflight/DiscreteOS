@@ -6,11 +6,15 @@ confined by the application manager (`appmgr.dsvc`), and granted explicit, plain
 capability: it can only execute binaries whose Ed25519 signature the kernel verifies directly.
 
 **Code:** `user/lib/app` (`dosapp`: `no_std`, `#![forbid(unsafe_code)]`, `.dapp` v1 bundle codec,
-`DRES` resource pack codec, manifest parser, permission ledger), `user/appmgr/` (`appmgr.dsvc`),
-`user/init/services/appmgr.dman`, `user/lib/libd/src/appmgr.rs`,
-`user/lib/awmi/src/perm.rs` (compositor permission prompt), `user/apps/` (`files`, `editor`,
-`settings`, `sysmon`, manifests in `user/apps/manifests/`), `user/awmi/src/console.rs` (`terminal.dapp`).
-**Tests:** `app-host`, `apps-virtio`.
+`DRES` resource pack codec, manifest parser, permission ledger), `user/lib/web` (`dosweb`: `no_std`, `#![forbid(unsafe_code)]` URL parser, DEFLATE/GZIP/zlib
+decompressor, HTTP/1.1 Keep-Alive GET/POST + session cookie jar, mutable DOM tree, box/flex CSS
+cascade with custom properties, 2D box/flex/table layout engine, PNG/BMP/GIF/JPEG image decoders),
+`vendor/dosjs/` (freestanding C17 strict-W^X ES6+ JavaScript engine with step and memory budgets),
+`user/appmgr/` (`appmgr.dsvc`), `user/init/services/appmgr.dman`,
+`user/lib/libd/src/appmgr.rs`, `user/lib/awmi/src/perm.rs` (compositor permission prompt),
+`user/apps/` (`files`, `editor`, `browse`, `settings`, `sysmon`, `oobe`, manifests in
+`user/apps/manifests/`), `user/awmi/src/console.rs` (`terminal.dapp`).
+**Tests:** `app-host`, `web-host`, `apps-virtio`.
 
 ## `.dapp` v1 bundle format
 
@@ -73,6 +77,8 @@ threads = 16
 | `audio:playback` | `audio.playback` | `AUDIO_PLAYBACK` |
 | `net:status` | `net.status` | `NET_STATUS` (`NET_CLIENT`) |
 | `net:control` | `net.control` | `NET_CONTROL` |
+| `net:client` | `net.client` (outbound TCP/DNS connections) | `NET_CLIENT` |
+| `gpu:render` | `gpu.render` (isolated GEM BOs, GPU-VM, Vulkan queues) | `DISPLAY_QUERY` |
 | `system:query` | `log.read`, `clock.time`, read-only `manager` (`MGR_LIST`/`MGR_OBJECTS`) | `SYSTEM_QUERY` |
 | `identity:query` | `identity.query` | *(always allowed)* |
 | `identity:admin` | `identity.admin` | `IDENTITY_ADMIN` |
@@ -102,14 +108,15 @@ threads = 16
 
 ## Core native apps (`sys:/apps/*.dapp`)
 
-All six shipped desktop applications are signed `.dapp` bundles built from in-tree `dosui` /
+All seven shipped desktop applications are signed `.dapp` bundles built from in-tree `dosui` /
 D-AWMI code and registered with the compositor launcher and dock via `awmi.launcher`:
 
 | Bundle | Title | Pinned / Autostart | Role & capabilities |
 |---|---|---|---|
 | `terminal.dapp` | **Terminal** | pinned, autostart | Graphical terminal (`console.dx`) attached to `terminal.view`; shares session history and scrollback with the text console. |
-| `files.dapp` | **Files** | pinned | File Manager (`files.dx`): browse `/home` (and `/data` for Operator) with double-click / Enter directory navigation, parent navigation, folder summary & scrollable file preview inspector, create folder/file, delete (requires `files:write`), live namespace indicator. |
+| `files.dapp` | **Files** | pinned | File Manager (`files.dx`): browse `/home` (and `/data` for Operator) with double-click / Enter directory navigation, parent navigation, folder summary & scrollable file preview inspector, create folder/file, delete (requires `files:write`), live namespace indicator, and direct double-click **Run App** / **Keep in Launcher** support for Windows (`MZ`) and Linux (`\x7FELF`) executables via D-CMPL (`OP_RUN_FOREIGN` / `OP_KEEP_FOREIGN`). |
 | `editor.dapp` | **Text Editor** | pinned | Multiline monospace text editor (`editor.dx`, `dosui::textarea`): open/edit files in `/home`, save with `Ctrl+S` (prompts for `files:write` via compositor prompt; runs read-only if denied), unsaved indicator. |
+| `browse.dapp` | **Browser** | pinned | Native zero-`vmex` HTTPS/HTTP web browser and streaming file downloader (`browse.dx`, `dosweb` DOM/CSS/2D layout engine + sandboxed strict-W^X `vendor/dosjs` ES6+ JavaScript engine): uses a persistent HTTP/1.1 Keep-Alive + TLS 1.3 connection pool (ChaCha20-Poly1305 preferred, post-quantum `X25519MLKEM768`, shared `/sys/certs/roots.der`, 0 ms socket liveness probe and instant fresh-connection failover on stale pooled sockets, 1.8 s sub-resource budget), clean minimal 2-row tab + address-bar chrome over `dosawmi::Canvas` + `dosfont`, multi-tab browsing, search engine switcher (DuckDuckGo / Brave / Wikipedia), centered proportional page & table layout, session cookies, external + inline CSS, interactive JS DOM/events/timers/`fetch()`, inline PNG/JPEG/BMP/GIF images, GET/POST forms, and streaming downloads to `/home/Downloads` (fallback `/data/Downloads`) with SHA-256 verification and one-click **Run** / **Keep as App**. |
 | `settings.dapp` | **Settings** | pinned | 6-tab system settings (`settings.dx`): **Display** (output selector, mode/Hz switching, VRR, HDR10, per-output scale via `awmi.admin` `OP_SET_DISPLAY`), **Appearance** (Dark Slate / High Contrast theme, 100–200% text scale, reduce motion), **Audio** (output selection, volume, mute/unmute, microphone gate; persisted in `/home/.dos/audio.toml`), **Network** (link/IP/DNS status, DHCP/static IPv4 & DNS editing; persisted in `/home/.dos/network.toml`), **Identity & Lock** (active identity, lock now, enroll passphrase, create non-root identity, idle timeout & lock-on-sleep/boot policy; persisted in `/home/.dos/identities.toml`), **Apps & Permissions** (list bundles, pin/unpin on taskbar, live grant/revoke permission toggles). |
 | `sysmon.dapp` | **System Monitor** | launcher | 4-tab live monitor (`sysmon.dx`): **Overview** (system summary & memory/handle/thread totals), **Services** (live service table + read-only kernel handle inspector via `MGR_OBJECTS`), **Apps** (installed `.dapp` bundles, verified status, running counts, granted permissions), **System Log** (live `log.read` viewer with level filter). |
 | `oobe.dapp` | **Install D-OS** | pinned & auto-launched (live media only; hidden once installed) | Unified Installer & First-Boot Setup (`oobe.dx`, `storage:admin` + reboot-only `manager.power-reboot`): auto-launches on live media (with a *Try Live Desktop* dismiss option) and walks through disk installation (Dual Boot / Whole Disk / confirmed Wipe & Repartition with partition management), live-applied Language & Keyboard layout (`en-US`/`en-GB`/`de-DE`/`fr-FR`/`es-ES` and `us`/`uk`/`de`/`fr`/`es` with interactive test field), Timezone (live clock offset), optional Network setup, optional non-root Account creation, and *Unplug USB & Reboot* (`OP_COMMIT_OOBE` writes all choices directly onto the installed `home` volume and enables boot login). Completely hidden from the dock, launcher, and app list once setup completes on an installed disk. |
@@ -131,6 +138,8 @@ appmgr = ["admin"]   # launch/stop apps, grant/revoke permissions, verify bundle
 | `OP_INSTALL_CHECK` (1204) | admin | verify a `.dapp` file path (outer `KIND_APP` + TOC hashes + manifest + inner `KIND_PROGRAM`) |
 | `OP_PERMS` (1205) | query, admin | fetch current permission bitmasks for one app |
 | `OP_RUNNING` (1206) | query, admin | count running instances of an app |
+| `OP_KEEP_FOREIGN` (1208) | admin | validate a Windows (`MZ`) or Linux (`\x7FELF`) binary, record its SHA-256 hash and generated `.dman` permissions in `/home/.dos/kept.toml` (fallback `/data/apps/kept.toml`), and register it in `awmi.launcher`; launched via `init` `MGR_SPAWN_FOREIGN` (316) so `appmgr.dsvc` never holds `vmex` |
+| `OP_RUN_FOREIGN` (1209) | admin | validate and directly launch a Windows (`MZ`) or Linux (`\x7FELF`) binary from **Files** or **Browser** via `init` `MGR_SPAWN_FOREIGN` (316) without granting `vmex` to the caller or `appmgr.dsvc` |
 
 ## Trade-offs
 
@@ -148,9 +157,15 @@ appmgr = ["admin"]   # launch/stop apps, grant/revoke permissions, verify bundle
 - `app-host`: `dosapp` unit tests (deterministic `.dapp` build/parse/verify, tampered payload /
   bad padding / bad signature / unsorted TOC / path traversal rejection, `DRES` pack round-trip,
   `.dman` app manifest parsing & refusal, per-identity permission ledger & capability intersection).
-- `apps-virtio` (QEMU with `virtio-gpu-pci`): verifies all 5 signed `.dapp` bundles load from
-  `sys:/apps/`; proves tampered and unsigned `.dapp` fixtures are refused by kernel `vmo_verify`;
-  proves `appmgr` holds zero `vmex` handles; exercises compositor permission prompt flow,
-  launches all 5 core apps (`terminal`, `files`, `editor`, `settings`, `sysmon`), verifies
-  `sysmon` read-only handle inspection and `settings` live display/theme control, and proves live
-  permission revocation kills a running app instance and omits the revoked handle on relaunch.
+- `web-host`: `dosweb` unit tests (URL parsing/resolution and path-traversal filename sanitization,
+  DEFLATE/GZIP decompression with decompression-bomb output caps, HTTP/1.1 Keep-Alive framing and
+  chunked trailer decoding, mutable DOM + CSS flexbox/custom-properties + 2D layout engine) plus
+  `vendor/dosjs` host C test suite (ES6+ closures, classes, arrays, JSON, DOM bridge, event
+  bubbling, timers, and infinite-loop step-budget termination).
+- `apps-virtio` (QEMU with `virtio-gpu-pci`): verifies all 7 signed `.dapp` bundles (including
+  `browse.dapp`) load from `sys:/apps/`; proves tampered and unsigned `.dapp` fixtures are refused
+  by kernel `vmo_verify`; proves `appmgr` holds zero `vmex` handles; exercises compositor
+  permission prompt flow, launches core apps (`terminal`, `files`, `editor`, `settings`, `sysmon`),
+  verifies `sysmon` read-only handle inspection and `settings` live display/theme control, and
+  proves live permission revocation kills a running app instance and omits the revoked handle on
+  relaunch.

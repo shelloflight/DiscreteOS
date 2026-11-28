@@ -3,7 +3,7 @@
 
 use libd::net;
 use libd::proto::{self, HEADER, Header};
-use libd::ring::{Cqe, IoRing};
+use libd::ring::{Cqe, IoRing, Sqe};
 use libd::sys::{self, Handle};
 use libd::{Port, println};
 
@@ -22,6 +22,10 @@ pub struct NetBridge {
     pub rx_frames: u64,
     /// Frames received while the network service had no buffer posted (dropped).
     pub rx_dropped: u64,
+    /// Number of RX frames delivered since the last coalesced `DRV_RX_READY` kick.
+    rx_batch: u64,
+    /// Deferred TX SQE when the hardware TX descriptor ring was momentarily full (never drops).
+    tx_pending: Option<Sqe>,
 }
 
 impl NetBridge {
@@ -33,6 +37,8 @@ impl NetBridge {
             tx_frames: 0,
             rx_frames: 0,
             rx_dropped: 0,
+            rx_batch: 0,
+            tx_pending: None,
         }
     }
 
@@ -214,35 +220,56 @@ impl NetBridge {
             dst.copy_from_slice(frame);
             rx.push_cq(Cqe { id: sqe.id, status: 0, a: frame.len() as u64 });
             self.rx_frames += 1;
-            if self.svc_ch != 0 {
-                proto::send(self.svc_ch, net::DRV_RX_READY, 1, 0);
-            }
+            self.rx_batch += 1;
         } else {
             rx.push_cq(Cqe { id: sqe.id, status: sys::ERR_INVALID_ARGS as i32, a: 0 });
         }
     }
 
-    /// Drain pending outbound frames from `tx_ring`, invoking `tx_fn(frame) -> bool` for each.
-    pub fn drain_tx<F: FnMut(&[u8]) -> bool>(&mut self, mut tx_fn: F) {
-        let Some(tx) = self.tx_ring.as_mut() else { return };
-        while let Some(sqe) = tx.pop_sq() {
-            let ok = if sqe.op == net::DRV_RING_FRAME
-                && sqe.buf_len >= 14
-                && (sqe.buf_len as usize) <= MAX_FRAME
-                && let Some(src) = tx.data(sqe.buf_off, sqe.buf_len)
-            {
-                tx_fn(src)
-            } else {
-                false
-            };
-            if ok {
-                self.tx_frames += 1;
-            }
-            tx.push_cq(Cqe {
-                id: sqe.id,
-                status: if ok { 0 } else { proto::ERR_IO },
-                a: if ok { u64::from(sqe.buf_len) } else { 0 },
-            });
+    /// Notify `net.dsvc` once for all RX frames delivered in the current drain batch.
+    pub fn flush_rx_notify(&mut self) {
+        if self.rx_batch > 0 && self.svc_ch != 0 {
+            let n = self.rx_batch;
+            self.rx_batch = 0;
+            proto::send(self.svc_ch, net::DRV_RX_READY, n, 0);
+        } else {
+            self.rx_batch = 0;
         }
+    }
+
+    /// Drain pending outbound frames from `tx_ring`, invoking `tx_fn(frame) -> bool` for each.
+    /// If `tx_fn` returns `false` (hardware TX ring momentarily full), retains the frame for the
+    /// next drain cycle rather than dropping it. Returns the number of frames queued to hardware.
+    pub fn drain_tx<F: FnMut(&[u8]) -> bool>(&mut self, mut tx_fn: F) -> usize {
+        let Some(tx) = self.tx_ring.as_mut() else { return 0 };
+        let mut sent = 0usize;
+        loop {
+            let sqe = match self.tx_pending.take() {
+                Some(s) => s,
+                None => match tx.pop_sq() {
+                    Some(s) => s,
+                    None => break,
+                },
+            };
+            let valid = sqe.op == net::DRV_RING_FRAME
+                && sqe.buf_len >= 14
+                && (sqe.buf_len as usize) <= MAX_FRAME;
+            if !valid {
+                tx.push_cq(Cqe { id: sqe.id, status: proto::ERR_IO, a: 0 });
+                continue;
+            }
+            let Some(src) = tx.data(sqe.buf_off, sqe.buf_len) else {
+                tx.push_cq(Cqe { id: sqe.id, status: proto::ERR_IO, a: 0 });
+                continue;
+            };
+            if !tx_fn(src) {
+                self.tx_pending = Some(sqe);
+                break;
+            }
+            self.tx_frames += 1;
+            sent += 1;
+            tx.push_cq(Cqe { id: sqe.id, status: 0, a: u64::from(sqe.buf_len) });
+        }
+        sent
     }
 }

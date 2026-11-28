@@ -176,8 +176,15 @@ fn perms(prot: u64) -> u32 {
     p
 }
 
-/// A VMO of `len` bytes: zeroed, or the file's bytes from `off`.
+/// A VMO of `len` bytes: zeroed, shared memfd VMO (for `wl_shm`), or the file's bytes from `off`.
 fn backing(s: &Server, len: u64, fd: i64, off: u64, prot: u64) -> Result<(Handle, Vec<u8>), i64> {
+    if fd >= 0
+        && prot & PROT_EXEC == 0
+        && let Some((shared_vmo, _)) = s.fds.dup_memfd_vmo(fd as u64)
+    {
+        let name = s.fds.fd_path(fd as u64).unwrap_or_default();
+        return Ok((shared_vmo, name));
+    }
     let v = sys::vmo_create(len).map_err(|_| -ENOMEM)?;
     let mut name = Vec::new();
     if fd >= 0 {

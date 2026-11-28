@@ -55,6 +55,8 @@ enum HostTest {
     Ui,
     Identity,
     App,
+    Vk,
+    Web,
     Aml,
     Kaslr,
     Static,
@@ -266,6 +268,8 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
             "make w3pfx",
             "run --prefix /data/w3pfx /esp/DOS/APPS/W3.EXE C:/w3-pfx.txt",
             "@~20000",
+            "apps keep /esp/DOS/APPS/W3.EXE w3kept /data/w3pfx",
+            "apps list",
             "delete w3pfx",
         ]);
     }
@@ -315,6 +319,8 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
             "shell: run /esp/DOS/APPS/W3.EXE (Windows, under D-CMPL) in /data [prefix /data/w3pfx]",
             "terminal| W3: prefix   ok: 50 lines in prefix, escape refused=1",
             "terminal| W3: 0 checks failed",
+            "terminal| v kept /esp/DOS/APPS/W3.EXE as 'w3kept' in launcher",
+            "terminal|  w3kept",
         ]);
     }
     shell_expect.extend([
@@ -353,7 +359,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
         "Hello, world from Windows (W1)",
         "W1: TEB at GS, PEB image base matches, kernel32 bound",
         "BENCH compat: PE load of w1.exe",
-        "unsupported import USER32.dll!MessageBoxA",
+        "unsupported import USER32.dll!UnsupportedTestImport",
         "user fault: process 'w1fault.exe'",
         "Hello, world from Linux (L1)",
         "L1: argv/auxv on the stack, TLS at FS, set_tid_address served",
@@ -380,6 +386,11 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
             "W3: seh_dll  ok",
             "W3: cxx_md   ok",
             "W3: 0 checks failed",
+            "W4: win32 ok:",
+            "W4: vulkan ok:",
+            "W4: opengl ok:",
+            "W4: d3d11 ok:",
+            "W4: 0 checks failed",
         ]);
     }
     compat_expect.extend([
@@ -396,6 +407,9 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
         "L3: dev ok",
         "L3: syscalls ok",
         "L3: 0 checks failed",
+        "L4: epoll+eventfd ok",
+        "L4: wayland ok:",
+        "L4: 0 checks failed",
         "dcmpl: pe fuzz:",
         "utest: compat: PASSED",
         "init: utest compat exited with code 0",
@@ -1452,6 +1466,8 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
         TestCase::host_case("ui-host", HostTest::Ui),
         TestCase::host_case("identity-host", HostTest::Identity),
         TestCase::host_case("app-host", HostTest::App),
+        TestCase::host_case("vk-host", HostTest::Vk),
+        TestCase::host_case("web-host", HostTest::Web),
         TestCase::host_case("aml-host", HostTest::Aml),
 
         TestCase::boot("audio-hda")
@@ -1854,9 +1870,9 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
             .timeout(150)
             .must_exit()
             .expect(&[
-                "appmgr: ready, 6 verified .dapp bundle(s)",
+                "appmgr: ready, 7 verified .dapp bundle(s)",
                 "svc-app-ungranted: PASSED (no appmgr or awmi.launcher endpoints)",
-                "svc-app-full: 5 core .dapp bundles verified",
+                "svc-app-full: 6 core .dapp bundles verified",
                 "svc-app-full: .dapp signature enforcement OK",
                 "svc-app-full: core native apps open with verified identities",
                 "svc-app-full: compositor permission prompt OK",
@@ -1989,7 +2005,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
                 "ATAPI CD-ROM, read-only",
                 "init: sys volume:",
                 "shell: ready:",
-                "appmgr: ready, 6 verified .dapp bundle(s)",
+                "appmgr: ready, 7 verified .dapp bundle(s)",
             ])
             .forbid(&["KERNEL PANIC", "FAIL", "blocked DMA", "user fault", "PANIC"]),
 
@@ -2004,7 +2020,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
                 "ATAPI CD-ROM, read-only",
                 "init: sys volume:",
                 "shell: ready:",
-                "appmgr: ready, 6 verified .dapp bundle(s)",
+                "appmgr: ready, 7 verified .dapp bundle(s)",
             ])
             .forbid(&["KERNEL PANIC", "FAIL", "blocked DMA", "user fault", "PANIC"]),
 
@@ -3375,6 +3391,8 @@ fn run_host_test(env: &Env, test: HostTest) -> Result<bool, String> {
             && host_cargo_test(env, "user/lib/ui", &["--", "--nocapture"], &["test result", "FAILED", "panicked"])?),
         HostTest::Identity => host_cargo_test(env, "user/lib/identity", &["--", "--nocapture"], &["test result", "FAILED", "panicked"]),
         HostTest::App => host_cargo_test(env, "user/lib/app", &["--", "--nocapture"], &["test result", "FAILED", "panicked"]),
+        HostTest::Vk => host_cargo_test(env, "user/lib/vk", &["--", "--nocapture"], &["test result", "FAILED", "panicked"]),
+        HostTest::Web => host_web_test(env),
         HostTest::Aml => host_aml_test(env),
         HostTest::Crypto => host_crypto_test(env),
         HostTest::Kaslr => host_kaslr_test(env),
@@ -3517,6 +3535,55 @@ fn host_gpu_test(env: &Env) -> Result<bool, String> {
         println!("  {}", line.trim());
     }
     ok &= sim_ok;
+    Ok(ok)
+}
+
+fn host_web_test(env: &Env) -> Result<bool, String> {
+    let mut ok = host_cargo_test(
+        env,
+        "user/lib/web",
+        &["--", "--nocapture"],
+        &["test result", "FAILED", "panicked"],
+    )?;
+
+    let Some(cc) = env.host_cc() else {
+        println!("  host: no host C compiler: vendor/dosjs host checks skipped");
+        return Ok(ok);
+    };
+    let js_root = env.root.join("vendor/dosjs");
+    let test_src = js_root.join("test/test_dosjs_host.c");
+    if !test_src.is_file() {
+        return Ok(ok);
+    }
+
+    let dir = env.build.join("host/ctest");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let exe = dir.join(exe_name("test_dosjs_host"));
+
+    let mut args = vec![
+        "-O2".to_string(),
+        "-std=c17".to_string(),
+        "-Wall".to_string(),
+        "-Wextra".to_string(),
+        "-Werror".to_string(),
+        "-Wno-unused-parameter".to_string(),
+        "-I".to_string(),
+        js_root.join("include").to_string_lossy().into_owned(),
+        "-o".to_string(),
+        exe.to_string_lossy().into_owned(),
+        test_src.to_string_lossy().into_owned(),
+    ];
+    for cfile in collect_files(&js_root.join("src"), "c", true) {
+        args.push(cfile.to_string_lossy().into_owned());
+    }
+    run_cmd(cc, &args, None, &[], true)?;
+
+    let cc_env = host_cc_runtime_env(cc);
+    let (js_ok, js_out) = run_capture_all(&exe, &[], None, &cc_env)?;
+    for line in js_out.lines() {
+        println!("  {}", line.trim());
+    }
+    ok &= js_ok;
     Ok(ok)
 }
 
@@ -3907,6 +3974,23 @@ fn host_static_analysis(env: &Env) -> Result<bool, String> {
             amdf,
         ));
     }
+    let jsf = collect_files(&env.root.join("vendor/dosjs/src"), "c", true);
+    if !jsf.is_empty() {
+        sets.push((
+            "vendor C (dosjs)".into(),
+            vec![
+                "--target=x86_64-unknown-elf".into(),
+                "-std=c17".into(),
+                "-ffreestanding".into(),
+                "-nostdinc".into(),
+                "-isystem".into(),
+                inc.to_string_lossy().into_owned(),
+                "-I".into(),
+                env.root.join("vendor/dosjs/include").to_string_lossy().into_owned(),
+            ],
+            jsf,
+        ));
+    }
 
     let mut findings = 0usize;
     let mut total_files = 0usize;
@@ -3973,7 +4057,7 @@ fn host_static_analysis(env: &Env) -> Result<bool, String> {
     let cargo = env.cargo()?;
     let clippy_dir = env.build.join("clippy");
     let cargo_env = env.cargo_env_pairs();
-    let standalone: [(&str, &[&str]); 14] = [
+    let standalone: [(&str, &[&str]); 16] = [
         ("kernel/rust", &[]),
         ("kernel/aml", &["--all-targets"]),
         ("user/lib/audio", &["--all-targets"]),
@@ -3984,6 +4068,8 @@ fn host_static_analysis(env: &Env) -> Result<bool, String> {
         ("user/lib/ui", &["--all-targets"]),
         ("user/lib/identity", &["--all-targets"]),
         ("user/lib/app", &["--all-targets"]),
+        ("user/lib/vk", &["--all-targets"]),
+        ("user/lib/web", &["--all-targets"]),
         ("user/lib/crypto", &["--all-targets"]),
         ("user/lib/fs", &["--all-targets"]),
         ("user/lib/dman", &["--all-targets"]),

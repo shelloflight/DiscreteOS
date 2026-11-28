@@ -23,8 +23,8 @@ public Root CAs compiled to `sys:/certs/roots.der`), `user/net` (`net.dsvc`),
 | Component | Role |
 |---|---|
 | `virtio-net.ddrv` | VirtIO 1.0+ network adapter (PCI `1AF4:1041`): modern PCI transport, RX/TX virtqueues with 12-byte `virtio_net_hdr`, link status detection, MSI-X interrupts, IOMMU-confined DMA buffers. |
-| `e1000e.ddrv` | Intel Gigabit & 2.5GbE Ethernet (PCI `8086:*` class `02.00`): supports classic `e1000e`/`e1000` (82574L, I217/I218/I219) plus `igb` (I210/I211/I350) and `igc` (I225-V/I226-V 2.5GbE) extended queue registers (`0xC000`/`0xE000`, `SRRCTL`, `RXDCTL`/`TXDCTL` queue enable, `EIMS`/`IVAR`), dynamic link polling, and IOMMU-confined 24-entry TX/RX rings. |
-| `r8169.ddrv` | Realtek Gigabit / 2.5GbE / 5GbE Ethernet (PCI `10EC:*` class `02.00`): supports RTL8111/8168/8169 and RTL8125/8125B/8125D/8126/8127 (auto-detected via PCI device ID / `TxConfig` XID), with 8125-specific TX doorbell (`0x90`), 32-bit IMR/ISR (`0x38`/`0x3C`), `RX_FETCH_DFLT_8125`, `MISC.RXDV_GATED_EN` clearing, explicit single-queue reset (`RSS_CTRL_8125` / `Q_NUM_CTRL_8125` cleared so warm reboots from multi-queue OSes steer all unicast frames to RX Queue 0), dynamic link polling, and IOMMU-confined 24-entry TX/RX rings. The MAC address is read as Linux reads it (the factory backup register `0x19E0` on RTL8125 and later, ERI `0xE0` on RTL8168E-VL and later, else `IDR0-5`; a random locally administered one if none is valid) and written back into the receive filter. |
+| `e1000e.ddrv` | Intel Gigabit & 2.5GbE Ethernet (PCI `8086:*` class `02.00`): supports classic `e1000e`/`e1000` (82574L, I217/I218/I219) plus `igb` (I210/I211/I350) and `igc` (I225-V/I226-V 2.5GbE) extended queue registers (`0xC000`/`0xE000`, `SRRCTL`, `RXDCTL`/`TXDCTL` queue enable, `EIMS`/`IVAR`), dynamic link polling, batched TX/RX MMIO doorbells, zero-drop TX deferral, and IOMMU-confined 128-entry TX/RX rings. |
+| `r8169.ddrv` | Realtek Gigabit / 2.5GbE / 5GbE Ethernet (PCI `10EC:*` class `02.00`): supports RTL8111/8168/8169 and RTL8125/8125B/8125D/8126/8127 (auto-detected via PCI device ID / `TxConfig` XID), with 8125-specific TX doorbell (`0x90`), 32-bit IMR/ISR (`0x38`/`0x3C`) including `RXFIFOOver`/`TDU`, `RX_FETCH_DFLT_8125`, `MISC.RXDV_GATED_EN` clearing, explicit single-queue reset (`RSS_CTRL_8125` / `Q_NUM_CTRL_8125` cleared so warm reboots from multi-queue OSes steer all unicast frames to RX Queue 0), dynamic link polling, batched TX doorbells, zero-drop TX deferral, and IOMMU-confined 128-entry TX/RX rings. The MAC address is read as Linux reads it (the factory backup register `0x19E0` on RTL8125 and later, ERI `0xE0` on RTL8168E-VL and later, else `IDR0-5`; a random locally administered one if none is valid) and written back into the receive filter. |
 | `net.dsvc` | Owns the `dosnet::NetStack` state machine, runs automatic DHCPv4 configuration when a NIC attaches, manages client TCP/UDP/DNS/ICMP requests over shared `IoRing` channels, and enforces capability boundaries across endpoints. |
 | `dosnet` | Pure-Rust `no_std` network stack (`#![forbid(unsafe_code)]`): strict bounds-checked Ethernet II, ARP, IPv4, ICMPv4, UDP, DHCPv4, DNS (with compression-pointer loop and depth protection), RFC 9293 TCP, and strict TLS 1.3. |
 
@@ -56,13 +56,17 @@ net = ["status"]                    # interface status only (read-only; the desk
   requires `net.control`). Also exposed in the **Settings → Network** panel and the shell `net`
   command.
 - `resolve(client, name)` — resolve a hostname via UDP DNS (`A` record). A lookup retries every
-  750 ms (and fails over immediately on `SERVFAIL`/`REFUSED`/`NOTIMP`) across the configured
-  primary and secondary resolvers and, when public fallback is enabled, 1.1.1.1, 9.9.9.9, and
-  8.8.8.8 (trade-off: fallback lookups are visible to the public resolver; toggleable in Settings).
+  300 ms (failing over immediately on `SERVFAIL`/`REFUSED`/`NOTIMP`, or failing fast on `NXDOMAIN`
+  and `NODATA`) across the configured primary and secondary resolvers and, when public fallback is
+  enabled, 1.1.1.1, 9.9.9.9, and 8.8.8.8 (trade-off: fallback lookups are visible to the public
+  resolver; toggleable in Settings).
 - `ping(icmp, ip, timeout_ms)` — send an ICMP Echo Request and return round-trip time (requires
   `net.icmp`).
 - `TcpStream::connect(client, ip, port)` — open a zero-copy `IoRing`-backed TCP connection
-  (`read`, `write`, `close`).
+  (32 KiB per-slot IPC buffers, RFC 7323 window scaling with 256 KiB buffers, Path-MTU-safe
+  `MSS = 1400` without `DF`, RFC 5681 fast retransmit and 20 ms delayed ACKs, dynamic
+  Jacobson/Karels SRTT/RTO, back-pressure TX queueing in `net.dsvc`, and unicast-verified +
+  proactive default-gateway ARP refresh; `read`, `write`, `close`).
 - `UdpSocket::bind(client, local_port)` — bind an `IoRing`-backed UDP socket (`send_to`,
   `recv_from`).
 - `random_bytes(out)` / `random_bytes_strict(out)` — backed by the kernel Fast-Key-Erasure ChaCha20
@@ -75,18 +79,24 @@ net = ["status"]                    # interface status only (read-only; the desk
 - **Post-quantum hybrid & classical key exchange:** offers **`X25519MLKEM768`** (`0x11EC`, FIPS
   203 ML-KEM-768 + constant-time X25519) alongside classical **`X25519`** (`0x001D`) in 1 RTT,
   with full RFC 8446 `HelloRetryRequest` (cookie echo + synthetic `message_hash`) support.
-- **AEAD cipher suites:** supports all three modern TLS 1.3 suites — **`TLS_AES_256_GCM_SHA384`**
-  (`0x1302`), **`TLS_CHACHA20_POLY1305_SHA256`** (`0x1303`), and **`TLS_AES_128_GCM_SHA256`**
-  (`0x1301`). AES-GCM uses a zero-table algebraic GF(2^8) S-box and table-free constant-time GHASH
-  (immune to cache-timing attacks); all secret masks use compiler optimization barriers (`ct.rs`)
-  and buffers are wiped with `write_volatile` on auth failure and `Drop`.
+- **AEAD cipher suites:** supports all three modern TLS 1.3 suites — preferring
+  **`TLS_CHACHA20_POLY1305_SHA256`** (`0x1303`) first for peak software throughput alongside
+  **`TLS_AES_256_GCM_SHA384`** (`0x1302`) and **`TLS_AES_128_GCM_SHA256`** (`0x1301`). AES-GCM
+  uses a 16-byte bitsliced zero-table constant-time GF(2^8) S-box, cached round keys/GHASH subkeys
+  per traffic key, and table-free constant-time GHASH (immune to cache-timing attacks); all secret
+  masks use compiler optimization barriers (`ct.rs`) and buffers are wiped with `write_volatile` on
+  auth failure and `Drop`.
 - **Server authentication & root CA store:** verifies `CertificateVerify` (`ecdsa_secp256r1_sha256`,
   `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256`/`sha384`/`sha512`, `ed25519`) and full X.509 v3
-  chains (unlimited trust anchors, out-of-order intermediates, RSA ≥ 2048-bit enforcement, validity
-  windows against UTC clock, `basicConstraints`/`pathLen`, `keyUsage`, `extendedKeyUsage`, RFC 5280
+  chains (unlimited trust anchors, backtracking chain builder for out-of-order and cross-signed
+  intermediates, RSA ≥ 2048-bit enforcement, cross-hash ECDSA per RFC 5758, validity windows
+  against UTC clock, `basicConstraints`/`pathLen`, `keyUsage`, `extendedKeyUsage`, RFC 5280
   `nameConstraints`, optional SHA-256 revocation denylist, unknown critical extension refusal, and
-  RFC 6125 SAN matching). A curated bundle of SHA-256+ public Root CAs (`user/init/certs/roots.pem`)
-  is compiled into `sys:/certs/roots.der` on the immutable Ed25519-verified `sys` volume.
+  unlimited RFC 6125 SAN matching). A complete bundle of 130 active public Root CAs
+  (`user/init/certs/roots.pem`, covering Mozilla NSS + DigiCert/GlobalSign/Amazon/Google Trust
+  Services/Let's Encrypt/Sectigo/Microsoft/Entrust) is compiled into `sys:/certs/roots.der` on the
+  immutable Ed25519-verified `sys` volume. Leaf and intermediate certificates still strictly reject
+  SHA-1 signatures; pre-trusted legacy self-signed root anchors are accepted per RFC 5280 §6.1.
 - **No downgrade:** TLS 1.2 and older handshakes, RFC 8446 §4.1.3 downgrade sentinels, unencrypted
   alerts in encrypted phases, invalid record versions, weak RSA keys (< 2048 bits), and tampered
   transcripts are rejected immediately.

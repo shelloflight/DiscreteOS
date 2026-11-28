@@ -1,0 +1,17 @@
+kind = "app"
+name = "browse"
+title = "Browser"
+version = "1.0.0"
+binary = "browse.dx"
+description = "Fast, secure HTTPS web browser and file downloader"
+pinned = true
+
+[permissions]
+required = ["window", "net:client", "files:read"]
+optional = ["apps:admin"]
+prompt = ["files:write"]
+
+[quota]
+memory = "128M"
+handles = 256
+threads = 8

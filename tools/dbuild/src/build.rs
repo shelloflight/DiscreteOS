@@ -84,6 +84,7 @@ const SYS_BIN_PROGS: &[&str] = &[
 /// Core native `.dapp` application bundles `(app_name, binary_name)` packaged onto `sys:/apps/`.
 const CORE_DAPPS: &[(&str, &str)] = &[
     ("terminal", "console.dx"),
+    ("browse", "browse.dx"),
     ("files", "files.dx"),
     ("editor", "editor.dx"),
     ("settings", "settings.dx"),
@@ -109,9 +110,11 @@ fn extra_embedded_for_test(ktest: Option<&str>, name: &str) -> bool {
                 | "l2"
                 | "w3.exe"
                 | "w3lib.dll"
+                | "w4.exe"
                 | "l3"
                 | "libl3.so"
                 | "ld-linux-x86-64.so.2"
+                | "l4"
         ),
         Some("LIBD") => matches!(name, "ltest.dx" | "ctest.dx"),
         Some("SERVICES" | "TIME" | "AUDIO" | "NET" | "GPU" | "AWMI" | "IDENTITY" | "APP") => name == "ltest.dx",
@@ -1941,21 +1944,69 @@ fn build_compat(env: &Env, out_dir: &Path, quiet: bool) -> Result<(Vec<ProgramEn
             write_stamp(&w3, "msvc-w3");
         }
         progs.push(ProgramEntry { name: "w3.exe".into(), path: w3 });
+
+        // W4: MSVC /MD Win32 GUI + Vulkan + OpenGL + D3D11 test binary
+        let w4_c = src.join("win/w4.c");
+        let w4 = out.join("w4.exe");
+        let w4_m = mtime_of(&w4_c);
+        if needs_rebuild(&w4, w4_m, "msvc-w4") {
+            let w4_obj = out.join("w4.obj");
+            log(quiet, &format!("  CL    {} [MSVC /MD GUI+3D]", env.rel(&w4_c)));
+            run_cmd(
+                &msvc.cl,
+                &[
+                    "/nologo".into(),
+                    "/c".into(),
+                    "/MD".into(),
+                    "/O2".into(),
+                    "/GS".into(),
+                    "/W4".into(),
+                    "/WX".into(),
+                    "/D_CRT_SECURE_NO_WARNINGS".into(),
+                    format!("/Fo{}", w4_obj.to_string_lossy()),
+                    w4_c.to_string_lossy().into_owned(),
+                ],
+                None,
+                &msvc_env,
+                quiet,
+            )?;
+            let link_args = vec![
+                "/nologo".into(),
+                "/SUBSYSTEM:CONSOLE".into(),
+                "/MACHINE:X64".into(),
+                "/Brepro".into(),
+                "/DYNAMICBASE".into(),
+                "/HIGHENTROPYVA".into(),
+                "/NXCOMPAT".into(),
+                "/MANIFEST:NO".into(),
+                "/DEBUG:NONE".into(),
+                format!("/OUT:{}", w4.to_string_lossy()),
+                w4_obj.to_string_lossy().into_owned(),
+                "user32.lib".into(),
+                "gdi32.lib".into(),
+                "opengl32.lib".into(),
+            ];
+            run_cmd(&msvc.link, &link_args, None, &msvc_env, quiet)?;
+            write_stamp(&w4, "msvc-w4");
+        }
+        progs.push(ProgramEntry { name: "w4.exe".into(), path: w4 });
     } else {
-        log(quiet, "  NOTE  compat/win/w2.exe and w3.exe skipped (MSVC / Windows SDK not found)");
+        log(quiet, "  NOTE  compat/win/w2.exe, w3.exe, and w4.exe skipped (MSVC / Windows SDK not found)");
     }
 
     // L2: static Linux ELF
     let l2 = build_linux_compat(env, clang, lld, &src.join("linux/l2.c"), &out, "l2", quiet)?;
     progs.push(ProgramEntry { name: "l2".into(), path: l2 });
 
-    // L3: dynamic Linux ELF (PT_INTERP ld-linux-x86-64.so.2 + libl3.so + l3)
+    // L3 & L4: dynamic Linux ELFs (PT_INTERP ld-linux-x86-64.so.2 + libl3.so + l3 + l4 Wayland)
     let ld_so = build_linux_shared(env, clang, lld, &src.join("linux/ld_dos.c"), &out, "ld-linux-x86-64.so.2", Some("_start"), true, quiet)?;
     let libl3 = build_linux_shared(env, clang, lld, &src.join("linux/libl3.c"), &out, "libl3.so", None, false, quiet)?;
     let l3 = build_linux_dynamic(env, clang, lld, &src.join("linux/l3.c"), &libl3, &out, "l3", quiet)?;
+    let l4 = build_linux_dynamic(env, clang, lld, &src.join("linux/l4.c"), &libl3, &out, "l4", quiet)?;
     progs.push(ProgramEntry { name: "ld-linux-x86-64.so.2".into(), path: ld_so });
     progs.push(ProgramEntry { name: "libl3.so".into(), path: libl3 });
     progs.push(ProgramEntry { name: "l3".into(), path: l3 });
+    progs.push(ProgramEntry { name: "l4".into(), path: l4 });
 
     Ok((progs, has_w2))
 }

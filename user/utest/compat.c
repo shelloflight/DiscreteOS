@@ -178,8 +178,14 @@ void test_compat(void)
     } else {
         dos_printf("utest: compat: w3.exe not built (no Windows SDK)\n");
     }
+    if (has_program("w4.exe")) {
+        EXPECT(run_dcmpl("w4.exe", "win w4.exe"), 0);
+    } else {
+        dos_printf("utest: compat: w4.exe not built (no Windows SDK)\n");
+    }
     EXPECT(run_dcmpl("l2", "linux l2"), 0);
     EXPECT(run_dcmpl("l3", "linux l3"), 0);
+    EXPECT(run_dcmpl("l4", "linux l4"), 0);
 
     /* The PE parser against mutated images (EXEs and DLLs). */
     EXPECT(run_dcmpl("dcmpl", "pefuzz 20000"), 0);

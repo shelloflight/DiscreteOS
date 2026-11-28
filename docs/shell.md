@@ -24,7 +24,7 @@ data ▸ copy report.txt /backup
 | Process | Holds | Does not hold |
 |---|---|---|
 | `terminal` | the `display` device, `devmgr.input` | any file, endpoint or right of the session (offers `terminal.indicator` to `audio.dsvc` for the `[MIC LIVE]` badge, `terminal.display` to the compositor, which stops and restarts its drawing for a graphical session, and `terminal.view` to the terminal window) |
-| `shell` | its manifest: every volume (`namespace = ["*"]`, with `/home` scoped strictly to the active identity's `/home/<user>` directory on installed disks), `log.read`, `clock.time`, `audio.playback`, `audio.control`, `net.client`, `net.icmp`, `net.control`, `gpu.query`, `awmi.admin`, `awmi.query`, `identity.query`, `identity.admin`, `appmgr.query`, `appmgr.admin`, `storaged.admin`, a manager channel (`services`, `power`), the tools | the screen, the keyboard, the microphone, display modesetting, `identity.session`, `tpm-seal`, any window's pixels |
+| `shell` | its manifest: every volume (`namespace = ["*"]`, with `/home` scoped strictly to the active identity's `/home/<user>` directory on installed disks), `log.read`, `clock.time`, `audio.playback`, `audio.control`, `net.client`, `net.icmp`, `net.control`, `gpu.query`, `gpu.render`, `awmi.window`, `awmi.admin`, `awmi.query`, `identity.query`, `identity.admin`, `appmgr.query`, `appmgr.admin`, `storaged.admin`, a manager channel (`services`, `power`), the tools | the screen, the keyboard, the microphone, display modesetting, `identity.session`, `tpm-seal`, any other app's window pixels |
 | a tool | an output channel, one node per path argument with the rights its manifest declares, the log | the namespace, endpoints, anything else of the shell |
 
 The terminal and the shell are separate so that neither gets the other's authority: a bug in the
@@ -110,8 +110,9 @@ Session protocol (`libd::term`, endpoint `terminal.session`): `WRITE` text with 
   | enroll <name> <pass> | switch <name> | lock-policy <idle_s> <sleep on|off>]` (`id`, `whoami`:
   manage non-root D-OS identities, TPM-sealed credentials and lock policy;
   [identity.md](identity.md)), `apps [list | launch <name> | stop <name> | perms <name> | grant
-  <name> <perm> | revoke <name> <perm> | verify <path>]` (`app`: inspect, launch, stop and
-  grant/revoke permissions on signed `.dapp` bundles; [apps.md](apps.md)), `install [disks | parts
+  <name> <perm> | revoke <name> <perm> | verify <path> | keep <path> [name] [prefix]]` (`app`:
+  inspect, launch, stop, grant/revoke permissions on signed `.dapp` bundles, or pin a foreign
+  Windows/Linux binary into the desktop launcher; [apps.md](apps.md)), `install [disks | parts
   <disk> | plan <disk> [dual|whole|wipe [--confirm]] | delete-part <disk> <idx> --confirm | run
   <disk> [dual|whole|wipe [--confirm]]]` (dual-boot safe disk installer, whole-disk install, and
   partition management; [storage.md](storage.md)), `setup [status | skip | complete [lang] [kbd]
@@ -121,9 +122,10 @@ Session protocol (`libd::term`, endpoint `terminal.session`): `WRITE` text with 
   starts a Windows (PE) or Linux (ELF) program under D-CMPL, told apart by its header. It gets the
   current place (with the session's rights there) as its working directory, the executable's parent
   directory read-only (for sibling `.dll`/`.so` files), an optional explicit per-app prefix
-  directory (`--prefix <dir>`, with the session's rights there; `/` is refused), an output channel
-  and the wall clock, and nothing else ([compat.md](compat.md#running-a-program)). Its output shows
-  like a tool's text.
+  directory (`--prefix <dir>`, with the session's rights there; `/` is refused), `awmi.window` and
+  `gpu.render` for GUI/3D programs, an output channel and the wall clock, and nothing else
+  ([compat.md](compat.md#running-a-program)). Its output shows like a tool's text. Use
+  `apps keep <path> [name] [prefix]` to pin a foreign program permanently into the launcher.
 
 ## Tools and declared rights
 

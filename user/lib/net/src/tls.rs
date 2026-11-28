@@ -16,13 +16,12 @@
 //! - **Sans-IO**: zero platform calls, `#![forbid(unsafe_code)]`, wipes all traffic & handshake
 //!   secrets on `Drop`.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use doscrypt::aes_gcm::{
-    aes128_gcm_open_in_place, aes128_gcm_seal_in_place, aes256_gcm_open_in_place,
-    aes256_gcm_seal_in_place,
-};
+use doscrypt::aes_gcm::AesGcmKey;
 use doscrypt::chacha20::{open_in_place as chacha_open, seal_in_place as chacha_seal};
 use doscrypt::ct::{ct_eq, wipe_bytes};
 use doscrypt::hkdf::{
@@ -68,8 +67,11 @@ const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
 const EXT_COOKIE: u16 = 0x002C;
 const EXT_KEY_SHARE: u16 = 0x0033;
 
+const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
 const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const SIG_RSA_PKCS1_SHA384: u16 = 0x0501;
 const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+const SIG_RSA_PKCS1_SHA512: u16 = 0x0601;
 const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
 const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
@@ -272,9 +274,22 @@ fn finish_mac(suite: CipherSuite, base_secret: &Secret, thash: &[u8]) -> Secret 
     res
 }
 
+#[allow(clippy::large_enum_variant)]
+enum TrafficCipher {
+    AesGcm(AesGcmKey),
+    ChaCha20([u8; 32]),
+}
+
+impl Drop for TrafficCipher {
+    fn drop(&mut self) {
+        if let Self::ChaCha20(k) = self {
+            wipe_bytes(k);
+        }
+    }
+}
+
 struct TrafficKey {
-    suite: CipherSuite,
-    key: [u8; 32],
+    cipher: TrafficCipher,
     iv: [u8; 12],
     seq: u64,
 }
@@ -286,7 +301,19 @@ impl TrafficKey {
         let klen = suite.key_len();
         hkdf_expand_label(suite, secret, b"key", b"", &mut key[..klen]);
         hkdf_expand_label(suite, secret, b"iv", b"", &mut iv);
-        Self { suite, key, iv, seq: 0 }
+        let cipher = match suite {
+            CipherSuite::Aes128GcmSha256 => {
+                let mut k16 = [0u8; 16];
+                k16.copy_from_slice(&key[..16]);
+                let c = TrafficCipher::AesGcm(AesGcmKey::new_128(&k16));
+                wipe_bytes(&mut k16);
+                c
+            }
+            CipherSuite::Aes256GcmSha384 => TrafficCipher::AesGcm(AesGcmKey::new_256(&key)),
+            CipherSuite::ChaCha20Poly1305Sha256 => TrafficCipher::ChaCha20(key),
+        };
+        wipe_bytes(&mut key);
+        Self { cipher, iv, seq: 0 }
     }
 
     fn nonce(&self) -> [u8; 12] {
@@ -313,20 +340,9 @@ impl TrafficKey {
         buf.extend_from_slice(plaintext);
         buf.push(inner_type);
         let nonce = self.nonce();
-        let tag = match self.suite {
-            CipherSuite::Aes128GcmSha256 => {
-                let mut k16 = [0u8; 16];
-                k16.copy_from_slice(&self.key[..16]);
-                let t = aes128_gcm_seal_in_place(&k16, &nonce, &aad, &mut buf);
-                wipe_bytes(&mut k16);
-                t
-            }
-            CipherSuite::Aes256GcmSha384 => {
-                aes256_gcm_seal_in_place(&self.key, &nonce, &aad, &mut buf)
-            }
-            CipherSuite::ChaCha20Poly1305Sha256 => {
-                chacha_seal(&self.key, &nonce, &aad, &mut buf)
-            }
+        let tag = match &self.cipher {
+            TrafficCipher::AesGcm(k) => k.seal_in_place(&nonce, &aad, &mut buf),
+            TrafficCipher::ChaCha20(k) => chacha_seal(k, &nonce, &aad, &mut buf),
         };
         self.seq = self.seq.wrapping_add(1);
         out.extend_from_slice(&buf);
@@ -343,20 +359,9 @@ impl TrafficKey {
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&ciphertext[split..]);
         let nonce = self.nonce();
-        let ok = match self.suite {
-            CipherSuite::Aes128GcmSha256 => {
-                let mut k16 = [0u8; 16];
-                k16.copy_from_slice(&self.key[..16]);
-                let r = aes128_gcm_open_in_place(&k16, &nonce, &aad, &mut buf, &tag);
-                wipe_bytes(&mut k16);
-                r
-            }
-            CipherSuite::Aes256GcmSha384 => {
-                aes256_gcm_open_in_place(&self.key, &nonce, &aad, &mut buf, &tag)
-            }
-            CipherSuite::ChaCha20Poly1305Sha256 => {
-                chacha_open(&self.key, &nonce, &aad, &mut buf, &tag)
-            }
+        let ok = match &self.cipher {
+            TrafficCipher::AesGcm(k) => k.open_in_place(&nonce, &aad, &mut buf, &tag),
+            TrafficCipher::ChaCha20(k) => chacha_open(k, &nonce, &aad, &mut buf, &tag),
         };
         if !ok {
             return Err(TlsError::DecryptionFailed);
@@ -372,7 +377,6 @@ impl TrafficKey {
 
 impl Drop for TrafficKey {
     fn drop(&mut self) {
-        wipe_bytes(&mut self.key);
         wipe_bytes(&mut self.iv);
     }
 }
@@ -484,10 +488,11 @@ fn build_client_hello(
     body.extend_from_slice(client_random);
     body.push(32);
     body.extend_from_slice(session_id);
-    // Offer all three modern TLS 1.3 AEAD suites (AES-256-GCM, ChaCha20-Poly1305, AES-128-GCM).
+    // Offer all three modern TLS 1.3 AEAD suites, preferring ChaCha20-Poly1305 first for top
+    // constant-time software throughput on x86-64 without hardware AES-NI dependencies.
     push_u16(&mut body, 6);
-    push_u16(&mut body, CIPHER_AES_256_GCM_SHA384);
     push_u16(&mut body, CIPHER_CHACHA20_POLY1305_SHA256);
+    push_u16(&mut body, CIPHER_AES_256_GCM_SHA384);
     push_u16(&mut body, CIPHER_AES_128_GCM_SHA256);
     body.push(1);
     body.push(0);
@@ -515,16 +520,20 @@ fn build_client_hello(
     push_u16(&mut exts, 4);
     push_u16(&mut exts, GROUP_X25519_MLKEM768);
     push_u16(&mut exts, GROUP_X25519);
-    // signature_algorithms
+    // signature_algorithms (RFC 8446 §4.2.3: includes rsa_pkcs1_sha* for X.509 certificate chains
+    // while `on_certificate_verify` still strictly refuses PKCS#1 v1.5 for handshake signatures).
     push_u16(&mut exts, EXT_SIGNATURE_ALGORITHMS);
-    push_u16(&mut exts, 14);
-    push_u16(&mut exts, 12);
+    push_u16(&mut exts, 20);
+    push_u16(&mut exts, 18);
     push_u16(&mut exts, SIG_ECDSA_SECP256R1_SHA256);
     push_u16(&mut exts, SIG_ECDSA_SECP384R1_SHA384);
     push_u16(&mut exts, SIG_RSA_PSS_RSAE_SHA256);
     push_u16(&mut exts, SIG_RSA_PSS_RSAE_SHA384);
     push_u16(&mut exts, SIG_RSA_PSS_RSAE_SHA512);
     push_u16(&mut exts, SIG_ED25519);
+    push_u16(&mut exts, SIG_RSA_PKCS1_SHA256);
+    push_u16(&mut exts, SIG_RSA_PKCS1_SHA384);
+    push_u16(&mut exts, SIG_RSA_PKCS1_SHA512);
     // Optional ALPN (e.g. "http/1.1")
     if let Some(proto) = alpn
         && !proto.is_empty()
@@ -570,7 +579,7 @@ fn build_client_hello(
 pub struct TlsClient {
     state: TlsState,
     hostname: String,
-    trust_anchors: Vec<Vec<u8>>,
+    trust_anchors: Arc<Vec<Vec<u8>>>,
     revoked_sha256: Vec<[u8; 32]>,
     alpn: Option<Vec<u8>>,
     now_unix: i64,
@@ -593,9 +602,10 @@ pub struct TlsClient {
     tx_key: Option<TrafficKey>,
     leaf_der: Vec<u8>,
     rx_wire: Vec<u8>,
+    rx_wire_off: usize,
     hs_buf: Vec<u8>,
     tx_wire: Vec<u8>,
-    app_rx: Vec<u8>,
+    app_rx: VecDeque<u8>,
 }
 
 impl Drop for TlsClient {
@@ -632,6 +642,25 @@ impl TlsClient {
     pub fn new_with_options(
         hostname: &str,
         trust_anchors: Vec<Vec<u8>>,
+        revoked_sha256: Vec<[u8; 32]>,
+        alpn: Option<&[u8]>,
+        now_unix: i64,
+        random_160: &[u8; 160],
+    ) -> Self {
+        Self::new_with_shared_roots(
+            hostname,
+            Arc::new(trust_anchors),
+            revoked_sha256,
+            alpn,
+            now_unix,
+            random_160,
+        )
+    }
+
+    /// Create a TLS 1.3 client sharing a pre-loaded `Arc` root CA bundle (zero per-connection clone).
+    pub fn new_with_shared_roots(
+        hostname: &str,
+        trust_anchors: Arc<Vec<Vec<u8>>>,
         revoked_sha256: Vec<[u8; 32]>,
         alpn: Option<&[u8]>,
         now_unix: i64,
@@ -689,10 +718,11 @@ impl TlsClient {
             rx_key: None,
             tx_key: None,
             leaf_der: Vec::new(),
-            rx_wire: Vec::new(),
+            rx_wire: Vec::with_capacity(16_384),
+            rx_wire_off: 0,
             hs_buf: Vec::new(),
             tx_wire: rec,
-            app_rx: Vec::new(),
+            app_rx: VecDeque::with_capacity(16_384),
         }
     }
 
@@ -718,9 +748,18 @@ impl TlsClient {
 
     pub fn read_app(&mut self, out: &mut [u8]) -> usize {
         let take = out.len().min(self.app_rx.len());
-        out[..take].copy_from_slice(&self.app_rx[..take]);
+        let (front, back) = self.app_rx.as_slices();
+        let n1 = take.min(front.len());
+        out[..n1].copy_from_slice(&front[..n1]);
+        if take > n1 {
+            out[n1..take].copy_from_slice(&back[..take - n1]);
+        }
         self.app_rx.drain(..take);
         take
+    }
+
+    pub fn app_rx_available(&self) -> usize {
+        self.app_rx.len()
     }
 
     pub fn write_app(&mut self, data: &[u8]) -> Result<(), TlsError> {
@@ -750,30 +789,49 @@ impl TlsClient {
         if self.state == TlsState::Closed {
             return Err(TlsError::Closed);
         }
+        if self.rx_wire_off > 0 && (self.rx_wire_off == self.rx_wire.len() || self.rx_wire_off >= 16_384) {
+            if self.rx_wire_off == self.rx_wire.len() {
+                self.rx_wire.clear();
+            } else {
+                self.rx_wire.drain(..self.rx_wire_off);
+            }
+            self.rx_wire_off = 0;
+        }
         self.rx_wire.extend_from_slice(data);
         loop {
-            if self.rx_wire.len() < 5 {
+            let rem = self.rx_wire.len().saturating_sub(self.rx_wire_off);
+            if rem < 5 {
                 return Ok(());
             }
-            let ct = self.rx_wire[0];
-            let ver = u16::from_be_bytes([self.rx_wire[1], self.rx_wire[2]]);
-            let len = usize::from(u16::from_be_bytes([self.rx_wire[3], self.rx_wire[4]]));
+            let off = self.rx_wire_off;
+            let ct = self.rx_wire[off];
+            let ver = u16::from_be_bytes([self.rx_wire[off + 1], self.rx_wire[off + 2]]);
+            let len = usize::from(u16::from_be_bytes([self.rx_wire[off + 3], self.rx_wire[off + 4]]));
             if len > MAX_RECORD_CIPHERTEXT || (ver != TLS_VERSION_1_2 && ver != 0x0301) {
                 return Err(TlsError::MalformedRecord);
             }
-            if self.rx_wire.len() < 5 + len {
+            if rem < 5 + len {
                 return Ok(());
             }
-            let aad = [self.rx_wire[0], self.rx_wire[1], self.rx_wire[2], self.rx_wire[3], self.rx_wire[4]];
-            let payload: Vec<u8> = self.rx_wire.drain(..5 + len).skip(5).collect();
+            let aad = [
+                self.rx_wire[off],
+                self.rx_wire[off + 1],
+                self.rx_wire[off + 2],
+                self.rx_wire[off + 3],
+                self.rx_wire[off + 4],
+            ];
+            let payload_start = off + 5;
+            let payload_end = payload_start + len;
+            self.rx_wire_off = payload_end;
 
             match ct {
                 CT_CHANGE_CIPHER_SPEC => {
-                    if payload != [1] || self.state == TlsState::Connected {
+                    if self.rx_wire[payload_start..payload_end] != [1] || self.state == TlsState::Connected {
                         return Err(TlsError::MalformedRecord);
                     }
                 }
                 CT_ALERT => {
+                    let payload = &self.rx_wire[payload_start..payload_end];
                     if payload.len() != 2 {
                         return Err(TlsError::MalformedRecord);
                     }
@@ -787,12 +845,12 @@ impl TlsClient {
                     if self.state != TlsState::WaitServerHello {
                         return Err(TlsError::UnexpectedMessage);
                     }
-                    self.hs_buf.extend_from_slice(&payload);
+                    self.hs_buf.extend_from_slice(&self.rx_wire[payload_start..payload_end]);
                     self.process_handshake_messages()?;
                 }
                 CT_APP_DATA => {
                     let rx = self.rx_key.as_mut().ok_or(TlsError::UnexpectedMessage)?;
-                    let (inner_type, plain) = rx.decrypt_record(aad, &payload)?;
+                    let (inner_type, plain) = rx.decrypt_record(aad, &self.rx_wire[payload_start..payload_end])?;
                     match inner_type {
                         CT_HANDSHAKE => {
                             self.hs_buf.extend_from_slice(&plain);
@@ -802,7 +860,7 @@ impl TlsClient {
                             if self.state != TlsState::Connected {
                                 return Err(TlsError::UnexpectedMessage);
                             }
-                            self.app_rx.extend_from_slice(&plain);
+                            self.app_rx.extend(&plain);
                         }
                         CT_ALERT => {
                             if plain.len() != 2 {
@@ -1148,6 +1206,12 @@ impl TlsClient {
             _ => return Err(TlsError::BadCertificateVerify),
         };
         let leaf: TlsCert<'_> = x509::parse_tls(&self.leaf_der).map_err(TlsError::Certificate)?;
+        // RFC 8446 §4.2.3: ECDSA CertificateVerify requires exact curve-hash pairing.
+        if (scheme == SIG_ECDSA_SECP256R1_SHA256 && !matches!(leaf.pub_key, x509::PubKey::P256(_)))
+            || (scheme == SIG_ECDSA_SECP384R1_SHA384 && !matches!(leaf.pub_key, x509::PubKey::P384(_)))
+        {
+            return Err(TlsError::BadCertificateVerify);
+        }
         let thash = self.transcript.current_hash(suite);
         let content = cert_verify_content(thash.as_slice());
         if !leaf.verify_signature(alg, &content, sig) {

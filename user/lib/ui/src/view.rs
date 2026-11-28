@@ -14,6 +14,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::font_text::TextStyle;
@@ -62,6 +63,19 @@ pub enum ButtonKind {
     Danger,
 }
 
+/// One styled inline text span inside a [`rich_text`] paragraph (optionally clickable).
+#[derive(Clone)]
+pub struct RichSpan<M> {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub mono: bool,
+    pub underline: bool,
+    pub color: Option<u32>,
+    pub bg: Option<u32>,
+    pub on_click: Option<M>,
+}
+
 pub(crate) enum Kind<M> {
     Column,
     Row,
@@ -71,7 +85,7 @@ pub(crate) enum Kind<M> {
     Scroll,
     Spacer,
     Divider,
-    Text { text: String, style: TextStyle, tone: Tone, wrap: bool },
+    Text { text: String, style: TextStyle, tone: Tone, color: Option<u32>, wrap: bool },
     Button { label: String, kind: ButtonKind, on_press: Option<M> },
     Checkbox { label: String, checked: bool, on_toggle: Option<M> },
     Toggle { label: String, on: bool, on_toggle: Option<M> },
@@ -80,6 +94,8 @@ pub(crate) enum Kind<M> {
     TextArea { value: String, placeholder: String, on_change: Option<Box<dyn Fn(String) -> M>> },
     Item { label: String, detail: String, selected: bool, on_select: Option<M>, on_activate: Option<M> },
     Progress { permille: u16 },
+    Image { width: u32, height: u32, pixels: Arc<Vec<u32>> },
+    RichText { spans: Vec<RichSpan<M>>, bg: Option<u32>, border: Option<u32> },
 }
 
 impl<M> Kind<M> {
@@ -100,6 +116,8 @@ impl<M> Kind<M> {
             Kind::Item { .. } => 13,
             Kind::Progress { .. } => 14,
             Kind::TextArea { .. } => 15,
+            Kind::Image { .. } => 16,
+            Kind::RichText { .. } => 17,
         }
     }
 
@@ -112,6 +130,7 @@ impl<M> Kind<M> {
             Kind::Input { on_change, .. } => on_change.is_some(),
             Kind::TextArea { on_change, .. } => on_change.is_some(),
             Kind::Item { on_select, on_activate, .. } => on_select.is_some() || on_activate.is_some(),
+            Kind::RichText { spans, .. } => spans.iter().any(|s| s.on_click.is_some()),
             _ => false,
         }
     }
@@ -168,7 +187,7 @@ pub fn divider<M>() -> Node<M> {
 }
 
 fn text_node<M>(text: String, style: TextStyle, tone: Tone) -> Node<M> {
-    node(Kind::Text { text, style, tone, wrap: false })
+    node(Kind::Text { text, style, tone, color: None, wrap: false })
 }
 
 pub fn text<M>(s: impl Into<String>) -> Node<M> {
@@ -232,6 +251,16 @@ pub fn progress<M>(permille: u16) -> Node<M> {
     Node { width: Length::Px(220), ..node(Kind::Progress { permille: permille.min(1000) }) }
 }
 
+/// An inline `ARGB8888` bitmap image (zero-copy `Arc`, aspect-preserving fit within parent width).
+pub fn image<M>(width: u32, height: u32, pixels: Arc<Vec<u32>>) -> Node<M> {
+    node(Kind::Image { width, height, pixels })
+}
+
+/// A word-wrapped rich paragraph supporting mixed bold/mono/colored/clickable inline spans.
+pub fn rich_text<M>(spans: Vec<RichSpan<M>>) -> Node<M> {
+    node(Kind::RichText { spans, bg: None, border: None })
+}
+
 impl<M> Node<M> {
     pub fn padding(mut self, p: u16) -> Self {
         self.padding = p;
@@ -268,6 +297,21 @@ impl<M> Node<M> {
     pub fn tone(mut self, t: Tone) -> Self {
         if let Kind::Text { tone, .. } = &mut self.kind {
             *tone = t;
+        }
+        self
+    }
+    /// Explicit ARGB8888 override colour (text nodes) or box background/border (`rich_text`).
+    pub fn color(mut self, c: Option<u32>) -> Self {
+        if let Kind::Text { color, .. } = &mut self.kind {
+            *color = c;
+        }
+        self
+    }
+    /// Box background and border override (`rich_text` nodes).
+    pub fn box_style(mut self, fill: Option<u32>, stroke: Option<u32>) -> Self {
+        if let Kind::RichText { bg, border, .. } = &mut self.kind {
+            *bg = fill;
+            *border = stroke;
         }
         self
     }

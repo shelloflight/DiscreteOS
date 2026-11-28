@@ -44,6 +44,16 @@ const HOME_CFG_DIR: &[u8] = b".dos";
 const HOME_LEDGER_FILE: &[u8] = b".dos/permissions.toml";
 const HOME_LEDGER_TMP: &[u8] = b".dos/permissions.tmp";
 const HOME_OOBE_FILE: &[u8] = b".dos/oobe.toml";
+const HOME_KEPT_FILE: &[u8] = b".dos/kept.toml";
+const DATA_KEPT_FILE: &[u8] = b"apps/kept.toml";
+
+#[derive(Clone)]
+struct ForeignKeep {
+    path: String,
+    prefix: String,
+    personality: String,
+    sha256: [u8; 32],
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -63,6 +73,7 @@ struct InstalledApp {
     res_vmo: Owned,
     entry_idx: u8,
     pinned: bool,
+    foreign: Option<ForeignKeep>,
 }
 
 struct RunningApp {
@@ -210,7 +221,7 @@ fn discover_apps() -> Vec<InstalledApp> {
                         "appmgr: verified {} ({} v{}, binary {})",
                         manifest.name, manifest.title, manifest.version, manifest.binary
                     );
-                    out.push(InstalledApp { manifest, prog_vmo, res_vmo, entry_idx, pinned });
+                    out.push(InstalledApp { manifest, prog_vmo, res_vmo, entry_idx, pinned, foreign: None });
                 }
                 Err(e) => {
                     println!("appmgr: {} rejected ({})", full, sys::status(e));
@@ -277,6 +288,124 @@ fn save_ledger(ledger: &PermissionLedger) {
     }
     if let Some((dir, _)) = ns.resolve(b"/data") {
         let _ = write_ledger_at(dir, LEDGER_DIR, LEDGER_TMP, LEDGER_FILE, &text);
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xF) as usize] as char);
+    }
+    s
+}
+
+fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (val(b[i * 2])? << 4) | val(b[i * 2 + 1])?;
+    }
+    Some(out)
+}
+
+fn save_kept_apps(apps: &[InstalledApp]) {
+    let mut text = String::new();
+    for a in apps {
+        if let Some(fk) = &a.foreign {
+            text.push_str(&format!(
+                "{}|{}|{}|{}|{}|{}\n",
+                a.manifest.name,
+                a.manifest.title,
+                fk.personality,
+                fk.path,
+                fk.prefix,
+                hex_encode(&fk.sha256)
+            ));
+        }
+    }
+    let ns = fp::Namespace::get();
+    for (vol, dir_name, tmp_path, dst_path) in [
+        (b"/home" as &[u8], HOME_CFG_DIR, b".dos/kept.tmp" as &[u8], HOME_KEPT_FILE),
+        (b"/data", LEDGER_DIR, b"apps/kept.tmp", DATA_KEPT_FILE),
+    ] {
+        if let Some((dir_h, _)) = ns.resolve(vol)
+            && write_ledger_at(dir_h, dir_name, tmp_path, dst_path, &text)
+        {
+            return;
+        }
+    }
+}
+
+fn load_kept_apps(apps: &mut Vec<InstalledApp>) {
+    let ns = fp::Namespace::get();
+    let mut raw = None;
+    for (vol, path) in [(b"/home" as &[u8], HOME_KEPT_FILE), (b"/data", DATA_KEPT_FILE)] {
+        let Some((dir, _)) = ns.resolve(vol) else { continue };
+        let d = fp::Node::from(dir);
+        let got = (|| {
+            let (f, _, size) = d.open(path, 0, fp::R_READ).ok()?;
+            let size = usize::try_from(size).ok()?;
+            if size == 0 || size > 64 * 1024 {
+                return None;
+            }
+            let mut buf = alloc::vec![0u8; size];
+            let n = f.read(0, &mut buf).ok()?;
+            Some(buf[..n].to_vec())
+        })();
+        let _ = d.into_handle();
+        if got.is_some() {
+            raw = got;
+            break;
+        }
+    }
+    let Some(bytes) = raw else { return };
+    let Ok(text) = core::str::from_utf8(&bytes) else { return };
+    for line in text.lines() {
+        if apps.len() >= MAX_APPS {
+            break;
+        }
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.len() != 6 {
+            continue;
+        }
+        let (name, title, pers, path, prefix, hex) = (cols[0], cols[1], cols[2], cols[3], cols[4], cols[5]);
+        let Some(sha256) = hex_decode_32(hex) else { continue };
+        if apps.iter().any(|a| a.manifest.name == name) {
+            continue;
+        }
+        let manifest_toml = format!(
+            "kind = \"app\"\nname = \"{}\"\ntitle = \"{}\"\nversion = \"kept\"\nbinary = \"dcmpl.dx\"\ndescription = \"Kept foreign {} app\"\npinned = false\n[permissions]\nrequired = [\"window\", \"gpu:render\"]\noptional = [\"files:read\", \"files:write\", \"net:client\"]\nprompt = []\n[quota]\nmemory = \"256M\"\nhandles = 512\nthreads = 32\n",
+            name, title, pers
+        );
+        if let Ok(manifest) = dosapp::parse_manifest(manifest_toml.as_bytes()) {
+            let entry_idx = apps.len() as u8;
+            apps.push(InstalledApp {
+                manifest,
+                prog_vmo: Owned::default(),
+                res_vmo: Owned::default(),
+                entry_idx,
+                pinned: false,
+                foreign: Some(ForeignKeep {
+                    path: String::from(path),
+                    prefix: String::from(prefix),
+                    personality: String::from(pers),
+                    sha256,
+                }),
+            });
+        }
     }
 }
 
@@ -374,6 +503,10 @@ impl AppMgr {
         let Some(app) = self.apps.get(app_idx) else {
             return Err(fp::ERR_NOT_FOUND);
         };
+        if let Some(fk) = app.foreign.clone() {
+            let app_name = app.manifest.name.clone();
+            return self.spawn_kept_foreign(&app_name, &fk, effective, active);
+        }
         let app_name = app.manifest.name.clone();
         let prog_vmo = app.prog_vmo.raw();
         let res_vmo = app.res_vmo.raw();
@@ -428,12 +561,23 @@ impl AppMgr {
         if has(Permission::NetStatus) {
             ep_specs.push("net.status");
         }
+        if has(Permission::NetClient) {
+            ep_specs.push("net.client");
+            if !ep_specs.contains(&"clock.time") {
+                ep_specs.push("clock.time");
+            }
+        }
         if has(Permission::NetControl) {
             ep_specs.push("net.control");
         }
+        if has(Permission::GpuRender) {
+            ep_specs.push("gpu.render");
+        }
         if has(Permission::SystemQuery) {
             ep_specs.push("log.read");
-            ep_specs.push("clock.time");
+            if !ep_specs.contains(&"clock.time") {
+                ep_specs.push("clock.time");
+            }
             if let Some(mch) = self.mgr_link("manager.services-ro", &app_name) {
                 push_h(&mut hs, mch, tool::TAG_MANAGER);
             }
@@ -652,6 +796,222 @@ impl AppMgr {
             }
         }
         killed
+    }
+
+    fn keep_foreign_app(&mut self, name: &str, title: &str, path: &str, prefix: &str) -> Result<(), i64> {
+        if name.is_empty()
+            || name.len() > 20
+            || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            || path.is_empty()
+            || !path.starts_with('/')
+            || prefix == "/"
+        {
+            return Err(sys::ERR_INVALID_ARGS);
+        }
+        let bytes = read_ns_file(path.as_bytes(), MAX_BUNDLE_BYTES)?;
+        let personality = if bytes.len() >= 2 && &bytes[..2] == b"MZ" {
+            "win"
+        } else if bytes.len() >= 4 && &bytes[..4] == b"\x7FELF" {
+            "linux"
+        } else {
+            return Err(sys::ERR_BAD_SIGNATURE);
+        };
+        let digest = doscrypt::sha2::sha256(&bytes);
+        let disp_title = if title.is_empty() { name } else { title };
+        let manifest_toml = format!(
+            "kind = \"app\"\nname = \"{}\"\ntitle = \"{}\"\nversion = \"kept\"\nbinary = \"dcmpl.dx\"\ndescription = \"Kept foreign {} app\"\npinned = false\n[permissions]\nrequired = [\"window\", \"gpu:render\"]\noptional = [\"files:read\", \"files:write\", \"net:client\"]\nprompt = []\n[quota]\nmemory = \"256M\"\nhandles = 512\nthreads = 32\n",
+            name, disp_title, personality
+        );
+        let manifest = dosapp::parse_manifest(manifest_toml.as_bytes()).map_err(|_| sys::ERR_INVALID_ARGS)?;
+        let fk = ForeignKeep {
+            path: String::from(path),
+            prefix: String::from(prefix),
+            personality: String::from(personality),
+            sha256: digest,
+        };
+        if let Some(existing) = self.apps.iter_mut().find(|a| a.manifest.name == name) {
+            existing.manifest = manifest;
+            existing.foreign = Some(fk);
+        } else {
+            if self.apps.len() >= MAX_APPS {
+                return Err(sys::ERR_NO_RESOURCES);
+            }
+            let entry_idx = self.apps.len() as u8;
+            self.apps.push(InstalledApp {
+                manifest,
+                prog_vmo: Owned::default(),
+                res_vmo: Owned::default(),
+                entry_idx,
+                pinned: false,
+                foreign: Some(fk),
+            });
+            if self.awmi != 0 {
+                let a = &self.apps[self.apps.len() - 1];
+                let _ = awmi::register_launcher_app(
+                    self.awmi,
+                    a.entry_idx,
+                    a.manifest.title.as_bytes(),
+                    a.manifest.name.as_bytes(),
+                    a.pinned,
+                );
+            }
+        }
+        save_kept_apps(&self.apps);
+        println!("appmgr: kept foreign {} app '{}' -> {} (prefix {})", personality, name, path, prefix);
+        Ok(())
+    }
+
+    fn run_foreign_once(&mut self, path: &str, prefix: &str) -> Result<(), i64> {
+        if path.is_empty() || !path.starts_with('/') || prefix == "/" {
+            return Err(sys::ERR_INVALID_ARGS);
+        }
+        let bytes = read_ns_file(path.as_bytes(), MAX_BUNDLE_BYTES)?;
+        let personality = if bytes.len() >= 2 && &bytes[..2] == b"MZ" {
+            "win"
+        } else if bytes.len() >= 4 && &bytes[..4] == b"\x7FELF" {
+            "linux"
+        } else {
+            return Err(sys::ERR_BAD_SIGNATURE);
+        };
+        let digest = doscrypt::sha2::sha256(&bytes);
+        let leaf = path.rsplit('/').next().unwrap_or("foreign");
+        let fk = ForeignKeep {
+            path: String::from(path),
+            prefix: String::from(prefix),
+            personality: String::from(personality),
+            sha256: digest,
+        };
+        let active = self.active_identity();
+        let perms = Permission::Window.bit()
+            | Permission::GpuRender.bit()
+            | Permission::FilesRead.bit()
+            | Permission::FilesWrite.bit()
+            | Permission::NetClient.bit();
+        self.spawn_kept_foreign(leaf, &fk, perms, &active)
+    }
+
+    fn spawn_kept_foreign(
+        &mut self,
+        app_name: &str,
+        fk: &ForeignKeep,
+        effective: u32,
+        active: &IdentityInfo,
+    ) -> Result<(), i64> {
+        if self.mgr == 0 {
+            return Err(sys::ERR_BAD_STATE);
+        }
+        let bytes = read_ns_file(fk.path.as_bytes(), MAX_BUNDLE_BYTES)?;
+        let digest = doscrypt::sha2::sha256(&bytes);
+        if digest != fk.sha256 {
+            println!("appmgr: kept app '{}' refused: binary SHA-256 changed since Keep", app_name);
+            return Err(sys::ERR_BAD_SIGNATURE);
+        }
+        let img_vmo = sys::vmo_create(bytes.len().max(1) as u64)?;
+        if sys::vmo_write(img_vmo, 0, &bytes) != 0 {
+            sys::handle_close(img_vmo);
+            return Err(sys::ERR_BAD_STATE);
+        }
+        let leaf = fk.path.rsplit('/').next().unwrap_or(app_name);
+        let app_dir = match fk.path.rfind('/') {
+            Some(0) | None => "/",
+            Some(i) => &fk.path[..i],
+        };
+        // Prepare explicit prefix (optional) + read-only app_dir namespace handles (max 3 handles).
+        let mut msg_hs: Vec<sys::MsgHandle> = Vec::new();
+        msg_hs.push(sys::MsgHandle { handle: img_vmo, rights: sys::RIGHTS_SAME });
+        let mut ns = NsBuilder::new();
+        let mut ns_added = 0usize;
+        let ns_root = fp::Namespace::get();
+        if !fk.prefix.is_empty() && fk.prefix != "/" {
+            let pfx_rights = fp::R_READ | if (effective & Permission::FilesWrite.bit()) != 0 { fp::R_WRITE } else { 0 };
+            if let Some((vol, rest)) = ns_root.resolve(fk.prefix.as_bytes()) {
+                let vn = fp::Node::from(vol);
+                let opened = if rest.is_empty() {
+                    vn.clone_with(pfx_rights).ok()
+                } else {
+                    vn.open(rest, fp::O_DIRECTORY | fp::O_CREATE, pfx_rights)
+                        .or_else(|_| vn.open(rest, fp::O_DIRECTORY, fp::R_READ))
+                        .ok()
+                        .map(|(n, _, _)| n)
+                };
+                if let Some(node) = opened {
+                    ns.add(fk.prefix.as_bytes(), node);
+                    ns_added += 1;
+                }
+                let _ = vn.into_handle();
+            }
+        }
+        if app_dir != "/" && app_dir != fk.prefix && ns_added < 2
+            && let Some((vol, rest)) = ns_root.resolve(app_dir.as_bytes())
+        {
+            let vn = fp::Node::from(vol);
+            let opened = if rest.is_empty() {
+                vn.clone_with(fp::R_READ).ok()
+            } else {
+                vn.open(rest, fp::O_DIRECTORY, fp::R_READ).ok().map(|(n, _, _)| n)
+            };
+            if let Some(node) = opened {
+                ns.add(app_dir.as_bytes(), node);
+                ns_added += 1;
+            }
+            let _ = vn.into_handle();
+        }
+        if ns_added > 0 {
+            let mut out = [SpawnHandle::default(); 4];
+            if let Ok(n) = ns.finish(&mut out) {
+                for sh in &out[..n] {
+                    msg_hs.push(sys::MsgHandle { handle: sh.handle, rights: sys::RIGHTS_SAME });
+                }
+            }
+        }
+        let mut argv = String::new();
+        if !fk.prefix.is_empty() && fk.prefix != "/" {
+            argv.push_str("--prefix ");
+            argv.push_str(&fk.prefix);
+            argv.push(' ');
+        }
+        if app_dir != "/" {
+            argv.push_str("--app-dir ");
+            argv.push_str(app_dir);
+            argv.push(' ');
+        }
+        argv.push_str(&fk.personality);
+        argv.push(' ');
+        argv.push_str(leaf);
+
+        let mut req = alloc::vec![0u8; HEADER + app_name.len() + 1 + argv.len()];
+        Header { txid: 0, op: svc::MGR_SPAWN_FOREIGN, status: 0, a: u64::from(effective), b: 0 }.put(&mut req);
+        req[HEADER..HEADER + app_name.len()].copy_from_slice(app_name.as_bytes());
+        req[HEADER + app_name.len()] = 0;
+        req[HEADER + app_name.len() + 1..].copy_from_slice(argv.as_bytes());
+        let mut rep = [0u8; HEADER];
+        let mut rh = [0 as Handle; 1];
+        let (n, nh) = sys::channel_call_h(self.mgr, &req, &msg_hs, &mut rep, &mut rh, CALL_NS)?;
+        let h = Header::get(&rep[..n]).ok_or(sys::ERR_BAD_STATE)?;
+        if h.status != 0 || nh == 0 {
+            if nh > 0 && rh[0] != 0 {
+                sys::handle_close(rh[0]);
+            }
+            return Err(if h.status != 0 { i64::from(h.status) } else { sys::ERR_BAD_STATE });
+        }
+        let proc = rh[0];
+        let inst_id = self.next_inst;
+        self.next_inst = self.next_inst.wrapping_add(1).max(1);
+        self.port.arm(proc, sys::TERMINATED, KEY_PROC_BASE + u64::from(inst_id));
+        self.running.push(RunningApp {
+            inst_id,
+            app_name: String::from(app_name),
+            proc: Owned::from_raw(proc),
+            granted_perms: effective,
+        });
+        println!(
+            "appmgr: launched kept foreign {} app '{}' for '{}' (perms: {})",
+            fk.personality,
+            app_name,
+            active.name_str(),
+            dosapp::format_perm_mask(effective)
+        );
+        Ok(())
     }
 
     fn reap(&mut self, inst_id: u32) {
@@ -1005,7 +1365,44 @@ impl AppMgr {
                 println!("appmgr: {} {} taskbar", if pinned { "pinned" } else { "unpinned" }, name);
                 (0, 0, 0, Vec::new())
             }
-            wire::OP_LAUNCH | wire::OP_STOP | wire::OP_SET_PERM | wire::OP_INSTALL_CHECK | wire::OP_SET_PIN => {
+            wire::OP_KEEP_FOREIGN if role == Role::Admin => {
+                // payload: `<name>\0<title>\0<path>\0<prefix>\0`
+                let parts: Vec<&[u8]> = payload.split(|&b| b == 0).take(4).collect();
+                if parts.len() < 4 {
+                    return (sys::ERR_INVALID_ARGS, 0, 0, Vec::new());
+                }
+                let Ok(kname) = core::str::from_utf8(parts[0]) else {
+                    return (sys::ERR_INVALID_ARGS, 0, 0, Vec::new());
+                };
+                let Ok(ktitle) = core::str::from_utf8(parts[1]) else {
+                    return (sys::ERR_INVALID_ARGS, 0, 0, Vec::new());
+                };
+                let Ok(kpath) = core::str::from_utf8(parts[2]) else {
+                    return (sys::ERR_INVALID_ARGS, 0, 0, Vec::new());
+                };
+                let Ok(kprefix) = core::str::from_utf8(parts[3]) else {
+                    return (sys::ERR_INVALID_ARGS, 0, 0, Vec::new());
+                };
+                match self.keep_foreign_app(kname, ktitle, kpath, kprefix) {
+                    Ok(()) => (0, 0, 0, Vec::new()),
+                    Err(e) => (e, 0, 0, Vec::new()),
+                }
+            }
+            wire::OP_RUN_FOREIGN if role == Role::Admin => {
+                // payload: `<path>\0<prefix>\0`
+                let parts: Vec<&[u8]> = payload.split(|&b| b == 0).take(2).collect();
+                if parts.len() < 2 {
+                    return (sys::ERR_INVALID_ARGS, 0, 0, Vec::new());
+                }
+                let (Ok(fpath), Ok(fprefix)) = (core::str::from_utf8(parts[0]), core::str::from_utf8(parts[1])) else {
+                    return (sys::ERR_INVALID_ARGS, 0, 0, Vec::new());
+                };
+                match self.run_foreign_once(fpath, fprefix) {
+                    Ok(()) => (0, 0, 0, Vec::new()),
+                    Err(e) => (e, 0, 0, Vec::new()),
+                }
+            }
+            wire::OP_LAUNCH | wire::OP_STOP | wire::OP_SET_PERM | wire::OP_INSTALL_CHECK | wire::OP_SET_PIN | wire::OP_KEEP_FOREIGN => {
                 (sys::ERR_ACCESS_DENIED, 0, 0, Vec::new())
             }
             _ => (sys::ERR_NOT_SUPPORTED, 0, 0, Vec::new()),
@@ -1024,6 +1421,7 @@ fn main(s: *const Startup) -> i32 {
     let awmi = awmi::launcher_endpoint();
     let identity = idwire::query_endpoint();
     let mut apps = discover_apps();
+    load_kept_apps(&mut apps);
     // On an installed system: once OOBE is completed, hide the installer/setup app completely
     // (no Install D-OS app in dock, launcher, or app list). While OOBE is pending on a CLI-installed
     // disk, keep `oobe` unpinned for its one-time run.

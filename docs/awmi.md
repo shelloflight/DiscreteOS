@@ -16,7 +16,8 @@ there. Fonts, the toolkit, themes, the launcher and accessibility are described 
 
 **Code:** `user/lib/awmi` (`dosawmi`: `no_std`, `#![forbid(unsafe_code)]` geometry and bounded damage
 tracking, alpha compositing, rounded/hairline drawing, built-in 8x16 font, theme, window manager,
-dock, launcher, lock screen, permission prompt, wire codecs), `user/awmi` (`awmi.dsvc`,
+dock, launcher, lock screen, permission prompt, wire codecs), `user/lib/vk` (`dosvk` Vulkan 1.3
+compositor backend over `gpu.render`), `user/awmi` (`awmi.dsvc`,
 `awmi-demo.dsvc`, `console.dx` bundled in `terminal.dapp`), `user/lib/libd/src/awmi.rs` (client
 protocol), `user/init/services/awmi.dman`, `awmi-demo.dman`.
 **Tests:** `awmi-host`, `awmi-virtio`, `awmi-gop`, `desktop-virtio`, `desktop-gop`, `identity-tpm`, `apps-virtio`.
@@ -123,7 +124,7 @@ awmi = ["indicator"]   # set the dock's security alert
 awmi = ["launcher"]    # register up to 16 .dapp launcher/dock entries and trigger permission prompts (appmgr only)
 ```
 
-`awmi.dsvc` itself holds `manager = ["power"]` (strictly shutdown/reboot/suspend for the launcher power menu), `gpu = ["display"]`, `audio = ["control"]` (microphone and mute state),
+`awmi.dsvc` itself holds `manager = ["power"]` (strictly shutdown/reboot/suspend for the launcher power menu), `gpu = ["display", "render"]` (Atomic KMS scanout and `dosvk` Vulkan 1.3 compositing), `audio = ["control"]` (microphone and mute state),
 `net = ["status"]` (read-only link state), `identity = ["session"]` (exclusively for lock/login
 authentication), `devmgr.input`, `terminal.display`, `clock.time`, and `namespace = ["*"]` (read-only
 `/sys` for fonts/themes, per-identity launcher file lookup, and writable `/home/.dos/settings.toml` on installed systems).
@@ -161,17 +162,23 @@ settings, payload = the theme's colours), `EVT_PERM_RESULT` (929, `awmi.launcher
 
 Window programs that ship with the desktop, all ordinary `awmi.window` clients:
 
-- Core `.dapp` native apps (`terminal.dapp`, `files.dapp`, `editor.dapp`, `settings.dapp`,
-  `sysmon.dapp`): managed and launched by `appmgr.dsvc` ([apps.md](apps.md)). `terminal.dapp`
-  bundles `console.dx` and connects to `terminal.view`, opening automatically on a desktop session.
+- Core `.dapp` native apps (`terminal.dapp`, `files.dapp`, `editor.dapp`, `browse.dapp`,
+  `settings.dapp`, `sysmon.dapp`, `oobe.dapp`): managed and launched by `appmgr.dsvc`
+  ([apps.md](apps.md)). `terminal.dapp` bundles `console.dx` and connects to `terminal.view`,
+  opening automatically on a desktop session.
 - `awmi-demo.dsvc`: the toolkit's example apps, Widgets (a tour of the controls, all local to its
   window, with a theme preview that re-themes only that window) and About D-OS (the
   shortcuts), from the launcher or `gui demo`.
 
 ## Trade-offs
 
-- Compositing is on the CPU into RAM backbuffers (never reading write-combining memory back),
-  damage-tracked so idle desktops cost nothing; GPU-shader compositing comes later.
+- **Vulkan 1.3 compositing with automatic CPU/GOP fallback:** Once a PCI GPU (`amdgpu.ddrv` or
+  `virtio-gpu.ddrv`) comes online, `awmi.dsvc` lazily initializes `dosvk::VkDevice` over
+  `gpu.render` (skipped when `display = firmware` is set in `BOOT.CFG`), submits timeline-synced
+  hardware packets on composited frames, and bypasses compositing via fullscreen direct-scanout
+  KMS planes whenever an opaque undecorated surface covers an entire output (with no modal
+  overlay active). Systems without a hardware render queue fall back seamlessly to damage-tracked
+  CPU compositing into RAM backbuffers (never reading write-combining memory back).
 - The chrome is drawn with the shipped vector fonts; without them (a damaged system volume) the
   built-in 8x16 bitmap font keeps the desktop usable.
 - The window chrome and the launcher are drawn by the compositor, never by clients, so a program

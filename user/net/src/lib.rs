@@ -38,7 +38,7 @@ const KEY_DEVMGR: u64 = 2;
 const KEY_NIC: u64 = 3;
 const KEY_CLIENT_BASE: u64 = 100;
 
-const NIC_SLOTS: u32 = 32;
+const NIC_SLOTS: u32 = 64;
 const NIC_SLOT_BYTES: u32 = 2048;
 const HOME_CFG_DIR: &[u8] = b".dos";
 const HOME_NET_FILE: &[u8] = b".dos/network.toml";
@@ -286,6 +286,7 @@ struct ClientSock {
     is_udp: bool,
     ring: IoRing,
     pending_recv: Option<Sqe>,
+    pending_send: Option<Sqe>,
 }
 
 struct NetSvc {
@@ -813,6 +814,7 @@ impl NetSvc {
                     is_udp: true,
                     ring,
                     pending_recv: None,
+                    pending_send: None,
                 });
                 Self::reply(ch, h.txid, h.op, 0, u64::from(sock_id), 0);
             }
@@ -847,34 +849,13 @@ impl NetSvc {
         let mut wake: Vec<(u64, u32)> = Vec::new();
         for s in &mut self.sockets {
             // Pull new SQEs (always allow RING_SEND even while a RING_RECV is pending so
-            // full-duplex interactive protocols like SSH never stall on an idle recv).
-            while let Some(sqe) = s.ring.pop_sq() {
+            // full-duplex interactive protocols never stall on an idle recv).
+            while s.pending_send.is_none()
+                && let Some(sqe) = s.ring.pop_sq()
+            {
                 match sqe.op {
                     net::RING_SEND => {
-                        if let Some(src) = s.ring.data(sqe.buf_off, sqe.buf_len) {
-                            let bytes = src.to_vec();
-                            let sent = if s.is_udp {
-                                let ip = net::unpack_ipv4(sqe.b);
-                                let port = ((sqe.b >> 32) & 0xFFFF) as u16;
-                                if nic.stack.udp_send(s.sock_id, ip, port, &bytes, now) {
-                                    bytes.len()
-                                } else {
-                                    0
-                                }
-                            } else {
-                                nic.stack.tcp_send(s.sock_id, &bytes, now)
-                            };
-                            let status = if sent > 0 || bytes.is_empty() {
-                                0
-                            } else {
-                                sys::ERR_PEER_CLOSED as i32
-                            };
-                            s.ring.push_cq(Cqe { id: sqe.id, status, a: sent as u64 });
-                            wake.push((s.client_id, s.sock_id));
-                        } else {
-                            s.ring.push_cq(Cqe { id: sqe.id, status: sys::ERR_INVALID_ARGS as i32, a: 0 });
-                            wake.push((s.client_id, s.sock_id));
-                        }
+                        s.pending_send = Some(sqe);
                     }
                     net::RING_RECV => {
                         s.pending_recv = Some(sqe);
@@ -883,6 +864,42 @@ impl NetSvc {
                         s.ring.push_cq(Cqe { id: sqe.id, status: sys::ERR_INVALID_ARGS as i32, a: 0 });
                         wake.push((s.client_id, s.sock_id));
                     }
+                }
+            }
+
+            // Try to satisfy a pending SEND SQE without falsely closing if TX buffer is temporarily full.
+            if let Some(sqe) = s.pending_send {
+                if let Some(src) = s.ring.data(sqe.buf_off, sqe.buf_len) {
+                    let bytes = src.to_vec();
+                    let sent = if s.is_udp {
+                        let ip = net::unpack_ipv4(sqe.b);
+                        let port = ((sqe.b >> 32) & 0xFFFF) as u16;
+                        if nic.stack.udp_send(s.sock_id, ip, port, &bytes, now) {
+                            bytes.len()
+                        } else {
+                            0
+                        }
+                    } else {
+                        nic.stack.tcp_send(s.sock_id, &bytes, now)
+                    };
+                    if sent > 0 || bytes.is_empty() {
+                        s.pending_send = None;
+                        s.ring.push_cq(Cqe { id: sqe.id, status: 0, a: sent as u64 });
+                        wake.push((s.client_id, s.sock_id));
+                    } else if s.is_udp
+                        || !matches!(
+                            nic.stack.tcp_state(s.sock_id),
+                            Some(TcpState::Established | TcpState::CloseWait)
+                        )
+                    {
+                        s.pending_send = None;
+                        s.ring.push_cq(Cqe { id: sqe.id, status: sys::ERR_PEER_CLOSED as i32, a: 0 });
+                        wake.push((s.client_id, s.sock_id));
+                    }
+                } else {
+                    s.pending_send = None;
+                    s.ring.push_cq(Cqe { id: sqe.id, status: sys::ERR_INVALID_ARGS as i32, a: 0 });
+                    wake.push((s.client_id, s.sock_id));
                 }
             }
 
@@ -907,7 +924,7 @@ impl NetSvc {
                         s.pending_recv = None;
                         let want = avail.min(sqe.buf_len as usize);
                         if let Some(dst) = s.ring.data_mut(sqe.buf_off, want as u32) {
-                            let got = nic.stack.tcp_recv(s.sock_id, dst);
+                            let got = nic.stack.tcp_recv(s.sock_id, dst, now);
                             s.ring.push_cq(Cqe { id: sqe.id, status: 0, a: got as u64 });
                         } else {
                             s.ring.push_cq(Cqe { id: sqe.id, status: sys::ERR_INVALID_ARGS as i32, a: 0 });
@@ -928,7 +945,12 @@ impl NetSvc {
                 }
             }
         }
+        let mut notified: Vec<u64> = Vec::new();
         for (cid, sid) in wake {
+            if notified.contains(&cid) {
+                continue;
+            }
+            notified.push(cid);
             let ch = self.client_ch(cid);
             if ch != 0 {
                 proto::send(ch, net::OP_SOCK_EVENT, u64::from(sid), 0);
@@ -969,11 +991,17 @@ impl NetSvc {
                 }
             }
 
-            // Complete DNS responses.
+            // Complete DNS responses (both resolved and fast-fail NXDOMAIN).
             while let Some(res) = nic.stack.poll_dns_result() {
                 if let Some(pos) = self.pending_dns.iter().position(|d| d.query_id == res.query_id) {
                     let call = self.pending_dns.remove(pos);
                     Self::reply(call.ch, call.txid, net::OP_DNS_RESOLVE, 0, net::pack_ipv4(res.ip), u64::from(res.ttl));
+                }
+            }
+            while let Some(qid) = nic.stack.poll_dns_failed() {
+                if let Some(pos) = self.pending_dns.iter().position(|d| d.query_id == qid) {
+                    let call = self.pending_dns.remove(pos);
+                    Self::reply(call.ch, call.txid, net::OP_DNS_RESOLVE, sys::ERR_BAD_STATE as i32, 0, 0);
                 }
             }
 
@@ -991,6 +1019,7 @@ impl NetSvc {
                         is_udp: false,
                         ring: pc.ring,
                         pending_recv: None,
+                        pending_send: None,
                     });
                 } else if st.is_none() || st == Some(TcpState::Closed) {
                     let pc = self.pending_connects.remove(i);
@@ -1107,14 +1136,18 @@ fn main(s: *const Startup) -> i32 {
                 .nic
                 .as_ref()
                 .is_some_and(|n| n.stack.dhcp_state != DhcpState::Bound);
-        let wait = if busy { 5 * MS } else { 50 * MS };
-        if let Some((key, _)) = svc_state.port.wait(wait) {
-            match key {
-                KEY_CTL => svc_state.handle_ctl(),
-                KEY_DEVMGR => svc_state.handle_devmgr(),
-                KEY_NIC => svc_state.handle_nic(),
-                k if k >= KEY_CLIENT_BASE => svc_state.handle_client(k - KEY_CLIENT_BASE),
-                _ => {}
+        let wait = if busy { MS } else { 50 * MS };
+        if let Some((mut key, _)) = svc_state.port.wait(wait) {
+            for _ in 0..17 {
+                match key {
+                    KEY_CTL => svc_state.handle_ctl(),
+                    KEY_DEVMGR => svc_state.handle_devmgr(),
+                    KEY_NIC => svc_state.handle_nic(),
+                    c if c >= KEY_CLIENT_BASE => svc_state.handle_client(c - KEY_CLIENT_BASE),
+                    _ => {}
+                }
+                let Some((k2, _)) = svc_state.port.wait(0) else { break };
+                key = k2;
             }
         }
         svc_state.pump_stack();

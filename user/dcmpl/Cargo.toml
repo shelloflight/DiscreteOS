@@ -24,6 +24,7 @@ shstk = false
 
 [dependencies]
 libd = { path = "../lib/libd", features = ["alloc"] }
+dosvk = { path = "../lib/vk", features = ["libd"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

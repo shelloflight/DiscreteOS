@@ -19,9 +19,12 @@ dependencies = [
  "dosapp",
  "dosaudio",
  "dosawmi",
+ "doscrypt",
  "dosfont",
  "dosid",
+ "dosnet",
  "dosui",
+ "dosweb",
  "libd",
 ]
 
@@ -42,6 +45,7 @@ dependencies = [
  "dosfont",
  "dosid",
  "dosui",
+ "dosvk",
  "libd",
 ]
 
@@ -56,6 +60,7 @@ dependencies = [
 name = "dcmpl"
 version = "0.1.0"
 dependencies = [
+ "dosvk",
  "libd",
 ]
 
@@ -130,6 +135,17 @@ dependencies = [
  "dosawmi",
  "dosfont",
 ]
+
+[[package]]
+name = "dosvk"
+version = "0.1.0"
+dependencies = [
+ "libd",
+]
+
+[[package]]
+name = "dosweb"
+version = "0.1.0"
 
 [[package]]
 name = "fstest"

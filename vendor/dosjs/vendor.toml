@@ -1,0 +1,12 @@
+# Sandboxed freestanding C17 JavaScript (ES6+) engine for Browser (`browse.dapp`).
+# Zero external dependencies, strict W^X (no JIT / no vmex), bounded step/memory budgets.
+name = "dosjs"
+c_std = "c17"
+includes = ["include"]
+defines = ["DOSJS_FREESTANDING=1"]
+sources = [
+    "src/dosjs_core.c",
+    "src/dosjs_parse.c",
+    "src/dosjs_eval.c",
+    "src/dosjs_dom.c",
+]

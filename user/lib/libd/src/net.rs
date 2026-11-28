@@ -388,7 +388,7 @@ pub fn ping(ch: Handle, ip: [u8; 4], seq: u16, timeout_ms: u32) -> Result<(u32, 
 // ---- Zero-copy IoRing TCP stream ----------------------------------------------------------------
 
 const SOCK_RING_SLOTS: u32 = 8;
-const SOCK_SLOT_BYTES: u32 = 4096;
+const SOCK_SLOT_BYTES: u32 = 32_768;
 
 pub struct TcpStream {
     ch: Handle,
@@ -442,9 +442,13 @@ impl TcpStream {
         Ok(Self { ch, sock_id: h.a as u32, ring, next_id: 1, recv_id: 0, stashed_rx: None })
     }
 
-    fn drain_events(&self) {
+    fn drain_events(&self) -> bool {
+        let mut got = false;
         let mut tmp = [0u8; HEADER];
-        while sys::channel_read(self.ch, &mut tmp, 0).is_ok() {}
+        while sys::channel_read(self.ch, &mut tmp, 0).is_ok() {
+            got = true;
+        }
+        got
     }
 
     fn kick(&self) {
@@ -474,7 +478,7 @@ impl TcpStream {
 
         let dl = sys::clock_ns().saturating_add(5_000 * MS);
         loop {
-            self.drain_events();
+            let drained = self.drain_events();
             while let Some(cqe) = self.ring.pop_cq() {
                 if self.recv_id != 0 && cqe.id == self.recv_id {
                     self.recv_id = 0;
@@ -492,11 +496,14 @@ impl TcpStream {
                     return Ok(cqe.a as usize);
                 }
             }
+            if drained {
+                continue;
+            }
             let now = sys::clock_ns();
             if now >= dl {
                 return Err(sys::ERR_TIMED_OUT);
             }
-            let _ = sys::object_wait(self.ch, sys::READABLE | sys::PEER_CLOSED, (dl - now).min(20 * MS));
+            let _ = sys::object_wait(self.ch, sys::READABLE | sys::PEER_CLOSED, (dl - now).min(5 * MS));
         }
     }
 
@@ -540,7 +547,7 @@ impl TcpStream {
 
         let dl = sys::clock_ns().saturating_add(u64::from(timeout_ms) * MS);
         loop {
-            self.drain_events();
+            let drained = self.drain_events();
             while let Some(cqe) = self.ring.pop_cq() {
                 if cqe.id == self.recv_id {
                     self.recv_id = 0;
@@ -556,14 +563,17 @@ impl TcpStream {
                     return Ok(got);
                 }
             }
+            if drained {
+                continue;
+            }
             let now = sys::clock_ns();
             if now >= dl {
-                return Err(sys::ERR_TIMED_OUT);
+                return Err(if timeout_ms == 0 { sys::ERR_SHOULD_WAIT } else { sys::ERR_TIMED_OUT });
             }
             if sys::object_wait(self.ch, sys::PEER_CLOSED, 0).is_ok() {
                 return Err(sys::ERR_PEER_CLOSED);
             }
-            let _ = sys::object_wait(self.ch, sys::READABLE | sys::PEER_CLOSED, (dl - now).min(20 * MS));
+            let _ = sys::object_wait(self.ch, sys::READABLE | sys::PEER_CLOSED, (dl - now).min(2 * MS));
         }
     }
 
@@ -579,6 +589,7 @@ impl TcpStream {
         Header { txid: 0, op: OP_SOCK_CLOSE, status: 0, a: u64::from(self.sock_id), b: 0 }.put(&mut req);
         let mut rep = [0u8; HEADER];
         let _ = sys::channel_call(self.ch, &req, &mut rep, 1_000 * MS);
+        self.drain_events();
         self.sock_id = 0;
     }
 }

@@ -21,10 +21,14 @@ once `sys:` mounts, and `devmgr` grants each GPU driver a read-only vendor-scope
 - `vendor/firmware/{virtio,amdgpu,nvidia,xe}` (read-only firmware manifests and official signed
   firmware blobs packaged into `sys:/firmware/<vendor>/`, including 43 signed AMD blobs covering
   RDNA 2, RDNA 3, Ryzen 7000/9000 DCN 3.1.5 iGPUs, and RDNA 4 / RX 9070 DCN 4.0.1).
+- `user/lib/vk` (`dosvk`: `no_std` user-space Vulkan 1.3 runtime over `gpu.render` with strict
+  SPIR-V validation and bounded compute evaluation, triangle rasterizer, AMD RDNA PM4/SDMA and
+  VirtIO-GPU Venus/VirGL command encoders, timeline fence tracking, and automatic software
+  fallback).
 - `user/devmgr/src/{gpu_drv,virtio_gpu,amdgpu,xe,nvgpu}.rs`, `user/gpu` (`gpu.dsvc`),
   `user/lib/libd/src/gpu.rs`, `user/init/services/gpu.dman`.
 
-**Tests:** `gpu-host`, `gpu-virtio`, `gpu-virtio-amd`, `gpu-gop`, `gpu-shell`.
+**Tests:** `gpu-host`, `vk-host`, `gpu-virtio`, `gpu-virtio-amd`, `gpu-gop`, `gpu-shell`.
 The compositor and window manager built on `gpu.display` is D-AWMI ([awmi.md](awmi.md)).
 
 ## Architecture
@@ -37,6 +41,7 @@ The compositor and window manager built on `gpu.display` is D-AWMI ([awmi.md](aw
 | `nvgpu.ddrv` | NVIDIA Open-GSP / `nvkms` user-space DRM driver (`sys:/bin/nvgpu.ddrv`, PCI `10DE:*` class `03.*`): loads with read-only `sys:/firmware/nvidia/`, verifies the freestanding C++20 `dosdrm` vendor runtime, initializes GEM/GPU-VM/timeline `syncobj` tables, and keeps display scanout safely on UEFI GOP until GSP-RM + `nvkms` attach native KMS pipes. |
 | `xe.ddrv` | Intel Xe / Iris / Arc user-space DRM driver (`sys:/bin/xe.ddrv`, PCI `8086:*` class `03.*`): loads with read-only `sys:/firmware/xe/`, verifies the `dosdrm` C17/C++20 vendor shim, initializes GEM/GPU-VM/timeline `syncobj` tables, and keeps display scanout safely on UEFI GOP until Xe display + GuC attach native KMS pipes. |
 | `gpu.dsvc` | Exposes capability-separated `gpu.query`, `gpu.display`, and `gpu.render` endpoints, enforces per-client GEM/VM/context ownership isolation, guards interactive mode switches with a 12-second `ModeRevertGuard`, and transparently reconnects adapters across driver restarts. |
+| `dosvk` (`user/lib/vk`) | User-space Vulkan 1.3 runtime executing strictly inside client/compositor address spaces (never in `gpu.dsvc` or `.ddrv`). Prioritizes hardware `gpu.render` queues on AMD RDNA (`amdgpu.ddrv` PM4/SDMA) and QEMU VirtIO-GPU (`virtio-gpu.ddrv` Venus/VirGL), with automatic software rasterization fallback and bounded W^X-safe SPIR-V validation. |
 
 ## Kernel & Build Foundations
 
@@ -103,6 +108,9 @@ The shell holds `gpu = ["query"]` and `awmi = ["admin"]` and provides:
   end-to-end across IP Discovery, AtomBIOS, PSP/SMU/DMCUB, DML2, DSC 1.2a, DP 1.4/2.1 UHBR,
   HDMI 2.1 FRL, 240/540 Hz modeset & OTG stall rollback, VRR, HDR10, HW cursor, OSSSYS IH, HPD
   hotplug, GMC VM, GFX/SDMA/MES CS, S3 suspend/resume, and 10,000 additional fuzz rounds).
+- `vk-host`: `dosvk` unit tests (Vulkan 1.3 device/buffer/image/swapchain/command-buffer/fence
+  lifecycle, SPIR-V magic/version/bounds validation, triangle rasterization with depth & alpha
+  blending, AMD PM4/SDMA and VirtIO-GPU packet encoding).
 - `gpu-virtio` / `gpu-virtio-amd`: QEMU tests under Intel VT-d and AMD-Vi verifying late
   `sys:/bin/virtio-gpu.ddrv` loading, `sys:/firmware/virtio/` & C17/C++20 vendor shim self-test,
   Atomic KMS scanout & cursor plane, 12-second mode-revert guard, per-client GEM/GPU-VM/timeline

@@ -11,7 +11,7 @@ use crate::ed25519;
 use crate::p256;
 use crate::p384;
 use crate::rsa::{self, Hash, PublicKey};
-use crate::sha2::sha256;
+use crate::sha2::{sha256, sha384, sha512};
 
 const SEQUENCE: u8 = 0x30;
 const INTEGER: u8 = 0x02;
@@ -25,6 +25,7 @@ const CONTEXT_0: u8 = 0xA0;
 const CONTEXT_3: u8 = 0xA3;
 
 const OID_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_SHA1_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
 const OID_SHA256_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_SHA384_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
 const OID_SHA512_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
@@ -34,6 +35,7 @@ const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_ECDSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
@@ -243,7 +245,12 @@ pub enum TlsSigAlg {
     RsaPssSha512,
     EcdsaP256Sha256,
     EcdsaP384Sha384,
+    EcdsaSha512,
     Ed25519,
+    /// Legacy self-signature algorithm (e.g. `sha1WithRSAEncryption`) permitted strictly on
+    /// pre-trusted root anchor certificates per RFC 5280 §6.1; never verified or accepted on
+    /// leaf or intermediate certificates.
+    LegacyAnchorSelfSig,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -271,6 +278,10 @@ pub struct TlsCert<'a> {
     pub key_usage: u16,
     pub has_eku: bool,
     pub eku_server_auth: bool,
+    /// Raw DER `GeneralNames` sequence contents from the Subject Alternative Name extension
+    /// (validated on parse; scanned directly in `matches_host` so large CDN certs with 100+ SANs
+    /// never truncate).
+    pub san_ext: Option<&'a [u8]>,
     pub san_dns: [&'a [u8]; MAX_SAN_DNS],
     pub san_dns_count: usize,
     pub san_ips: [[u8; 4]; MAX_SAN_IPS],
@@ -447,9 +458,15 @@ fn parse_pss_params(params: &[u8]) -> Option<TlsSigAlg> {
     })
 }
 
-fn parse_tls_sig_alg(alg_id: &[u8]) -> Result<TlsSigAlg, VerifyError> {
+fn parse_tls_sig_alg(alg_id: &[u8], allow_legacy_anchor: bool) -> Result<TlsSigAlg, VerifyError> {
     let (oid, _, rest) = expect(alg_id, OID).ok_or(VerifyError::Malformed)?;
     match oid {
+        OID_SHA1_RSA if allow_legacy_anchor => {
+            if !(rest.is_empty() || rest == [0x05, 0x00]) {
+                return Err(VerifyError::Malformed);
+            }
+            Ok(TlsSigAlg::LegacyAnchorSelfSig)
+        }
         OID_SHA256_RSA => {
             if !(rest.is_empty() || rest == [0x05, 0x00]) {
                 return Err(VerifyError::Malformed);
@@ -480,6 +497,12 @@ fn parse_tls_sig_alg(alg_id: &[u8]) -> Result<TlsSigAlg, VerifyError> {
                 return Err(VerifyError::Malformed);
             }
             Ok(TlsSigAlg::EcdsaP384Sha384)
+        }
+        OID_ECDSA_SHA512 => {
+            if !rest.is_empty() {
+                return Err(VerifyError::Malformed);
+            }
+            Ok(TlsSigAlg::EcdsaSha512)
         }
         OID_ED25519 => {
             if !rest.is_empty() {
@@ -602,15 +625,26 @@ pub fn parse_ecdsa_p384_der_sig(der: &[u8]) -> Option<[u8; 96]> {
     Some(out)
 }
 
-/// Parse an X.509 v3 certificate for TLS verification.
+/// Parse an X.509 v3 certificate for TLS verification (strictly rejects legacy SHA-1 signatures).
 pub fn parse_tls(der: &[u8]) -> Result<TlsCert<'_>, VerifyError> {
+    parse_tls_inner(der, false)
+}
+
+/// Parse a pre-trusted root CA anchor certificate (RFC 5280 §6.1: an anchor's own self-signature
+/// is never verified, so older active roots such as DigiCert Global Root CA that self-signed with
+/// `sha1WithRSAEncryption` can still anchor modern SHA-256+ certificate chains).
+pub fn parse_tls_anchor(der: &[u8]) -> Result<TlsCert<'_>, VerifyError> {
+    parse_tls_inner(der, true)
+}
+
+fn parse_tls_inner(der: &[u8], allow_legacy_anchor: bool) -> Result<TlsCert<'_>, VerifyError> {
     let (cert, _, rest) = expect(der, SEQUENCE).ok_or(VerifyError::Malformed)?;
     if !rest.is_empty() {
         return Err(VerifyError::Malformed);
     }
     let (tbs_c, tbs, rest) = expect(cert, SEQUENCE).ok_or(VerifyError::Malformed)?;
     let (alg, _, rest) = expect(rest, SEQUENCE).ok_or(VerifyError::Malformed)?;
-    let sig_alg = parse_tls_sig_alg(alg)?;
+    let sig_alg = parse_tls_sig_alg(alg, allow_legacy_anchor)?;
     let (bits, _, rest) = expect(rest, BIT_STRING).ok_or(VerifyError::Malformed)?;
     if !rest.is_empty() || bits.first() != Some(&0) {
         return Err(VerifyError::Malformed);
@@ -630,7 +664,7 @@ pub fn parse_tls(der: &[u8]) -> Result<TlsCert<'_>, VerifyError> {
     }
     let (_serial, _, rest) = expect(r, INTEGER).ok_or(VerifyError::Malformed)?;
     let (inner_alg, _, rest) = expect(rest, SEQUENCE).ok_or(VerifyError::Malformed)?;
-    if parse_tls_sig_alg(inner_alg)? != sig_alg {
+    if parse_tls_sig_alg(inner_alg, allow_legacy_anchor)? != sig_alg {
         return Err(VerifyError::Malformed);
     }
     let (_, issuer, rest) = expect(rest, SEQUENCE).ok_or(VerifyError::Malformed)?;
@@ -672,6 +706,7 @@ pub fn parse_tls(der: &[u8]) -> Result<TlsCert<'_>, VerifyError> {
         key_usage: 0,
         has_eku: false,
         eku_server_auth: false,
+        san_ext: None,
         san_dns: [b""; MAX_SAN_DNS],
         san_dns_count: 0,
         san_ips: [[0; 4]; MAX_SAN_IPS],
@@ -758,6 +793,7 @@ pub fn parse_tls(der: &[u8]) -> Result<TlsCert<'_>, VerifyError> {
                     if !send.is_empty() {
                         return Err(VerifyError::Malformed);
                     }
+                    parsed.san_ext = Some(names);
                     while !names.is_empty() {
                         let (tag, content, _, nnext) = element(names).ok_or(VerifyError::Malformed)?;
                         names = nnext;
@@ -870,6 +906,48 @@ impl TlsCert<'_> {
                 };
                 p256::verify(&pk, msg, &rs)
             }
+            (PubKey::P256(sec1), TlsSigAlg::EcdsaP384Sha384) => {
+                let Some(pk) = p256::PublicKey::from_sec1(sec1) else {
+                    return false;
+                };
+                let Some(rs) = parse_ecdsa_der_sig(sig) else {
+                    return false;
+                };
+                let d = sha384(msg);
+                p256::verify_prehash(
+                    &pk,
+                    &d,
+                    rs[..32].try_into().unwrap(),
+                    rs[32..].try_into().unwrap(),
+                )
+            }
+            (PubKey::P256(sec1), TlsSigAlg::EcdsaSha512) => {
+                let Some(pk) = p256::PublicKey::from_sec1(sec1) else {
+                    return false;
+                };
+                let Some(rs) = parse_ecdsa_der_sig(sig) else {
+                    return false;
+                };
+                let d = sha512(msg);
+                p256::verify_prehash(
+                    &pk,
+                    &d,
+                    rs[..32].try_into().unwrap(),
+                    rs[32..].try_into().unwrap(),
+                )
+            }
+            (PubKey::P384(sec1), TlsSigAlg::EcdsaP256Sha256) => {
+                let Some(pk) = p384::PublicKey::from_sec1(sec1) else {
+                    return false;
+                };
+                let Some(rs) = parse_ecdsa_p384_der_sig(sig) else {
+                    return false;
+                };
+                let d = sha256(msg);
+                let mut padded = [0u8; 48];
+                padded[16..48].copy_from_slice(&d);
+                p384::verify_prehash(&pk, &padded, &rs)
+            }
             (PubKey::P384(sec1), TlsSigAlg::EcdsaP384Sha384) => {
                 let Some(pk) = p384::PublicKey::from_sec1(sec1) else {
                     return false;
@@ -878,6 +956,17 @@ impl TlsCert<'_> {
                     return false;
                 };
                 p384::verify(&pk, msg, &rs)
+            }
+            (PubKey::P384(sec1), TlsSigAlg::EcdsaSha512) => {
+                let Some(pk) = p384::PublicKey::from_sec1(sec1) else {
+                    return false;
+                };
+                let Some(rs) = parse_ecdsa_p384_der_sig(sig) else {
+                    return false;
+                };
+                let d = sha512(msg);
+                let trunc: [u8; 48] = d[..48].try_into().unwrap();
+                p384::verify_prehash(&pk, &trunc, &rs)
             }
             (PubKey::Ed25519(pk), TlsSigAlg::Ed25519) => {
                 let Ok(s): Result<&[u8; 64], _> = sig.try_into() else {
@@ -905,7 +994,26 @@ impl TlsCert<'_> {
 
     /// Does this leaf certificate match `host` (IPv4 literal or DNS name) via SAN?
     pub fn matches_host(&self, host: &str) -> bool {
-        if let Some(ip) = parse_ipv4_literal(host) {
+        let want_ip = parse_ipv4_literal(host);
+        if let Some(mut names) = self.san_ext {
+            while let Some((tag, content, _, next)) = element(names) {
+                names = next;
+                match (want_ip, tag) {
+                    (Some(ip), 0x87) if content.len() == 4 && content == ip => return true,
+                    (None, 0x82)
+                        if !content.is_empty()
+                            && content.iter().all(|&c| c.is_ascii_graphic())
+                            && core::str::from_utf8(content)
+                                .is_ok_and(|pat_s| dns_pattern_matches(pat_s, host)) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+        if let Some(ip) = want_ip {
             return self.san_ips[..self.san_ips_count].contains(&ip);
         }
         for &pat in &self.san_dns[..self.san_dns_count] {
@@ -1077,31 +1185,74 @@ pub fn verify_chain_with_revoked(
         return Err(VerifyError::KeyUsageViolation);
     }
 
-    // Helper: check if any trust anchor signs `cert` (no artificial cap on anchor count).
-    let find_anchor = |cert: &TlsCert<'_>, intermediates_passed: u32| -> Option<Result<(), VerifyError>> {
-        for &der in trust_anchors {
-            let Ok(a) = parse_tls(der) else { continue };
-            if cert.issuer == a.subject && cert.signed_by(&a) {
-                if is_revoked_der(der, revoked_sha256) {
-                    return Some(Err(VerifyError::Revoked));
-                }
-                return Some(check_ca_anchor(&a, hostname, now_unix, intermediates_passed));
-            }
+    // Fast byte-subslice pre-filter: a trust anchor's `subject` DER slice must appear verbatim
+    // inside `der`, avoiding ~140 full ASN.1 parses per TLS handshake.
+    let contains_subslice = |hay: &[u8], needle: &[u8]| -> bool {
+        if needle.is_empty() || needle.len() > hay.len() {
+            return false;
         }
-        None
+        let first = needle[0];
+        let mut i = 0usize;
+        let last = hay.len() - needle.len();
+        while i <= last {
+            if hay[i] == first && &hay[i..i + needle.len()] == needle {
+                return true;
+            }
+            i += 1;
+        }
+        false
     };
 
-    let mut current = leaf;
-    let mut intermediates_passed = 0u32;
-    if let Some(res) = find_anchor(&current, intermediates_passed) {
-        return res;
-    }
+    // Helper: check if any trust anchor signs `cert`. Never short-circuits on a failing anchor
+    // if another anchor with the same subject DN succeeds (handles rotated/cross-signed roots).
+    let find_anchor = |cert: &TlsCert<'_>, intermediates_passed: u32| -> Option<Result<(), VerifyError>> {
+        let mut first_err: Option<VerifyError> = None;
+        for &der in trust_anchors {
+            if !contains_subslice(der, cert.issuer) {
+                continue;
+            }
+            let Ok(a) = parse_tls_anchor(der) else { continue };
+            if cert.issuer == a.subject && cert.signed_by(&a) {
+                if is_revoked_der(der, revoked_sha256) {
+                    first_err.get_or_insert(VerifyError::Revoked);
+                    continue;
+                }
+                match check_ca_anchor(&a, hostname, now_unix, intermediates_passed) {
+                    Ok(()) => return Some(Ok(())),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        first_err.map(Err)
+    };
 
-    // Walk intermediates by issuer/subject matching (handles out-of-order and extra certs safely).
-    let mut used = [false; MAX_CHAIN_LEN];
-    let mut last_err: Option<VerifyError> = None;
-    for _step in 1..chain_ders.len() {
-        let mut advanced = false;
+    type AnchorFinder<'b> = dyn Fn(&TlsCert<'_>, u32) -> Option<Result<(), VerifyError>> + 'b;
+
+    // Depth-first chain builder with backtracking (bounded by `MAX_CHAIN_LEN = 10`). Handles
+    // out-of-order intermediates, redundant extra certs, and cross-signed multi-path chains.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_chain<'a>(
+        current: &TlsCert<'a>,
+        chain_ders: &[&'a [u8]],
+        revoked_sha256: &[[u8; 32]],
+        hostname: &str,
+        now_unix: i64,
+        intermediates_passed: u32,
+        used: &mut [bool; MAX_CHAIN_LEN],
+        find_anchor: &AnchorFinder<'_>,
+    ) -> Result<(), VerifyError> {
+        let mut last_err: Option<VerifyError> = None;
+        if let Some(res) = find_anchor(current, intermediates_passed) {
+            match res {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if usize::try_from(intermediates_passed).unwrap_or(MAX_CHAIN_LEN) + 1 >= chain_ders.len() {
+            return Err(last_err.unwrap_or(VerifyError::UntrustedRoot));
+        }
         for (idx, &cand_der) in chain_ders.iter().enumerate().skip(1) {
             if used[idx] {
                 continue;
@@ -1109,7 +1260,9 @@ pub fn verify_chain_with_revoked(
             let cand = match parse_tls(cand_der) {
                 Ok(c) => c,
                 Err(e) => {
-                    last_err = Some(e);
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
                     continue;
                 }
             };
@@ -1123,20 +1276,33 @@ pub fn verify_chain_with_revoked(
             if is_revoked_der(cand_der, revoked_sha256) {
                 return Err(VerifyError::Revoked);
             }
-            check_ca_anchor(&cand, hostname, now_unix, intermediates_passed)?;
-            used[idx] = true;
-            intermediates_passed += 1;
-            current = cand;
-            advanced = true;
-            if let Some(res) = find_anchor(&current, intermediates_passed) {
-                return res;
+            if let Err(e) = check_ca_anchor(&cand, hostname, now_unix, intermediates_passed) {
+                last_err = Some(e);
+                continue;
             }
-            break;
+            used[idx] = true;
+            match walk_chain(
+                &cand,
+                chain_ders,
+                revoked_sha256,
+                hostname,
+                now_unix,
+                intermediates_passed + 1,
+                used,
+                find_anchor,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if last_err.is_none() || e != VerifyError::UntrustedRoot {
+                        last_err = Some(e);
+                    }
+                }
+            }
+            used[idx] = false;
         }
-        if !advanced {
-            break;
-        }
+        Err(last_err.unwrap_or(VerifyError::UntrustedRoot))
     }
 
-    Err(last_err.unwrap_or(VerifyError::UntrustedRoot))
+    let mut used = [false; MAX_CHAIN_LEN];
+    walk_chain(&leaf, chain_ders, revoked_sha256, hostname, now_unix, 0, &mut used, &find_anchor)
 }

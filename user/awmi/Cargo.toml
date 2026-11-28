@@ -25,6 +25,7 @@ dosawmi = { path = "../lib/awmi" }
 dosid = { path = "../lib/identity" }
 dosui = { path = "../lib/ui" }
 dosfont = { path = "../lib/font" }
+dosvk = { path = "../lib/vk", features = ["libd"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

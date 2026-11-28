@@ -228,7 +228,7 @@ pub fn build_ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, id: u16, ttl: u8, pay
     out.push(0x00); // DSCP/ECN
     out.extend_from_slice(&(total as u16).to_be_bytes());
     out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
+    out.extend_from_slice(&0x0000u16.to_be_bytes()); // allow fragmentation on MTU<1500 paths
     out.push(ttl);
     out.push(proto);
     out.extend_from_slice(&[0, 0]); // checksum placeholder
@@ -342,6 +342,7 @@ pub struct TcpSegment<'a> {
     pub flags: u8,
     pub window: u16,
     pub mss: Option<u16>,
+    pub wscale: Option<u8>,
     pub payload: &'a [u8],
 }
 
@@ -358,6 +359,7 @@ impl<'a> TcpSegment<'a> {
             return None;
         }
         let mut mss = None;
+        let mut wscale = None;
         let opts = &raw[20..data_off];
         let mut i = 0;
         while i < opts.len() {
@@ -374,6 +376,8 @@ impl<'a> TcpSegment<'a> {
                     }
                     if kind == 2 && olen == 4 {
                         mss = Some(be16(opts, i + 2));
+                    } else if kind == 3 && olen == 3 {
+                        wscale = Some(opts[i + 2].min(14));
                     }
                     i += olen;
                 }
@@ -387,6 +391,7 @@ impl<'a> TcpSegment<'a> {
             flags: raw[13] & 0x3F,
             window: be16(raw, 14),
             mss,
+            wscale,
             payload: &raw[data_off..],
         })
     }
@@ -405,7 +410,25 @@ pub fn build_tcp(
     mss: Option<u16>,
     payload: &[u8],
 ) -> Option<Vec<u8>> {
-    let hdr_len: usize = if mss.is_some() { 24 } else { 20 };
+    build_tcp_opts(src, dst, src_port, dst_port, seq, ack, flags, window, mss, None, payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_opts(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    wscale: Option<u8>,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let opt_len: usize = (if mss.is_some() { 4 } else { 0 }) + (if wscale.is_some() { 4 } else { 0 });
+    let hdr_len: usize = 20 + opt_len;
     let total = hdr_len.checked_add(payload.len())?;
     if total > MTU - 20 {
         return None;
@@ -422,6 +445,9 @@ pub fn build_tcp(
     out.extend_from_slice(&[0, 0]); // urgent
     if let Some(m) = mss {
         out.extend_from_slice(&[2, 4, (m >> 8) as u8, m as u8]);
+    }
+    if let Some(ws) = wscale {
+        out.extend_from_slice(&[1, 3, 3, ws.min(14)]); // NOP + WScale option (4 bytes aligned)
     }
     out.extend_from_slice(payload);
     let csum = pseudo_checksum(src, dst, PROTO_TCP, &out);
@@ -603,8 +629,7 @@ fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
                     return None;
                 }
                 let ptr = usize::from(u16::from_be_bytes([len & 0x3F, pkt[off + 1]]));
-                // Compression pointers must reference an earlier offset (RFC 1035 §4.1.4) to prevent loops.
-                if ptr >= off || ptr >= pkt.len() {
+                if ptr >= pkt.len() || ptr == off {
                     return None;
                 }
                 if !jumped {
@@ -643,7 +668,7 @@ pub fn parse_dns_response(pkt: &[u8], expect_id: u16) -> Option<DnsAnswer> {
     }
     let qdcount = be16(pkt, 4);
     let ancount = be16(pkt, 6);
-    if qdcount > 16 || ancount == 0 || ancount > 64 {
+    if qdcount > 16 || ancount == 0 || ancount > 128 {
         return None;
     }
     let mut off = 12usize;

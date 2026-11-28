@@ -10,8 +10,9 @@ use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 
 use dosui::{Length, Node, Tone, button, caption, column, divider, heading, input, item, label, mono, panel, row, scroll, spacer, text};
+use libd::appmgr;
 use libd::fs::{self as fp, Namespace, Node as FsNode};
-use libd::sys::Handle;
+use libd::sys::{self, Handle};
 use libd::{Startup, println};
 
 use crate::common::{App, run_app};
@@ -29,12 +30,21 @@ struct Entry {
     size: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeignKind {
+    None,
+    WindowsPe,
+    LinuxElf,
+}
+
 #[derive(Clone)]
 enum Msg {
     SelectPlace(usize),
     SelectEntry(usize),
     OpenEntry(usize),
     OpenSelected,
+    RunForeignSelected,
+    KeepForeignSelected,
     Up,
     Refresh,
     NewNameChanged(String),
@@ -44,12 +54,14 @@ enum Msg {
 }
 
 struct FilesApp {
+    appmgr_ep: Handle,
     places: Vec<Place>,
     place_idx: usize,
     rel: String,
     entries: Vec<Entry>,
     selected: Option<usize>,
     selected_dir_count: Option<usize>,
+    selected_foreign: ForeignKind,
     preview: String,
     new_name: String,
     status: String,
@@ -100,12 +112,14 @@ impl FilesApp {
         let names: Vec<&str> = places.iter().map(|p| p.path.as_str()).collect();
         println!("files: namespace places: {}", if names.is_empty() { "none".to_string() } else { names.join(", ") });
         let mut app = Self {
+            appmgr_ep: appmgr::admin_endpoint(),
             places,
             place_idx: 0,
             rel: String::new(),
             entries: Vec::new(),
             selected: None,
             selected_dir_count: None,
+            selected_foreign: ForeignKind::None,
             preview: String::new(),
             new_name: String::new(),
             status: String::new(),
@@ -169,6 +183,7 @@ impl FilesApp {
         self.entries.clear();
         self.selected = None;
         self.selected_dir_count = None;
+        self.selected_foreign = ForeignKind::None;
         self.preview.clear();
         let Some(p) = self.current_place() else {
             self.status = String::from("No filesystem places granted (files:read is revoked).");
@@ -213,12 +228,65 @@ impl FilesApp {
         } else {
             self.selected = Some(idx);
             self.load_preview();
+            if self.selected_foreign != ForeignKind::None {
+                self.run_selected_foreign();
+            }
+        }
+    }
+
+    fn selected_full_path(&self) -> Option<(String, String)> {
+        let idx = self.selected?;
+        let ent = self.entries.get(idx)?;
+        if ent.is_dir {
+            return None;
+        }
+        let cur = self.current_path();
+        if cur == "(none)" {
+            return None;
+        }
+        Some((format!("{}/{}", cur.trim_end_matches('/'), ent.name), ent.name.clone()))
+    }
+
+    fn run_selected_foreign(&mut self) {
+        let Some((full_path, name)) = self.selected_full_path() else { return };
+        if self.appmgr_ep == 0 {
+            self.status = String::from("Grant apps:admin in Settings or use Terminal `run`");
+            return;
+        }
+        let prefix = self.current_path();
+        match appmgr::run_foreign(self.appmgr_ep, &full_path, &prefix) {
+            Ok(()) => self.status = format!("Launched '{}' via D-CMPL", name),
+            Err(e) => self.status = format!("Run '{}' failed: {}", name, sys::status(e)),
+        }
+    }
+
+    fn keep_selected_foreign(&mut self) {
+        let Some((full_path, fname)) = self.selected_full_path() else { return };
+        if self.appmgr_ep == 0 {
+            self.status = String::from("Grant apps:admin in Settings or use Terminal `apps keep`");
+            return;
+        }
+        let stem: String = fname
+            .split('.')
+            .next()
+            .unwrap_or("app")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .map(|c| c.to_ascii_lowercase())
+            .take(20)
+            .collect();
+        let name = if stem.is_empty() { String::from("keptapp") } else { stem };
+        let prefix = format!("/home/apps/{}", name);
+        match appmgr::keep_foreign(self.appmgr_ep, &name, &fname, &full_path, &prefix) {
+            Ok(()) => self.status = format!("Kept '{}' in Launcher (prefix {})", name, prefix),
+            Err(e) => self.status = format!("Keep '{}' failed: {}", fname, sys::status(e)),
         }
     }
 
     fn load_preview(&mut self) {
         self.preview.clear();
         self.selected_dir_count = None;
+        self.selected_foreign = ForeignKind::None;
         let Some(idx) = self.selected else { return };
         let Some(ent) = self.entries.get(idx).cloned() else { return };
         let Ok(dir) = self.open_current_dir(fp::R_READ) else { return };
@@ -234,7 +302,14 @@ impl FilesApp {
             let cap = (sz as usize).min(4096);
             let mut buf = alloc::vec![0u8; cap];
             if let Ok(n) = f.read(0, &mut buf) {
-                self.preview = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let slice = &buf[..n];
+                if slice.len() >= 2 && &slice[..2] == b"MZ" {
+                    self.selected_foreign = ForeignKind::WindowsPe;
+                } else if slice.len() >= 4 && &slice[..4] == b"\x7FELF" {
+                    self.selected_foreign = ForeignKind::LinuxElf;
+                } else {
+                    self.preview = String::from_utf8_lossy(slice).into_owned();
+                }
             }
         }
     }
@@ -316,11 +391,25 @@ impl App for FilesApp {
                 detail_nodes.push(button("Open Folder").primary().on_press(Msg::OpenSelected));
             } else {
                 detail_nodes.push(caption(fmt_size(e.size)));
-                if !self.preview.is_empty() {
-                    detail_nodes.push(divider());
-                    detail_nodes.push(scroll(mono(&self.preview).wrap()).fill());
-                } else {
-                    detail_nodes.push(caption("Empty file"));
+                match self.selected_foreign {
+                    ForeignKind::WindowsPe => {
+                        detail_nodes.push(caption("Windows Executable (PE32+ / D-CMPL)").tone(Tone::Accent));
+                        detail_nodes.push(button("Run App").primary().on_press(Msg::RunForeignSelected));
+                        detail_nodes.push(button("Keep in Launcher").on_press(Msg::KeepForeignSelected));
+                    }
+                    ForeignKind::LinuxElf => {
+                        detail_nodes.push(caption("Linux Executable (ELF64 / D-CMPL)").tone(Tone::Accent));
+                        detail_nodes.push(button("Run App").primary().on_press(Msg::RunForeignSelected));
+                        detail_nodes.push(button("Keep in Launcher").on_press(Msg::KeepForeignSelected));
+                    }
+                    ForeignKind::None => {
+                        if !self.preview.is_empty() {
+                            detail_nodes.push(divider());
+                            detail_nodes.push(scroll(mono(&self.preview).wrap()).fill());
+                        } else {
+                            detail_nodes.push(caption("Empty file"));
+                        }
+                    }
                 }
             }
             if can_write {
@@ -388,6 +477,8 @@ impl App for FilesApp {
                     self.enter_entry(idx);
                 }
             }
+            Msg::RunForeignSelected => self.run_selected_foreign(),
+            Msg::KeepForeignSelected => self.keep_selected_foreign(),
             Msg::Up => {
                 if let Some((parent, _)) = self.rel.rsplit_once('/') {
                     self.rel = String::from(parent);

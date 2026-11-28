@@ -556,6 +556,26 @@ impl Shell {
         }
         let (mine, theirs) = sys::channel_pair().map_err(|e| fail(&hs, e))?;
         hs.push(SpawnHandle { handle: theirs, rights: sys::RIGHTS_SAME, tag: tool::TAG_OUTPUT, reserved: 0 });
+        // Forward optional GUI (`awmi.window`) and 3D (`gpu.render`) endpoints to D-CMPL when held.
+        let mut ep_names = Vec::new();
+        let mut ep_k = 0u32;
+        for ep_name in [b"awmi.window" as &[u8], b"gpu.render"] {
+            let eh = svc::endpoint(ep_name);
+            if eh != 0
+                && let Ok(dup) = sys::handle_duplicate(eh, sys::RIGHTS_SAME)
+            {
+                ep_names.extend_from_slice(ep_name);
+                ep_names.push(0);
+                hs.push(SpawnHandle { handle: dup, rights: sys::RIGHTS_SAME, tag: svc::TAG_ENDPOINT + ep_k, reserved: 0 });
+                ep_k += 1;
+            }
+        }
+        if ep_k > 0
+            && let Ok(v) = sys::vmo_create(ep_names.len() as u64)
+        {
+            sys::vmo_write(v, 0, &ep_names);
+            hs.push(SpawnHandle { handle: v, rights: sys::RIGHT_READ, tag: svc::TAG_ENDPOINT_NAMES, reserved: 0 });
+        }
         let mut argv = String::new();
         if let Some(ref pfx) = prefix_abs {
             argv.push_str("--prefix ");

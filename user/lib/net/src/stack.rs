@@ -13,18 +13,18 @@ use crate::wire::{
     ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, DHCP_ACK, DHCP_DISCOVER, DHCP_NAK, DHCP_OFFER,
     DHCP_REQUEST, ETH_TYPE_ARP, ETH_TYPE_IPV4, EthFrame, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST,
     IcmpPacket, Ipv4Packet, PROTO_ICMP, PROTO_TCP, PROTO_UDP, TcpSegment, UdpPacket,
-    build_dhcp_packet, build_dns_query, build_eth, build_icmp_echo, build_ipv4, build_tcp,
+    build_dhcp_packet, build_dns_query, build_eth, build_icmp_echo, build_ipv4, build_tcp_opts,
     build_udp, parse_dhcp, parse_dns_response,
 };
 use crate::{IP_BROADCAST, IP_UNSPECIFIED, Ipv4Addr, MAC_BROADCAST, MacAddr};
 
-const MAX_TX_QUEUE: usize = 128;
-const MAX_TCP: usize = 32;
-const MAX_UDP: usize = 16;
-const MAX_UDP_RX: usize = 16;
+const MAX_TX_QUEUE: usize = 512;
+const MAX_TCP: usize = 256;
+const MAX_UDP: usize = 32;
+const MAX_UDP_RX: usize = 32;
 const MAX_PINGS: usize = 16;
-const MAX_DNS_PENDING: usize = 8;
-const MAX_DNS_CACHE: usize = 16;
+const MAX_DNS_PENDING: usize = 32;
+const MAX_DNS_CACHE: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DhcpState {
@@ -72,7 +72,7 @@ pub const PUBLIC_DNS: [Ipv4Addr; 3] = [[1, 1, 1, 1], [9, 9, 9, 9], [8, 8, 8, 8]]
 /// Queries per lookup: the configured servers first, then the public ones.
 const DNS_ATTEMPTS: u8 = 5;
 /// Retry interval between DNS servers when the previous server does not answer.
-const DNS_RETRY_MS: u64 = 750;
+const DNS_RETRY_MS: u64 = 300;
 
 struct DnsCacheEntry {
     hostname: String,
@@ -110,6 +110,7 @@ pub struct NetStack {
     dhcp_offer_dns: Option<Ipv4Addr>,
     dhcp_retries: u8,
     dhcp_last_tx_ms: u64,
+    gw_arp_probe_ms: u64,
     arp: ArpTable,
     tx_queue: VecDeque<Vec<u8>>,
     tcp: Vec<TcpConn>,
@@ -118,6 +119,7 @@ pub struct NetStack {
     ping_replies: VecDeque<PingReply>,
     dns_pending: Vec<PendingDns>,
     dns_results: VecDeque<DnsResult>,
+    dns_failed: VecDeque<u16>,
     dns_cache: Vec<DnsCacheEntry>,
     next_sock_id: u32,
     next_ephemeral: u16,
@@ -149,6 +151,7 @@ impl NetStack {
             dhcp_offer_dns: None,
             dhcp_retries: 0,
             dhcp_last_tx_ms: 0,
+            gw_arp_probe_ms: 0,
             arp: ArpTable::new(),
             tx_queue: VecDeque::new(),
             tcp: Vec::new(),
@@ -157,6 +160,7 @@ impl NetStack {
             ping_replies: VecDeque::new(),
             dns_pending: Vec::new(),
             dns_results: VecDeque::new(),
+            dns_failed: VecDeque::new(),
             dns_cache: Vec::new(),
             next_sock_id: 1,
             next_ephemeral: 49152,
@@ -524,6 +528,10 @@ impl NetStack {
         self.dns_results.pop_front()
     }
 
+    pub fn poll_dns_failed(&mut self) -> Option<u16> {
+        self.dns_failed.pop_front()
+    }
+
     // ---- UDP sockets ----------------------------------------------------------------------------
 
     pub fn udp_open(&mut self, bind_port: u16) -> Option<u32> {
@@ -564,7 +572,7 @@ impl NetStack {
     fn emit_tcp_segments(&mut self, segs: &[OutSegment], now_ms: u64) {
         let src = self.ip;
         for s in segs {
-            if let Some(raw) = build_tcp(
+            if let Some(raw) = build_tcp_opts(
                 src,
                 s.dst_ip,
                 s.src_port,
@@ -574,6 +582,7 @@ impl NetStack {
                 s.flags,
                 s.window,
                 s.mss,
+                s.wscale,
                 &s.payload,
             ) {
                 self.send_ipv4(src, s.dst_ip, PROTO_TCP, &raw, now_ms);
@@ -582,8 +591,23 @@ impl NetStack {
     }
 
     pub fn tcp_connect(&mut self, dst_ip: Ipv4Addr, dst_port: u16, now_ms: u64) -> Option<u32> {
-        if self.ip == IP_UNSPECIFIED || self.tcp.len() >= MAX_TCP {
+        if self.ip == IP_UNSPECIFIED {
             return None;
+        }
+        if self.tcp.len() >= MAX_TCP {
+            // Reclaim finished or draining app-closed sockets before refusing new connections.
+            let pos = self.tcp.iter().position(|c| {
+                c.app_closed
+                    && matches!(
+                        c.state,
+                        TcpState::Closed
+                            | TcpState::TimeWait
+                            | TcpState::FinWait2
+                            | TcpState::FinWait1
+                            | TcpState::LastAck
+                    )
+            })?;
+            self.tcp.remove(pos);
         }
         let id = self.next_sock_id;
         self.next_sock_id += 1;
@@ -635,8 +659,15 @@ impl NetStack {
         n
     }
 
-    pub fn tcp_recv(&mut self, id: u32, out: &mut [u8]) -> usize {
-        self.tcp.iter_mut().find(|c| c.id == id).map_or(0, |c| c.read_rx(out))
+    pub fn tcp_recv(&mut self, id: u32, out: &mut [u8], now_ms: u64) -> usize {
+        let mut segs = Vec::new();
+        let n = self
+            .tcp
+            .iter_mut()
+            .find(|c| c.id == id)
+            .map_or(0, |c| c.read_rx(out, &mut segs));
+        self.emit_tcp_segments(&segs, now_ms);
+        n
     }
 
     pub fn tcp_close(&mut self, id: u32, now_ms: u64) {
@@ -664,7 +695,7 @@ impl NetStack {
         }
         match eth.ethertype {
             ETH_TYPE_ARP => self.on_arp(eth.payload, now_ms),
-            ETH_TYPE_IPV4 => self.on_ipv4(eth.src, eth.payload, now_ms),
+            ETH_TYPE_IPV4 => self.on_ipv4(eth.src, eth.dst == self.mac, eth.payload, now_ms),
             _ => {}
         }
     }
@@ -693,23 +724,39 @@ impl NetStack {
         }
     }
 
-    fn on_ipv4(&mut self, src_mac: MacAddr, payload: &[u8], now_ms: u64) {
+    fn on_ipv4(&mut self, src_mac: MacAddr, eth_unicast_to_us: bool, payload: &[u8], now_ms: u64) {
         let Some(ip) = Ipv4Packet::parse(payload) else {
             return;
         };
-        // Learn sender MAC when on our subnet.
-        if ip.src != IP_UNSPECIFIED && self.same_subnet(ip.src) {
-            let ready = self.arp.insert(ip.src, src_mac, now_ms);
-            for pkt in ready {
-                let frame = build_eth(src_mac, self.mac, ETH_TYPE_IPV4, &pkt);
-                self.push_tx(frame);
-            }
-        }
         let for_us = ip.dst == IP_BROADCAST
             || self.ip == IP_UNSPECIFIED
             || ip.dst == self.ip;
         if !for_us {
             return;
+        }
+        // Only learn/refresh ARP from genuine unicast packets addressed directly to us.
+        // Never allow LAN broadcast, multicast, or link-local (169.254.x.x) frames to overwrite
+        // the default gateway's MAC address.
+        let unicast_to_us = eth_unicast_to_us && self.ip != IP_UNSPECIFIED && ip.dst == self.ip;
+        let valid_src = ip.src != IP_UNSPECIFIED
+            && ip.src[0] < 224
+            && ip.src != IP_BROADCAST
+            && !(ip.src[0] == 169 && ip.src[1] == 254);
+        if unicast_to_us && valid_src {
+            let learn_ip = if self.same_subnet(ip.src) {
+                Some(ip.src)
+            } else if self.gateway != IP_UNSPECIFIED {
+                Some(self.gateway)
+            } else {
+                None
+            };
+            if let Some(hop_ip) = learn_ip {
+                let ready = self.arp.insert(hop_ip, src_mac, now_ms);
+                for pkt in ready {
+                    let frame = build_eth(src_mac, self.mac, ETH_TYPE_IPV4, &pkt);
+                    self.push_tx(frame);
+                }
+            }
         }
         match ip.proto {
             PROTO_ICMP => self.on_icmp(&ip, now_ms),
@@ -777,26 +824,34 @@ impl NetStack {
                 });
                 return;
             }
-            // If a server explicitly returns SERVFAIL/NOTIMP/REFUSED (e.g. a router refusing
-            // recursion), immediately fail over to the next configured/public resolver.
+            // Handle DNS error responses immediately: fail fast on NXDOMAIN (RCODE=3) so invalid
+            // hosts never hang for 6.5 s, and immediately fail over on SERVFAIL/NOTIMP/REFUSED.
             if udp.payload.len() >= 12 {
                 let id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
                 let flags = u16::from_be_bytes([udp.payload[2], udp.payload[3]]);
                 let rcode = flags & 0x000F;
-                if id == expected_id && (flags & 0x8000) != 0 && matches!(rcode, 2 | 4 | 5) {
-                    if self.dns_pending[pos].retries + 1 < DNS_ATTEMPTS {
-                        self.dns_pending[pos].retries += 1;
-                        self.dns_pending[pos].last_tx_ms = now_ms;
-                        let attempt = self.dns_pending[pos].retries;
-                        let lport = self.dns_pending[pos].local_port;
-                        let host = self.dns_pending[pos].hostname.clone();
-                        if let (Some(q), Some((sip, sport))) = (build_dns_query(expected_id, &host), self.dns_server_for(attempt))
-                            && let Some(pkt) = build_udp(self.ip, sip, lport, sport, &q)
-                        {
-                            self.send_ipv4(self.ip, sip, PROTO_UDP, &pkt, now_ms);
-                        }
+                if id == expected_id && (flags & 0x8000) != 0 {
+                    let ancount = u16::from_be_bytes([udp.payload[6], udp.payload[7]]);
+                    if rcode == 3 || (rcode == 0 && ancount == 0) {
+                        let req = self.dns_pending.remove(pos);
+                        self.dns_failed.push_back(req.id);
+                        return;
                     }
-                    return;
+                    if matches!(rcode, 2 | 4 | 5) {
+                        if self.dns_pending[pos].retries + 1 < DNS_ATTEMPTS {
+                            self.dns_pending[pos].retries += 1;
+                            self.dns_pending[pos].last_tx_ms = now_ms;
+                            let attempt = self.dns_pending[pos].retries;
+                            let lport = self.dns_pending[pos].local_port;
+                            let host = self.dns_pending[pos].hostname.clone();
+                            if let (Some(q), Some((sip, sport))) = (build_dns_query(expected_id, &host), self.dns_server_for(attempt))
+                                && let Some(pkt) = build_udp(self.ip, sip, lport, sport, &q)
+                            {
+                                self.send_ipv4(self.ip, sip, PROTO_UDP, &pkt, now_ms);
+                            }
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -841,6 +896,16 @@ impl NetStack {
     /// Periodic maintenance: DHCP retries, DNS retries, TCP retransmits, ARP aging.
     pub fn tick(&mut self, now_ms: u64) {
         self.arp.prune(now_ms);
+        // Proactively refresh the default gateway's ARP entry before expiry so outbound traffic
+        // never stalls waiting for an ARP round-trip.
+        if self.ip != IP_UNSPECIFIED
+            && self.gateway != IP_UNSPECIFIED
+            && self.arp.needs_refresh(self.gateway, now_ms, 30_000)
+            && now_ms.saturating_sub(self.gw_arp_probe_ms) >= 5_000
+        {
+            self.gw_arp_probe_ms = now_ms;
+            self.send_arp_request(self.gateway);
+        }
         self.pings.retain(|p| now_ms.saturating_sub(p.sent_ms) < 5_000);
         self.dns_cache.retain(|c| c.expires_ms > now_ms);
 
@@ -883,11 +948,12 @@ impl NetStack {
             }
         }
 
-        // TCP retransmission timers.
+        // TCP retransmission timers and automatic reaping of finished app-closed connections.
         let mut segs = Vec::new();
         for c in &mut self.tcp {
             c.tick(now_ms, &mut segs);
         }
+        self.tcp.retain(|c| !(c.app_closed && c.state == TcpState::Closed));
         self.emit_tcp_segments(&segs, now_ms);
     }
 }

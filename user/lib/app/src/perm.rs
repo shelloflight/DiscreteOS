@@ -30,10 +30,12 @@ pub enum Permission {
     AppsQuery = 13,
     AppsAdmin = 14,
     StorageAdmin = 15,
+    NetClient = 16,
+    GpuRender = 17,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 16] = [
+    pub const ALL: [Permission; 18] = [
         Self::Window,
         Self::FilesRead,
         Self::FilesWrite,
@@ -50,9 +52,11 @@ impl Permission {
         Self::AppsQuery,
         Self::AppsAdmin,
         Self::StorageAdmin,
+        Self::NetClient,
+        Self::GpuRender,
     ];
 
-    pub const ALL_MASK: u32 = (1u32 << 16) - 1;
+    pub const ALL_MASK: u32 = (1u32 << 18) - 1;
 
     pub const fn bit(self) -> u32 {
         1u32 << (self as u32)
@@ -76,6 +80,8 @@ impl Permission {
             13 => Some(Self::AppsQuery),
             14 => Some(Self::AppsAdmin),
             15 => Some(Self::StorageAdmin),
+            16 => Some(Self::NetClient),
+            17 => Some(Self::GpuRender),
             _ => None,
         }
     }
@@ -98,6 +104,8 @@ impl Permission {
             Self::AppsQuery => "apps:query",
             Self::AppsAdmin => "apps:admin",
             Self::StorageAdmin => "storage:admin",
+            Self::NetClient => "net:client",
+            Self::GpuRender => "gpu:render",
         }
     }
 
@@ -124,6 +132,8 @@ impl Permission {
             Self::AppsQuery => "List installed apps",
             Self::AppsAdmin => "Manage app permissions",
             Self::StorageAdmin => "Partition & install disks",
+            Self::NetClient => "Access network & web",
+            Self::GpuRender => "3D GPU rendering",
         }
     }
 
@@ -146,19 +156,22 @@ impl Permission {
             Self::AppsQuery => "View installed applications and their permission states",
             Self::AppsAdmin => "Grant or revoke permissions for installed applications",
             Self::StorageAdmin => "Inspect disks, partition free space, and install D-OS to storage",
+            Self::NetClient => "Make outbound TCP/HTTPS connections and DNS lookups",
+            Self::GpuRender => "Allocate isolated GPU memory and submit Vulkan render commands",
         }
     }
 
     /// Identity capability bit required for this permission (0 = allowed for every identity).
     pub const fn required_identity_cap(self) -> u32 {
         match self {
-            Self::Window | Self::Terminal | Self::IdentityQuery | Self::AppsQuery | Self::NetStatus => 0,
+            Self::Window | Self::Terminal | Self::IdentityQuery | Self::AppsQuery | Self::NetStatus | Self::GpuRender => 0,
             Self::FilesRead => caps::FILES_READ,
             Self::FilesWrite => caps::FILES_WRITE,
             Self::DisplayQuery => caps::DISPLAY_QUERY,
             Self::DisplayAdmin => caps::DISPLAY_ADMIN,
             Self::AudioControl => caps::AUDIO_CONTROL,
             Self::AudioPlayback => caps::AUDIO_PLAYBACK,
+            Self::NetClient => caps::NET_CLIENT,
             Self::NetControl => caps::NET_CONTROL,
             Self::SystemQuery => caps::SYSTEM_QUERY,
             Self::IdentityAdmin => caps::IDENTITY_ADMIN,

@@ -172,7 +172,7 @@ fn loopback_arp_icmp_udp_tcp_stack() {
     assert_eq!(a.tcp_send(cli, &msg, 220), msg.len());
     pump(&mut a, &mut b, 230);
     let mut got = vec![0u8; msg.len()];
-    assert_eq!(b.tcp_recv(srv, &mut got), msg.len());
+    assert_eq!(b.tcp_recv(srv, &mut got, 230), msg.len());
     assert_eq!(got, msg);
 
     a.tcp_close(cli, 300);
@@ -182,6 +182,71 @@ fn loopback_arp_icmp_udp_tcp_stack() {
     pump(&mut a, &mut b, 330);
     assert_eq!(b.tcp_state(srv), Some(TcpState::Closed));
     b.tcp_remove(srv);
+    assert_eq!(b.tcp_state(srv), None);
+}
+
+#[test]
+fn tcp_ooo_reassembly_zero_window_and_reaping() {
+    let mut a = NetStack::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x11], 0x3333);
+    let mut b = NetStack::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x22], 0x4444);
+    a.set_static([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2], [10, 0, 2, 3]);
+    b.set_static([10, 0, 2, 2], [255, 255, 255, 0], [10, 0, 2, 2], [10, 0, 2, 3]);
+
+    let srv = b.tcp_listen(8443).unwrap();
+    let cli = a.tcp_connect([10, 0, 2, 2], 8443, 100).unwrap();
+    pump(&mut a, &mut b, 110);
+    assert_eq!(a.tcp_state(cli), Some(TcpState::Established));
+
+    // Send 4 KiB (3 TCP segments) and deliver them in reverse order to test OOO reassembly.
+    let payload: Vec<u8> = (0..4000u32).map(|i| (i * 17 + 3) as u8).collect();
+    assert_eq!(a.tcp_send(cli, &payload, 120), payload.len());
+    let mut frames = Vec::new();
+    while let Some(f) = a.poll_tx() {
+        frames.push(f);
+    }
+    assert!(frames.len() >= 3);
+    for f in frames.into_iter().rev() {
+        b.on_rx_frame(&f, 125);
+    }
+    pump(&mut a, &mut b, 130);
+    let mut got = vec![0u8; payload.len()];
+    assert_eq!(b.tcp_recv(srv, &mut got, 135), payload.len());
+    assert_eq!(got, payload);
+
+    // Zero-window recovery: transfer 96 KiB (> 65535 MAX_BUF) in chunks and verify window-update ACKs reopen flow.
+    let big: Vec<u8> = (0..96_000u32).map(|i| (i.wrapping_mul(13) ^ (i >> 8)) as u8).collect();
+    let mut sent = 0usize;
+    let mut received = Vec::with_capacity(big.len());
+    let mut rbuf = [0u8; 8192];
+    for step in 0..80u64 {
+        let t = 200 + step * 5;
+        if sent < big.len() {
+            let n = a.tcp_send(cli, &big[sent..], t);
+            sent += n;
+        }
+        pump(&mut a, &mut b, t);
+        loop {
+            let r = b.tcp_recv(srv, &mut rbuf, t);
+            if r == 0 {
+                break;
+            }
+            received.extend_from_slice(&rbuf[..r]);
+        }
+        pump(&mut a, &mut b, t + 1);
+        if received.len() == big.len() {
+            break;
+        }
+    }
+    assert_eq!(received.len(), big.len());
+    assert_eq!(received, big);
+
+    // Automatic reaping of closed connections in `tick()`.
+    a.tcp_close(cli, 1000);
+    b.tcp_close(srv, 1000);
+    pump(&mut a, &mut b, 1010);
+    a.tick(4000);
+    b.tick(4000);
+    assert_eq!(a.tcp_state(cli), None);
     assert_eq!(b.tcp_state(srv), None);
 }
 
@@ -324,11 +389,11 @@ fn tls13_handshake_pq_ciphers_hrr_and_security_negatives() {
 
     let curated_pem = include_bytes!("../../../init/certs/roots.pem");
     let curated_ders = parse_pem_bundle(curated_pem);
-    assert!(curated_ders.len() >= 15, "expected >= 15 curated public roots, got {}", curated_ders.len());
+    assert!(curated_ders.len() >= 120, "expected >= 120 public roots, got {}", curated_ders.len());
     for (idx, der) in curated_ders.iter().enumerate() {
-        let cert = doscrypt::x509::parse_tls(der)
-            .unwrap_or_else(|e| panic!("curated public root #{idx} failed parse_tls: {e:?}"));
-        assert!(cert.is_ca, "curated public root #{idx} missing basicConstraints cA=true");
+        let cert = doscrypt::x509::parse_tls_anchor(der)
+            .unwrap_or_else(|e| panic!("public root #{idx} failed parse_tls_anchor: {e:?}"));
+        assert!(cert.is_ca, "public root #{idx} missing basicConstraints cA=true");
     }
     let refs: Vec<&[u8]> = curated_ders.iter().map(Vec::as_slice).collect();
     let drts = encode_der_bundle(&refs);
@@ -638,4 +703,63 @@ fn dns_falls_back_to_the_next_server_and_public_resolvers() {
     st2.on_rx_frame(&build_eth(st2.mac, gw_mac, ETH_TYPE_IPV4, &ip_rep), 10);
     // Must immediately retry secondary DNS (8.8.8.8) without waiting for the retry timer!
     assert_eq!(dns_dst(&mut st2), vec![[8, 8, 8, 8]]);
+}
+
+#[test]
+fn gateway_arp_resists_lan_broadcast_poisoning_and_refreshes_proactively() {
+    let my_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x60];
+    let gw_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
+    let bystander_mac = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+    let mut st = NetStack::new(my_mac, 0x6060);
+    st.set_static([192, 168, 1, 60], [255, 255, 255, 0], [192, 168, 1, 1], [1, 1, 1, 1]);
+    while st.poll_tx().is_some() {}
+
+    // Learn genuine default-gateway MAC via ARP reply at t=0.
+    let reply = ArpPacket { op: 2, sha: gw_mac, spa: [192, 168, 1, 1], tha: my_mac, tpa: st.ip };
+    st.on_rx_frame(&build_eth(my_mac, gw_mac, 0x0806, &reply.encode()), 0);
+
+    // Bystander LAN device broadcasts a link-local (169.254.x.x) UDP frame (off-subnet src).
+    // Must NOT poison the default gateway's ARP entry!
+    let udp_bcast = build_udp([169, 254, 9, 9], [255, 255, 255, 255], 5353, 5353, b"mdns").unwrap();
+    let ip_bcast = build_ipv4([169, 254, 9, 9], [255, 255, 255, 255], PROTO_UDP, 1, 64, &udp_bcast).unwrap();
+    st.on_rx_frame(&build_eth([0xFF; 6], bystander_mac, ETH_TYPE_IPV4, &ip_bcast), 20);
+
+    // Bystander sends a multicast mDNS frame from an off-subnet source. Must NOT poison gateway ARP!
+    let ip_mcast = build_ipv4([10, 99, 1, 5], [224, 0, 0, 251], PROTO_UDP, 2, 64, &udp_bcast).unwrap();
+    st.on_rx_frame(&build_eth([0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB], bystander_mac, ETH_TYPE_IPV4, &ip_mcast), 30);
+
+    // Outbound off-subnet traffic must still address `gw_mac`, never `bystander_mac`.
+    st.send_ping([1, 1, 1, 1], 1, 1, 35);
+    let ping_frame = st.poll_tx().expect("outbound ping frame");
+    let ping_eth = EthFrame::parse(&ping_frame).unwrap();
+    assert_eq!(ping_eth.dst, gw_mac, "gateway ARP must not be poisoned by LAN broadcast/multicast");
+
+    // Proactive gateway ARP refresh fires 30 s before the 300 s TTL expires (e.g. at t=275_000 ms).
+    st.tick(275_000);
+    let mut saw_gw_arp_req = false;
+    while let Some(f) = st.poll_tx() {
+        let eth = EthFrame::parse(&f).unwrap();
+        if eth.ethertype == 0x0806
+            && let Some(arp) = ArpPacket::parse(eth.payload)
+            && arp.op == 1
+            && arp.tpa == [192, 168, 1, 1]
+        {
+            saw_gw_arp_req = true;
+        }
+    }
+    assert!(saw_gw_arp_req, "expected proactive ARP refresh request for default gateway");
+
+    // DNS NODATA (RCODE=0, ANCOUNT=0) fails fast instead of waiting for retry timeout.
+    let qid = st.start_dns_resolve("aaaa-only.example", 275_010).unwrap();
+    let qframe = st.poll_tx().expect("dns query frame");
+    let qeth = EthFrame::parse(&qframe).unwrap();
+    let qip = Ipv4Packet::parse(qeth.payload).unwrap();
+    let qudp = UdpPacket::parse(qip.src, qip.dst, qip.payload).unwrap();
+    let mut nodata = vec![0u8; 12];
+    nodata[0..2].copy_from_slice(&qid.to_be_bytes());
+    nodata[2..4].copy_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RCODE=0, ANCOUNT=0
+    let rep_udp = build_udp(qip.dst, st.ip, 53, qudp.src_port, &nodata).unwrap();
+    let rep_ip = build_ipv4(qip.dst, st.ip, PROTO_UDP, 3, 64, &rep_udp).unwrap();
+    st.on_rx_frame(&build_eth(my_mac, gw_mac, ETH_TYPE_IPV4, &rep_ip), 275_020);
+    assert_eq!(st.poll_dns_failed(), Some(qid));
 }

@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 
 use crate::{Ipv4Addr, MacAddr};
 
-const MAX_ENTRIES: usize = 32;
-const MAX_PENDING: usize = 16;
-const ARP_TTL_MS: u64 = 120_000;
+const MAX_ENTRIES: usize = 64;
+const MAX_PENDING: usize = 32;
+const ARP_TTL_MS: u64 = 300_000;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -46,6 +46,14 @@ impl ArpTable {
             .flatten()
             .find(|e| e.ip == ip && e.expires_ms > now_ms)
             .map(|e| e.mac)
+    }
+
+    /// True if `ip` has an entry expiring within `margin_ms` (or is absent).
+    pub fn needs_refresh(&self, ip: Ipv4Addr, now_ms: u64, margin_ms: u64) -> bool {
+        match self.entries.iter().flatten().find(|e| e.ip == ip) {
+            Some(e) => e.expires_ms <= now_ms.saturating_add(margin_ms),
+            None => true,
+        }
     }
 
     /// Record `(ip, mac)` and return any queued IPv4 packets waiting for `ip`.

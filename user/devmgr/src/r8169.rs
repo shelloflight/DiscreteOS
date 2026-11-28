@@ -58,8 +58,8 @@ const CMD_RESET: u8 = 1 << 4;
 
 const MISC_RXDV_GATED_EN: u32 = 1 << 19;
 
-// ROK | RER | TOK | TER | RDU | LinkChg
-const IRQ_MASK: u32 = 0x003F;
+// ROK | RER | TOK | TER | RDU | LinkChg | RXFIFOOver | TDU
+const IRQ_MASK: u32 = 0x00FF;
 
 const DESC_OWN: u32 = 1 << 31;
 const DESC_EOR: u32 = 1 << 30;
@@ -67,26 +67,26 @@ const DESC_FS: u32 = 1 << 29;
 const DESC_LS: u32 = 1 << 28;
 const RX_DESC_RES: u32 = 1 << 21;
 
-const RING_LEN: usize = 24;
+const RING_LEN: usize = 128;
+const CHUNK_SLOTS: usize = 64; // 64 * 2048 B = 128 KiB (32 pages == Dma::MAX_PAGES)
 const BUF_BYTES: usize = 2048;
-// DMA layout (25 pages = 100 KiB, within `Dma::MAX_PAGES = 32`):
-//   Page 0:       24 RX descriptors (0..384), 24 TX descriptors (2048..2432) — both 256-byte aligned
-//   Pages 1..13:  24 RX buffers (2048 B each, never crossing 4 KiB page boundaries)
-//   Pages 13..25: 24 TX buffers (2048 B each, never crossing 4 KiB page boundaries)
+const CHUNK_BYTES: u64 = (CHUNK_SLOTS * BUF_BYTES) as u64;
+// Descriptor DMA (1 page = 4 KiB):
+//   0..2048:    128 RX descriptors (16 B each, 256-byte aligned)
+//   2048..4096: 128 TX descriptors (16 B each, 256-byte aligned)
+// Packet buffer DMAs: 2 x 128 KiB RX chunks + 2 x 128 KiB TX chunks (IOMMU-confined).
 const OFF_RX_DESC: usize = 0;
 const OFF_TX_DESC: usize = 2048;
-const OFF_RX_BUFS: usize = 4096;
-const OFF_TX_BUFS: usize = 4096 + RING_LEN * BUF_BYTES;
-const DMA_BYTES: u64 = (4096 + RING_LEN * 2 * BUF_BYTES) as u64;
+const DESC_DMA_BYTES: u64 = 4096;
 const MS: u64 = 1_000_000;
 
-fn arm_rx_desc(dma: &Dma, i: usize, buf_addr: u64) {
+fn arm_rx_desc(desc_dma: &Dma, i: usize, buf_addr: u64) {
     let o = (OFF_RX_DESC + i * 16) as u64;
     let eor = if i + 1 == RING_LEN { DESC_EOR } else { 0 };
-    dma.map.w32(o + 4, 0);
-    dma.map.w64(o + 8, buf_addr);
+    desc_dma.map.w32(o + 4, 0);
+    desc_dma.map.w64(o + 8, buf_addr);
     fence(Ordering::Release);
-    dma.map.w32(o, DESC_OWN | eor | (BUF_BYTES as u32 & 0x3FFF));
+    desc_dma.map.w32(o, DESC_OWN | eor | (BUF_BYTES as u32 & 0x3FFF));
 }
 
 fn valid_mac(m: &[u8; 6]) -> bool {
@@ -201,17 +201,34 @@ pub fn main(s: *const Startup) -> i32 {
     let (mac, mac_from) = factory_mac(&mmio, info.bar_size[bar], is_8125, xid);
     set_mac(&mmio, mac);
 
-    let mut dma = match Dma::new(dev, DMA_BYTES, sys::DMA_DEVICE_READ | sys::DMA_DEVICE_WRITE) {
+    let dma_flags = sys::DMA_DEVICE_READ | sys::DMA_DEVICE_WRITE;
+    let mut desc_dma = match Dma::new(dev, DESC_DMA_BYTES, dma_flags) {
         Ok(d) => d,
         Err(e) => {
-            println!("r8169: dma_map: {}", sys::status(e));
+            println!("r8169: desc dma_map: {}", sys::status(e));
             return 1;
         }
     };
-    dma.map.bytes_mut().fill(0);
+    let (Ok(mut rx_b0), Ok(mut rx_b1), Ok(mut tx_b0), Ok(mut tx_b1)) = (
+        Dma::new(dev, CHUNK_BYTES, dma_flags),
+        Dma::new(dev, CHUNK_BYTES, dma_flags),
+        Dma::new(dev, CHUNK_BYTES, dma_flags),
+        Dma::new(dev, CHUNK_BYTES, dma_flags),
+    ) else {
+        println!("r8169: packet ring dma_map failed");
+        return 1;
+    };
+    desc_dma.map.bytes_mut().fill(0);
+    rx_b0.map.bytes_mut().fill(0);
+    rx_b1.map.bytes_mut().fill(0);
+    tx_b0.map.bytes_mut().fill(0);
+    tx_b1.map.bytes_mut().fill(0);
+    let rx_bufs = [rx_b0, rx_b1];
+    let mut tx_bufs = [tx_b0, tx_b1];
 
     for i in 0..RING_LEN {
-        arm_rx_desc(&dma, i, dma.dev_addr((OFF_RX_BUFS + i * BUF_BYTES) as u64));
+        let addr = rx_bufs[i / CHUNK_SLOTS].dev_addr(((i % CHUNK_SLOTS) * BUF_BYTES) as u64);
+        arm_rx_desc(&desc_dma, i, addr);
     }
 
     // Unlock configuration registers and program rings and RX/TX parameters.
@@ -244,8 +261,8 @@ pub fn main(s: *const Startup) -> i32 {
     }
 
     // Program 64-bit RX and TX descriptor ring bases (256-byte aligned).
-    let rx_base = dma.dev_addr(OFF_RX_DESC as u64);
-    let tx_base = dma.dev_addr(OFF_TX_DESC as u64);
+    let rx_base = desc_dma.dev_addr(OFF_RX_DESC as u64);
+    let tx_base = desc_dma.dev_addr(OFF_TX_DESC as u64);
     mmio.w32(REG_RDSAR_LO, rx_base as u32);
     mmio.w32(REG_RDSAR_HI, (rx_base >> 32) as u32);
     mmio.w32(REG_TNPDS_LO, tx_base as u32);
@@ -328,7 +345,7 @@ pub fn main(s: *const Startup) -> i32 {
     let mut last_link_poll = sys::clock_ns();
 
     loop {
-        if let Some((key, _)) = port.wait(10 * MS) {
+        if let Some((key, _)) = port.wait(2 * MS) {
             match key {
                 KEY_CTL => {
                     if !bridge.poll_ctl(ctl, &port, irqs) {
@@ -369,9 +386,9 @@ pub fn main(s: *const Startup) -> i32 {
             }
         }
 
-        bridge.drain_tx(|frame| {
+        let tx_queued = bridge.drain_tx(|frame| {
             let desc_off = (OFF_TX_DESC + tx_cur * 16) as u64;
-            let cur_opts = dma.map.r32(desc_off);
+            let cur_opts = desc_dma.map.r32(desc_off);
             if (cur_opts & DESC_OWN) != 0 {
                 if !logged_tx_stall {
                     logged_tx_stall = true;
@@ -385,23 +402,20 @@ pub fn main(s: *const Startup) -> i32 {
                 }
                 return false;
             }
-            let buf_off = OFF_TX_BUFS + tx_cur * BUF_BYTES;
+            let chunk = tx_cur / CHUNK_SLOTS;
+            let buf_off = (tx_cur % CHUNK_SLOTS) * BUF_BYTES;
             let tx_len = frame.len().max(60);
-            dma.map.bytes_mut()[buf_off..buf_off + frame.len()].copy_from_slice(frame);
+            let dst_buf = tx_bufs[chunk].map.bytes_mut();
+            dst_buf[buf_off..buf_off + frame.len()].copy_from_slice(frame);
             if tx_len > frame.len() {
-                dma.map.bytes_mut()[buf_off + frame.len()..buf_off + tx_len].fill(0);
+                dst_buf[buf_off + frame.len()..buf_off + tx_len].fill(0);
             }
             let eor = if tx_cur + 1 == RING_LEN { DESC_EOR } else { 0 };
-            dma.map.w32(desc_off + 4, 0);
-            dma.map.w64(desc_off + 8, dma.dev_addr(buf_off as u64));
+            let dev_addr = tx_bufs[chunk].dev_addr(buf_off as u64);
+            desc_dma.map.w32(desc_off + 4, 0);
+            desc_dma.map.w64(desc_off + 8, dev_addr);
             fence(Ordering::Release);
-            dma.map.w32(desc_off, DESC_OWN | eor | DESC_FS | DESC_LS | (tx_len as u32 & 0xFFFF));
-            fence(Ordering::SeqCst);
-            if is_8125 {
-                mmio.w16(REG_TXPOLL_8125, 0x0001);
-            } else {
-                mmio.w8(REG_TXPOLL_8168, 0x40);
-            }
+            desc_dma.map.w32(desc_off, DESC_OWN | eor | DESC_FS | DESC_LS | (tx_len as u32 & 0xFFFF));
             if !logged_tx {
                 logged_tx = true;
                 println!("r8169: tx first frame ({} B)", tx_len);
@@ -409,20 +423,29 @@ pub fn main(s: *const Startup) -> i32 {
             tx_cur = (tx_cur + 1) % RING_LEN;
             true
         });
+        if tx_queued > 0 {
+            fence(Ordering::SeqCst);
+            if is_8125 {
+                mmio.w16(REG_TXPOLL_8125, 0x0001);
+            } else {
+                mmio.w8(REG_TXPOLL_8168, 0x40);
+            }
+        }
 
         loop {
             let desc_off = (OFF_RX_DESC + rx_cur * 16) as u64;
             fence(Ordering::Acquire);
-            let opts1 = dma.map.r32(desc_off);
+            let opts1 = desc_dma.map.r32(desc_off);
             if (opts1 & DESC_OWN) != 0 {
                 break;
             }
+            let chunk = rx_cur / CHUNK_SLOTS;
+            let buf_off = (rx_cur % CHUNK_SLOTS) * BUF_BYTES;
             if (opts1 & RX_DESC_RES) == 0 && (opts1 & (DESC_FS | DESC_LS)) == (DESC_FS | DESC_LS) {
                 let raw_len = (opts1 & 0x3FFF) as usize;
                 let len = raw_len.saturating_sub(4); // strip 4-byte FCS
                 if (14..=MAX_FRAME).contains(&len) {
-                    let buf_off = OFF_RX_BUFS + rx_cur * BUF_BYTES;
-                    rx_copy[..len].copy_from_slice(&dma.map.bytes()[buf_off..buf_off + len]);
+                    rx_copy[..len].copy_from_slice(&rx_bufs[chunk].map.bytes()[buf_off..buf_off + len]);
                     if !logged_rx {
                         logged_rx = true;
                         println!("r8169: rx first frame ({} B)", len);
@@ -430,8 +453,10 @@ pub fn main(s: *const Startup) -> i32 {
                     bridge.deliver_rx(&rx_copy[..len]);
                 }
             }
-            arm_rx_desc(&dma, rx_cur, dma.dev_addr((OFF_RX_BUFS + rx_cur * BUF_BYTES) as u64));
+            let dev_addr = rx_bufs[chunk].dev_addr(buf_off as u64);
+            arm_rx_desc(&desc_dma, rx_cur, dev_addr);
             rx_cur = (rx_cur + 1) % RING_LEN;
         }
+        bridge.flush_rx_notify();
     }
 }

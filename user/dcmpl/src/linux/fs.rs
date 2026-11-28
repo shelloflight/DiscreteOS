@@ -13,6 +13,7 @@ use libd::fs::{self as fp, Node};
 use libd::sys::{self, Regs};
 
 use super::vfs;
+use super::wayland::WaylandConn;
 use super::*;
 use crate::{out, path};
 
@@ -22,7 +23,21 @@ pub struct PipeState {
     pub readers: usize,
 }
 
+pub struct EpollEntry {
+    pub fd: i32,
+    pub events: u32,
+    pub data: u64,
+}
+
 const PIPE_CAP: usize = 65536;
+const AF_UNIX: u64 = 1;
+const AF_INET: u64 = 2;
+const SOL_SOCKET: u32 = 1;
+const SCM_RIGHTS: u32 = 1;
+const EAFNOSUPPORT: i64 = 97;
+const ECONNREFUSED: i64 = 111;
+const ENOTCONN: i64 = 107;
+const ENOTSOCK: i64 = 88;
 
 pub enum Kind {
     Stdin,
@@ -34,8 +49,14 @@ pub enum Kind {
     DevZero,
     DevUrandom,
     DevFull,
+    DriRender,
     PipeRead(Rc<RefCell<PipeState>>),
     PipeWrite(Rc<RefCell<PipeState>>),
+    MemFd { vmo: sys::Handle, size: u64, name: Vec<u8> },
+    UnixSock { conn: Option<Rc<RefCell<WaylandConn>>> },
+    TcpSock { stream: Option<libd::net::TcpStream> },
+    EventFd { val: u64 },
+    Epoll { entries: Vec<EpollEntry> },
 }
 
 pub struct Open {
@@ -69,6 +90,9 @@ impl Drop for Open {
             Kind::PipeWrite(p) => {
                 let mut g = p.borrow_mut();
                 g.writers = g.writers.saturating_sub(1);
+            }
+            Kind::MemFd { vmo, .. } if *vmo != 0 => {
+                sys::handle_close(*vmo);
             }
             _ => {}
         }
@@ -131,7 +155,12 @@ impl Fds {
             Kind::DevZero => b"/dev/zero".to_vec(),
             Kind::DevUrandom => b"/dev/urandom".to_vec(),
             Kind::DevFull => b"/dev/full".to_vec(),
+            Kind::DriRender => b"/dev/dri/renderD128".to_vec(),
             Kind::PipeRead(_) | Kind::PipeWrite(_) => format!("pipe:[{}]", fd).into_bytes(),
+            Kind::MemFd { name, .. } => format!("/memfd:{}", core::str::from_utf8(name).unwrap_or("anon")).into_bytes(),
+            Kind::UnixSock { .. } | Kind::TcpSock { .. } => format!("socket:[{}]", fd).into_bytes(),
+            Kind::EventFd { .. } => b"anon_inode:[eventfd]".to_vec(),
+            Kind::Epoll { .. } => b"anon_inode:[eventpoll]".to_vec(),
         })
     }
     pub fn fd_dir_entries(&self) -> Vec<(Vec<u8>, u64)> {
@@ -174,6 +203,24 @@ impl Fds {
                 p.borrow_mut().writers += 1;
                 Ok(Open::simple(Kind::PipeWrite(Rc::clone(p))))
             }
+            Kind::DriRender => Ok(Open::simple(Kind::DriRender)),
+            Kind::MemFd { vmo, size, name } => {
+                let dup = sys::handle_duplicate(*vmo, sys::RIGHTS_SAME).map_err(|_| -ENOMEM)?;
+                Ok(Open::simple(Kind::MemFd { vmo: dup, size: *size, name: name.clone() }))
+            }
+            Kind::UnixSock { conn } => Ok(Open::simple(Kind::UnixSock { conn: conn.clone() })),
+            Kind::TcpSock { .. } | Kind::EventFd { .. } | Kind::Epoll { .. } => Err(-EINVAL),
+        }
+    }
+    /// Duplicate the backing VMO if `fd` is a `memfd` (used for zero-copy `MAP_SHARED` & `SCM_RIGHTS`).
+    pub fn dup_memfd_vmo(&self, fd: u64) -> Option<(sys::Handle, u64)> {
+        let o = self.get(fd)?;
+        let o = o.borrow();
+        if let Kind::MemFd { vmo, size, .. } = &o.kind {
+            let dup = sys::handle_duplicate(*vmo, sys::RIGHTS_SAME).ok()?;
+            Some((dup, *size))
+        } else {
+            None
         }
     }
 }
@@ -365,12 +412,21 @@ fn stat_node(n: &Node) -> Result<[u8; 144], i64> {
 fn fstat_bytes(s: &Server, fd: u64) -> Result<[u8; 144], i64> {
     let o = s.fds.get(fd).ok_or(-EBADF)?;
     match &o.borrow().kind {
-        Kind::Stdin | Kind::Stdout | Kind::DevNull | Kind::DevZero | Kind::DevUrandom | Kind::DevFull => Ok(stat_buf(0, 0, 0, 0, 1)),
+        Kind::Stdin | Kind::Stdout | Kind::DevNull | Kind::DevZero | Kind::DevUrandom | Kind::DevFull | Kind::DriRender => {
+            Ok(stat_buf(0, 0, 0, 0, 1))
+        }
         Kind::PipeRead(_) | Kind::PipeWrite(_) => {
             let mut b = stat_buf(0, 0, 0, 0, 0x2000 + fd);
             b[24..28].copy_from_slice(&0o010_600u32.to_le_bytes()); // S_IFIFO
             Ok(b)
         }
+        Kind::UnixSock { .. } | Kind::TcpSock { .. } => {
+            let mut b = stat_buf(0, 0, 0, 0, 0x2800 + fd);
+            b[24..28].copy_from_slice(&0o140_777u32.to_le_bytes()); // S_IFSOCK
+            Ok(b)
+        }
+        Kind::MemFd { size, .. } => Ok(stat_buf(fp::KIND_FILE, *size, 0, 0, 0x3800 + fd)),
+        Kind::EventFd { .. } | Kind::Epoll { .. } => Ok(stat_buf(0, 0, 0, 0, 0x3900 + fd)),
         Kind::SynthFile { data, .. } => Ok(stat_buf(fp::KIND_FILE, data.len() as u64, 0, 0, 0x3000 + fd)),
         Kind::SynthDir { .. } => Ok(stat_buf(fp::KIND_DIR, 0, 0, 0, 0x3000 + fd)),
         Kind::File { node, .. } => stat_node(node),
@@ -462,7 +518,7 @@ fn read(s: &Server, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
     let mut o = o.borrow_mut();
     let pos = at.unwrap_or(o.pos);
     let n = len.min(1 << 20) as usize;
-    let got = match &o.kind {
+    let got = match &mut o.kind {
         Kind::Stdin | Kind::DevNull => return 0,
         Kind::Stdout | Kind::PipeWrite(_) => return -EBADF,
         Kind::File { dir: true, .. } | Kind::SynthDir { .. } => return -EISDIR,
@@ -525,6 +581,59 @@ fn read(s: &Server, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
                 Err(e) => return errno(e),
             }
         }
+        Kind::MemFd { vmo, size, .. } => {
+            if pos >= *size {
+                0
+            } else {
+                let take = ((*size - pos) as usize).min(n);
+                let mut b = alloc::vec![0u8; take];
+                if sys::vmo_read(*vmo, pos, &mut b) != 0 || !s.mem.write(buf, &b) {
+                    return -EFAULT;
+                }
+                take
+            }
+        }
+        Kind::UnixSock { conn } => {
+            let Some(c) = conn.as_ref() else { return -ENOTCONN };
+            let mut b = alloc::vec![0u8; n];
+            let got = c.borrow_mut().read_server(&mut b);
+            if got == 0 {
+                return -EAGAIN;
+            }
+            if !s.mem.write(buf, &b[..got]) {
+                return -EFAULT;
+            }
+            return got as i64;
+        }
+        Kind::TcpSock { stream } => {
+            let Some(st) = stream.as_mut() else { return -ENOTCONN };
+            let mut b = alloc::vec![0u8; n];
+            match st.read(&mut b, 50) {
+                Ok(got) => {
+                    if !s.mem.write(buf, &b[..got]) {
+                        return -EFAULT;
+                    }
+                    return got as i64;
+                }
+                Err(sys::ERR_TIMED_OUT) => return -EAGAIN,
+                Err(_) => return -EIO,
+            }
+        }
+        Kind::EventFd { val } => {
+            if n < 8 {
+                return -EINVAL;
+            }
+            if *val == 0 {
+                return -EAGAIN;
+            }
+            let v = *val;
+            *val = 0;
+            if !s.mem.write(buf, &v.to_le_bytes()) {
+                return -EFAULT;
+            }
+            return 8;
+        }
+        Kind::DriRender | Kind::Epoll { .. } => return -EINVAL,
     };
     if at.is_none() {
         o.pos += got as u64;
@@ -542,7 +651,7 @@ fn write(s: &Server, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
     let mut o = o.borrow_mut();
     let append = o.append;
     let mut pos = at.unwrap_or(o.pos);
-    let w = match &o.kind {
+    let w = match &mut o.kind {
         Kind::Stdout => {
             out::write(&b);
             return n as i64;
@@ -576,6 +685,37 @@ fn write(s: &Server, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
                 Err(e) => return errno(e),
             }
         }
+        Kind::MemFd { vmo, size, .. } => {
+            let end = pos.saturating_add(b.len() as u64);
+            if end > *size {
+                return -ENOSPC;
+            }
+            if sys::vmo_write(*vmo, pos, &b) != 0 {
+                return -EIO;
+            }
+            b.len()
+        }
+        Kind::UnixSock { conn } => {
+            let Some(c) = conn.as_ref() else { return -ENOTCONN };
+            c.borrow_mut().write_client(&b, &[]);
+            return b.len() as i64;
+        }
+        Kind::TcpSock { stream } => {
+            let Some(st) = stream.as_mut() else { return -ENOTCONN };
+            match st.write_all(&b) {
+                Ok(()) => return b.len() as i64,
+                Err(_) => return -EIO,
+            }
+        }
+        Kind::EventFd { val } => {
+            if b.len() < 8 {
+                return -EINVAL;
+            }
+            let add = u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8]));
+            *val = val.saturating_add(add);
+            return 8;
+        }
+        Kind::DriRender | Kind::Epoll { .. } => return -EINVAL,
     };
     if at.is_none() {
         o.pos = pos + w as u64;
@@ -609,8 +749,8 @@ fn lseek(s: &Server, fd: u64, off: i64, whence: u64) -> i64 {
     let Some(o) = s.fds.get(fd) else { return -EBADF };
     let mut o = o.borrow_mut();
     let base = match (whence, &o.kind) {
-        (_, Kind::Stdin | Kind::Stdout | Kind::PipeRead(_) | Kind::PipeWrite(_)) => return -ESPIPE,
-        (_, Kind::DevNull | Kind::DevZero | Kind::DevUrandom | Kind::DevFull) => return 0,
+        (_, Kind::Stdin | Kind::Stdout | Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::UnixSock { .. } | Kind::TcpSock { .. } | Kind::EventFd { .. } | Kind::Epoll { .. }) => return -ESPIPE,
+        (_, Kind::DevNull | Kind::DevZero | Kind::DevUrandom | Kind::DevFull | Kind::DriRender) => return 0,
         (0, _) => 0,
         (1, _) => o.pos as i64,
         (2, Kind::File { node, .. }) => match node.stat() {
@@ -618,6 +758,7 @@ fn lseek(s: &Server, fd: u64, off: i64, whence: u64) -> i64 {
             Err(e) => return errno(e),
         },
         (2, Kind::SynthFile { data, .. }) => data.len() as i64,
+        (2, Kind::MemFd { size, .. }) => *size as i64,
         _ => return -EINVAL,
     };
     match base.checked_add(off) {
@@ -771,6 +912,29 @@ pub fn poll_once(s: &Server, fds_ptr: u64, nfds: u64) -> Result<i64, i64> {
                     Kind::SynthFile { .. } | Kind::SynthDir { .. } => {
                         revents |= events & POLLIN;
                     }
+                    Kind::MemFd { .. } | Kind::DriRender => {
+                        revents |= events & (POLLIN | POLLOUT);
+                    }
+                    Kind::UnixSock { conn } => {
+                        if let Some(c) = conn.as_ref() {
+                            if c.borrow_mut().poll_readable() {
+                                revents |= events & POLLIN;
+                            }
+                            revents |= events & POLLOUT;
+                        }
+                    }
+                    Kind::TcpSock { stream } => {
+                        if stream.is_some() {
+                            revents |= events & (POLLIN | POLLOUT);
+                        }
+                    }
+                    Kind::EventFd { val } => {
+                        if *val > 0 {
+                            revents |= events & POLLIN;
+                        }
+                        revents |= events & POLLOUT;
+                    }
+                    Kind::Epoll { .. } => {}
                 },
             }
         }
@@ -844,9 +1008,29 @@ fn rename(s: &Server, d1: i64, a1: u64, d2: i64, a2: u64, flags: u64) -> i64 {
 
 fn truncate_fd(s: &Server, fd: u64, len: u64) -> i64 {
     let Some(o) = s.fds.get(fd) else { return -EBADF };
-    let o = o.borrow();
-    match &o.kind {
+    let mut o = o.borrow_mut();
+    match &mut o.kind {
         Kind::File { node, write: true, .. } => node.truncate(len).map_or_else(errno, |_| 0),
+        Kind::MemFd { vmo, size, .. } => {
+            if len > (64 << 20) {
+                return -ENOMEM;
+            }
+            let alloc_len = len.max(4096);
+            let Ok(new_vmo) = sys::vmo_create(alloc_len) else { return -ENOMEM };
+            let copy = (*size).min(len) as usize;
+            if copy > 0 && *vmo != 0 {
+                let mut tmp = alloc::vec![0u8; copy];
+                if sys::vmo_read(*vmo, 0, &mut tmp) == 0 {
+                    let _ = sys::vmo_write(new_vmo, 0, &tmp);
+                }
+            }
+            if *vmo != 0 {
+                sys::handle_close(*vmo);
+            }
+            *vmo = new_vmo;
+            *size = len;
+            0
+        }
         _ => -EINVAL,
     }
 }
@@ -861,7 +1045,9 @@ fn fcntl(s: &mut Server, fd: u64, cmd: u64, arg: u64) -> i64 {
             let acc = match &o.kind {
                 Kind::Stdin | Kind::PipeRead(_) | Kind::SynthFile { .. } | Kind::SynthDir { .. } => 0,
                 Kind::Stdout | Kind::PipeWrite(_) => 1,
-                Kind::DevNull | Kind::DevZero | Kind::DevUrandom | Kind::DevFull => 2,
+                Kind::DevNull | Kind::DevZero | Kind::DevUrandom | Kind::DevFull | Kind::DriRender
+                | Kind::MemFd { .. } | Kind::UnixSock { .. } | Kind::TcpSock { .. }
+                | Kind::EventFd { .. } | Kind::Epoll { .. } => 2,
                 Kind::File { read, write, .. } => match (read, write) {
                     (true, true) => 2,
                     (false, true) => 1,
@@ -891,6 +1077,313 @@ fn access_path(s: &Server, dirfd: i64, addr: u64) -> i64 {
     open_real_or_lib(&abs, 0, fp::R_READ, false).map_or_else(|e| e, |_| 0)
 }
 
+fn memfd_create(s: &mut Server, name_ptr: u64, _flags: u64) -> i64 {
+    let name = s.mem.cstr(name_ptr, 255).unwrap_or_else(|| b"memfd".to_vec());
+    let Ok(vmo) = sys::vmo_create(4096) else {
+        return -ENOMEM;
+    };
+    s.fds.add_at(Rc::new(RefCell::new(Open::simple(Kind::MemFd { vmo, size: 0, name }))), 0)
+}
+
+fn socket_sys(s: &mut Server, domain: u64, ty: u64) -> i64 {
+    let nonblock = (ty & 0x800) != 0;
+    let base_ty = ty & 0xFF;
+    let mut o = match (domain, base_ty) {
+        (AF_UNIX, 1 | 5) => Open::simple(Kind::UnixSock { conn: None }),
+        (AF_INET, 1) => Open::simple(Kind::TcpSock { stream: None }),
+        _ => return -EAFNOSUPPORT,
+    };
+    o.nonblock = nonblock;
+    s.fds.add_at(Rc::new(RefCell::new(o)), 0)
+}
+
+fn connect_sys(s: &mut Server, fd: u64, addr_ptr: u64, addr_len: u64) -> i64 {
+    let Some(o) = s.fds.get(fd) else { return -EBADF };
+    let len = (addr_len as usize).min(256);
+    if len < 2 {
+        return -EINVAL;
+    }
+    let mut sa = alloc::vec![0u8; len];
+    if !s.mem.read(addr_ptr, &mut sa) {
+        return -EFAULT;
+    }
+    let fam = u16::from_le_bytes([sa[0], sa[1]]) as u64;
+    let mut o = o.borrow_mut();
+    match (&mut o.kind, fam) {
+        (Kind::UnixSock { conn }, AF_UNIX) => {
+            let raw = &sa[2..];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let path = &raw[..end];
+            if path.ends_with(b"wayland-0") {
+                *conn = Some(Rc::new(RefCell::new(WaylandConn::new())));
+                0
+            } else {
+                -ENOENT
+            }
+        }
+        (Kind::TcpSock { stream }, AF_INET) => {
+            if sa.len() < 8 {
+                return -EINVAL;
+            }
+            let net_ep = libd::net::client_endpoint();
+            if net_ep == 0 {
+                return -EACCES;
+            }
+            let port = u16::from_be_bytes([sa[2], sa[3]]);
+            let ip = [sa[4], sa[5], sa[6], sa[7]];
+            match libd::net::TcpStream::connect(net_ep, ip, port, 5_000) {
+                Ok(st) => {
+                    *stream = Some(st);
+                    0
+                }
+                Err(sys::ERR_BAD_HANDLE) => -EACCES,
+                Err(_) => -ECONNREFUSED,
+            }
+        }
+        _ => -ENOTSOCK,
+    }
+}
+
+fn sendmsg_sys(s: &Server, fd: u64, msg_ptr: u64) -> i64 {
+    let Some(o) = s.fds.get(fd) else { return -EBADF };
+    // Linux x86-64 struct msghdr (56 bytes):
+    // 0: msg_name, 8: msg_namelen, 16: msg_iov, 24: msg_iovlen, 32: msg_control, 40: msg_controllen
+    let (Some(iov_ptr), Some(iov_len), Some(ctrl_ptr), Some(ctrl_len)) = (
+        s.mem.u64(msg_ptr + 16),
+        s.mem.u64(msg_ptr + 24),
+        s.mem.u64(msg_ptr + 32),
+        s.mem.u64(msg_ptr + 40),
+    ) else {
+        return -EFAULT;
+    };
+    if iov_len > 64 || ctrl_len > 4096 {
+        return -EINVAL;
+    }
+    let mut data = Vec::new();
+    for k in 0..iov_len {
+        let (Some(base), Some(len)) = (s.mem.u64(iov_ptr + 16 * k), s.mem.u64(iov_ptr + 16 * k + 8)) else {
+            return -EFAULT;
+        };
+        if len > (1 << 20) {
+            return -EINVAL;
+        }
+        if len > 0 {
+            let start = data.len();
+            data.resize(start + len as usize, 0);
+            if !s.mem.read(base, &mut data[start..]) {
+                return -EFAULT;
+            }
+        }
+    }
+    let mut passed_vmos = Vec::new();
+    if ctrl_ptr != 0 && ctrl_len >= 16 {
+        let mut cbuf = alloc::vec![0u8; ctrl_len as usize];
+        if s.mem.read(ctrl_ptr, &mut cbuf) {
+            let mut off = 0usize;
+            while off + 16 <= cbuf.len() {
+                let cmsg_len = u64::from_le_bytes(cbuf[off..off + 8].try_into().unwrap_or([0; 8])) as usize;
+                let level = u32::from_le_bytes(cbuf[off + 8..off + 12].try_into().unwrap_or([0; 4]));
+                let ty = u32::from_le_bytes(cbuf[off + 12..off + 16].try_into().unwrap_or([0; 4]));
+                if cmsg_len < 16 || off + cmsg_len > cbuf.len() {
+                    break;
+                }
+                if level == SOL_SOCKET && ty == SCM_RIGHTS {
+                    let payload = &cbuf[off + 16..off + cmsg_len];
+                    for chunk in payload.as_chunks::<4>().0 {
+                        let pfd = i32::from_le_bytes(*chunk);
+                        if pfd >= 0
+                            && let Some((vmo, _)) = s.fds.dup_memfd_vmo(pfd as u64)
+                        {
+                            passed_vmos.push(vmo);
+                        }
+                    }
+                }
+                off += (cmsg_len + 7) & !7;
+            }
+        }
+    }
+    let mut o = o.borrow_mut();
+    match &mut o.kind {
+        Kind::UnixSock { conn } => {
+            let Some(c) = conn.as_ref() else {
+                for h in passed_vmos {
+                    sys::handle_close(h);
+                }
+                return -ENOTCONN;
+            };
+            c.borrow_mut().write_client(&data, &passed_vmos);
+            data.len() as i64
+        }
+        Kind::TcpSock { stream } => {
+            for h in passed_vmos {
+                sys::handle_close(h);
+            }
+            let Some(st) = stream.as_mut() else { return -ENOTCONN };
+            match st.write_all(&data) {
+                Ok(()) => data.len() as i64,
+                Err(_) => -EIO,
+            }
+        }
+        _ => {
+            for h in passed_vmos {
+                sys::handle_close(h);
+            }
+            -ENOTSOCK
+        }
+    }
+}
+
+fn recvmsg_sys(s: &Server, fd: u64, msg_ptr: u64) -> i64 {
+    let Some(o) = s.fds.get(fd) else { return -EBADF };
+    let (Some(iov_ptr), Some(iov_len)) = (s.mem.u64(msg_ptr + 16), s.mem.u64(msg_ptr + 24)) else {
+        return -EFAULT;
+    };
+    if iov_len == 0 || iov_len > 64 {
+        return -EINVAL;
+    }
+    let (Some(base), Some(len)) = (s.mem.u64(iov_ptr), s.mem.u64(iov_ptr + 8)) else {
+        return -EFAULT;
+    };
+    let _ = s.mem.put_u64(msg_ptr + 40, 0); // msg_controllen = 0
+    let mut o = o.borrow_mut();
+    match &mut o.kind {
+        Kind::UnixSock { conn } => {
+            let Some(c) = conn.as_ref() else { return -ENOTCONN };
+            let want = (len as usize).min(65536);
+            let mut b = alloc::vec![0u8; want];
+            let got = c.borrow_mut().read_server(&mut b);
+            if got == 0 {
+                return -EAGAIN;
+            }
+            if !s.mem.write(base, &b[..got]) {
+                return -EFAULT;
+            }
+            got as i64
+        }
+        Kind::TcpSock { stream } => {
+            let Some(st) = stream.as_mut() else { return -ENOTCONN };
+            let want = (len as usize).min(65536);
+            let mut b = alloc::vec![0u8; want];
+            match st.read(&mut b, 50) {
+                Ok(got) => {
+                    if !s.mem.write(base, &b[..got]) {
+                        return -EFAULT;
+                    }
+                    got as i64
+                }
+                Err(sys::ERR_TIMED_OUT) => -EAGAIN,
+                Err(_) => -EIO,
+            }
+        }
+        _ => -ENOTSOCK,
+    }
+}
+
+fn epoll_create(s: &mut Server) -> i64 {
+    s.fds.add_at(Rc::new(RefCell::new(Open::simple(Kind::Epoll { entries: Vec::new() }))), 0)
+}
+
+fn epoll_ctl(s: &Server, epfd: u64, op: u64, fd: u64, ev_ptr: u64) -> i64 {
+    let Some(eo) = s.fds.get(epfd) else { return -EBADF };
+    let mut eo = eo.borrow_mut();
+    let Kind::Epoll { ref mut entries } = eo.kind else {
+        return -EINVAL;
+    };
+    let target = fd as i32;
+    match op {
+        1 => {
+            // EPOLL_CTL_ADD
+            let (Some(events), Some(data)) = (s.mem.u32(ev_ptr), s.mem.u64(ev_ptr + 4)) else {
+                return -EFAULT;
+            };
+            if entries.iter().any(|e| e.fd == target) {
+                return -EEXIST;
+            }
+            entries.push(EpollEntry { fd: target, events, data });
+            0
+        }
+        2 => {
+            // EPOLL_CTL_DEL
+            entries.retain(|e| e.fd != target);
+            0
+        }
+        3 => {
+            // EPOLL_CTL_MOD
+            let (Some(events), Some(data)) = (s.mem.u32(ev_ptr), s.mem.u64(ev_ptr + 4)) else {
+                return -EFAULT;
+            };
+            if let Some(e) = entries.iter_mut().find(|e| e.fd == target) {
+                e.events = events;
+                e.data = data;
+                0
+            } else {
+                -ENOENT
+            }
+        }
+        _ => -EINVAL,
+    }
+}
+
+fn epoll_wait(s: &Server, epfd: u64, out_ptr: u64, maxevents: u64) -> i64 {
+    let Some(eo) = s.fds.get(epfd) else { return -EBADF };
+    let maxev = (maxevents as usize).min(256);
+    if maxev == 0 {
+        return -EINVAL;
+    }
+    let watched: Vec<(i32, u32, u64)> = {
+        let eo = eo.borrow();
+        let Kind::Epoll { ref entries } = eo.kind else {
+            return -EINVAL;
+        };
+        entries.iter().map(|e| (e.fd, e.events, e.data)).collect()
+    };
+    let mut count = 0usize;
+    for (fd, want, data) in watched {
+        if count >= maxev || fd < 0 {
+            break;
+        }
+        let Some(fo) = s.fds.get(fd as u64) else { continue };
+        let mut ready = 0u32;
+        match &fo.borrow().kind {
+            Kind::PipeRead(p) => {
+                if !p.borrow().buf.is_empty() {
+                    ready |= 1; // EPOLLIN
+                }
+            }
+            Kind::UnixSock { conn } => {
+                if let Some(c) = conn.as_ref() {
+                    if c.borrow_mut().poll_readable() {
+                        ready |= 1;
+                    }
+                    ready |= 4; // EPOLLOUT
+                }
+            }
+            Kind::EventFd { val } => {
+                if *val > 0 {
+                    ready |= 1;
+                }
+                ready |= 4;
+            }
+            _ => ready |= 1 | 4,
+        }
+        let hit = ready & want;
+        if hit != 0 {
+            let mut ev = [0u8; 12]; // packed struct epoll_event on x86-64: u32 events + u64 data
+            ev[0..4].copy_from_slice(&hit.to_le_bytes());
+            ev[4..12].copy_from_slice(&data.to_le_bytes());
+            if !s.mem.write(out_ptr + (count as u64) * 12, &ev) {
+                return -EFAULT;
+            }
+            count += 1;
+        }
+    }
+    count as i64
+}
+
+fn eventfd_sys(s: &mut Server, init: u64) -> i64 {
+    s.fds.add_at(Rc::new(RefCell::new(Open::simple(Kind::EventFd { val: init }))), 0)
+}
+
 pub fn syscall(s: &mut Server, nr: u64, r: &Regs) -> i64 {
     let (a0, a1, a2, a3, a4) = (r.rdi, r.rsi, r.rdx, r.r10, r.r8);
     match nr {
@@ -916,7 +1409,13 @@ pub fn syscall(s: &mut Server, nr: u64, r: &Regs) -> i64 {
         332 => statx(s, a0 as i64, a1, a2, a4),
         8 => lseek(s, a0, a1 as i64, a2),
         16 => match s.fds.get(a0) {
-            Some(_) => -ENOTTY,
+            Some(o) => match &o.borrow().kind {
+                Kind::DriRender => {
+                    // Expose basic DRM_IOCTL_VERSION query on /dev/dri/renderD128 when gpu.render granted.
+                    if (a1 & 0xFFFF) == 0x6400 { 0 } else { -ENOTTY }
+                }
+                _ => -ENOTTY,
+            },
             None => -EBADF,
         },
         21 => access_path(s, AT_FDCWD, a0),
@@ -941,6 +1440,19 @@ pub fn syscall(s: &mut Server, nr: u64, r: &Regs) -> i64 {
             s.fds.fds[a1 as usize] = Some(o);
             a1 as i64
         }
+        41 => socket_sys(s, a0, a1),
+        42 => connect_sys(s, a0, a1, a2),
+        44 => write(s, a0, a1, a2, None), // sendto
+        45 => read(s, a0, a1, a2, None),  // recvfrom
+        46 => sendmsg_sys(s, a0, a1),
+        47 => recvmsg_sys(s, a0, a1),
+        48 => 0, // shutdown
+        54 | 55 => 0, // setsockopt / getsockopt
+        213 | 291 => epoll_create(s),
+        233 => epoll_ctl(s, a0, a1, a2, a3),
+        232 | 281 => epoll_wait(s, a0, a1, a2),
+        284 | 290 => eventfd_sys(s, a0),
+        319 => memfd_create(s, a0, a1),
         72 => fcntl(s, a0, a1, a2),
         74 | 75 => match s.fds.get(a0) {
             Some(o) => match &o.borrow().kind {

@@ -203,6 +203,7 @@ pub fn open(s: &Server, abs: &[u8], flags: u64) -> Result<Open, i64> {
             b"full" => Kind::DevFull,
             b"stdin" => Kind::Stdin,
             b"stdout" | b"stderr" => Kind::Stdout,
+            b"dri/renderD128" if libd::gpu::render_endpoint() != 0 => Kind::DriRender,
             _ => return Err(-ENOENT),
         };
         return Ok(Open::simple(kind));

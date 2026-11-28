@@ -33,6 +33,7 @@ mod elf;
 mod fs;
 mod mem;
 mod vfs;
+mod wayland;
 
 use alloc::vec::Vec;
 
@@ -843,8 +844,11 @@ impl Server<'_> {
         let nr = r.rax;
         let (a0, a1, a2, a3) = (r.rdi, r.rsi, r.rdx, r.r10);
         let v: i64 = match nr {
-            0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 32 | 33 | 72 | 74 | 75 | 76 | 77 | 79 | 80 | 81 | 82
-            | 83 | 84 | 87 | 89 | 137 | 138 | 217 | 257 | 258 | 262 | 263 | 264 | 267 | 269 | 292 | 293 | 316 | 332 | 439 => {
+            0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 32 | 33
+            | 41 | 42 | 44 | 45 | 46 | 47 | 48 | 54 | 55
+            | 72 | 74 | 75 | 76 | 77 | 79 | 80 | 81 | 82 | 83 | 84 | 87 | 89 | 137 | 138
+            | 213 | 217 | 232 | 233 | 257 | 258 | 262 | 263 | 264 | 267 | 269 | 281 | 284
+            | 290 | 291 | 292 | 293 | 316 | 319 | 332 | 439 => {
                 fs::syscall(self, nr, r)
             }
             7 | 271 => {
@@ -1305,9 +1309,15 @@ pub fn run(name: &[u8], cmdline: &[u8]) -> i32 {
         argv[argc] = word(cmdline, argc);
         argc += 1;
     }
-    let mut pwd = Vec::from(&b"PWD="[..]);
+            let mut pwd = Vec::from(&b"PWD="[..]);
     pwd.extend_from_slice(crate::path::cwd().as_bytes());
-    let env: [&[u8]; 3] = [&pwd, b"LANG=C.UTF-8", b"LD_LIBRARY_PATH=/lib64:/lib:/usr/lib"];
+    let env: [&[u8]; 5] = [
+        &pwd,
+        b"LANG=C.UTF-8",
+        b"LD_LIBRARY_PATH=/lib64:/lib:/usr/lib",
+        b"XDG_RUNTIME_DIR=/run/user/1000",
+        b"WAYLAND_DISPLAY=wayland-0",
+    ];
 
     let mut cmdline_nul = Vec::new();
     for a in &argv[..argc.max(1)] {

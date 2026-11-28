@@ -54,10 +54,10 @@ pub fn full() -> i32 {
     check!(appmgr::set_perm(app_q, "files", Permission::FilesRead as u8, DECISION_DENIED) == Err(sys::ERR_ACCESS_DENIED), "set_perm over query not refused");
     check!(appmgr::install_check(app_q, "/sys/apps/files.dapp") == Err(sys::ERR_ACCESS_DENIED), "install_check over query not refused");
 
-    // 2. All 5 core native `.dapp` bundles verified from `sys:/apps/`.
+    // 2. All 6 core native `.dapp` bundles verified from `sys:/apps/` (plus `oobe`).
     let mut apps = [AppInfo::default(); MAX_APPS];
     let n = appmgr::list(app_q, &mut apps).unwrap_or(0);
-    for req in ["terminal", "files", "editor", "settings", "sysmon"] {
+    for req in ["terminal", "browse", "files", "editor", "settings", "sysmon"] {
         check!(
             apps[..n].iter().any(|a| a.name_str() == req && a.verified),
             "core app '{}' missing or unverified (got {} apps)",
@@ -65,7 +65,7 @@ pub fn full() -> i32 {
             n
         );
     }
-    println!("svc-app-full: 5 core .dapp bundles verified (terminal, files, editor, settings, sysmon)");
+    println!("svc-app-full: 6 core .dapp bundles verified (terminal, browse, files, editor, settings, sysmon)");
 
     // 3. Valid, tampered, and unsigned `.dapp` verification checks.
     check!(appmgr::install_check(app_admin, "/sys/apps/files.dapp").is_ok(), "valid files.dapp rejected");

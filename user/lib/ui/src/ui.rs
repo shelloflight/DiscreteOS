@@ -8,12 +8,13 @@
 //! over ~110 ms unless motion is reduced.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use dosawmi::{Canvas, DamageSet, Point, Rect, Theme, UiSettings};
 
 use crate::font_text::{FontText, TextStyle};
-use crate::view::{Align, ButtonKind, Key, Kind, Length, Node, Tone};
+use crate::view::{Align, ButtonKind, Key, Kind, Length, Node, RichSpan, Tone};
 
 const TRANSITION_NS: u64 = 110_000_000;
 const DOUBLE_CLICK_NS: u64 = 450_000_000;
@@ -137,6 +138,96 @@ fn fade_alpha(color: u32, t: u32) -> u32 {
     (color & 0x00FF_FFFF) | (a << 24)
 }
 
+struct RichPiece {
+    line: usize,
+    x: u32,
+    w: u32,
+    span_idx: usize,
+    start: usize,
+    end: usize,
+}
+
+fn span_style<M>(s: &RichSpan<M>) -> TextStyle {
+    if s.mono {
+        TextStyle::Mono
+    } else if s.bold {
+        TextStyle::Label
+    } else {
+        TextStyle::Body
+    }
+}
+
+/// Word-wrap mixed inline [`RichSpan`]s into positioned pieces within `max_w`.
+fn layout_rich_spans<M>(spans: &[RichSpan<M>], max_w: u32, text: &FontText<'_>) -> (Vec<RichPiece>, u32, usize) {
+    let max_w = max_w.max(40);
+    let mut pieces = Vec::new();
+    let mut line = 0usize;
+    let mut x = 0u32;
+    let mut max_line_w = 0u32;
+
+    for (si, sp) in spans.iter().enumerate() {
+        let st = span_style(sp);
+        let bytes = sp.text.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            // Split token by token (preserving spaces cleanly).
+            let tok_start = pos;
+            if bytes[pos] == b' ' {
+                while pos < bytes.len() && bytes[pos] == b' ' {
+                    pos += 1;
+                }
+            } else {
+                while pos < bytes.len() && bytes[pos] != b' ' {
+                    pos += 1;
+                }
+            }
+            let slice = &sp.text[tok_start..pos];
+            let tw = text.width(st, slice);
+            if x > 0 && x + tw > max_w && slice != " " {
+                max_line_w = max_line_w.max(x);
+                line += 1;
+                x = 0;
+            }
+            if x == 0 && slice.trim().is_empty() {
+                continue;
+            }
+            pieces.push(RichPiece { line, x, w: tw, span_idx: si, start: tok_start, end: pos });
+            x += tw;
+        }
+    }
+    max_line_w = max_line_w.max(x);
+    let total_lines = if pieces.is_empty() { 1 } else { line + 1 };
+    (pieces, max_line_w, total_lines)
+}
+
+/// Ensure a CSS foreground colour stays readable against the active D-OS surface background.
+fn readable_fg(css_color: u32, surface_bg: u32) -> u32 {
+    let lum = |c: u32| -> u32 {
+        let r = (c >> 16) & 0xFF;
+        let g = (c >> 8) & 0xFF;
+        let b = c & 0xFF;
+        (r * 299 + g * 587 + b * 114) / 1000
+    };
+    let bg_l = lum(surface_bg);
+    let fg_l = lum(css_color);
+    if bg_l < 110 && fg_l < 95 {
+        // Dark theme + very dark CSS text -> brighten smoothly while keeping hue.
+        let boost = |ch: u32| (ch + 150).min(240);
+        0xFF00_0000
+            | (boost((css_color >> 16) & 0xFF) << 16)
+            | (boost((css_color >> 8) & 0xFF) << 8)
+            | boost(css_color & 0xFF)
+    } else if bg_l > 160 && fg_l > 180 {
+        let dim = |ch: u32| ch / 3;
+        0xFF00_0000
+            | (dim((css_color >> 16) & 0xFF) << 16)
+            | (dim((css_color >> 8) & 0xFF) << 8)
+            | dim(css_color & 0xFF)
+    } else {
+        css_color | 0xFF00_0000
+    }
+}
+
 fn flatten<'a, M>(n: &'a Node<M>, out: &mut Vec<&'a Node<M>>) {
     out.push(n);
     for c in &n.children {
@@ -219,6 +310,24 @@ impl Cx<'_> {
                 (self.text.width(TextStyle::Body, label) + self.text.width(TextStyle::Small, detail) + self.s(48), self.lh(TextStyle::Body) + self.s(18))
             }
             Kind::Progress { .. } => (self.s(220), self.s(8)),
+            Kind::Image { width, height, .. } => {
+                let w = (*width).max(1);
+                let h = (*height).max(1);
+                let max_w = inner.max(32);
+                if w > max_w {
+                    let sh = ((u64::from(h) * u64::from(max_w)) / u64::from(w)).max(1) as u32;
+                    (max_w + p * 2, sh + p * 2)
+                } else {
+                    (w + p * 2, h + p * 2)
+                }
+            }
+            Kind::RichText { spans, bg, border } => {
+                let box_pad = if bg.is_some() || border.is_some() { self.s(8) } else { 0 };
+                let avail = inner.saturating_sub(box_pad * 2).max(40);
+                let (_, mw, lines) = layout_rich_spans(spans, avail, self.text);
+                let lh = self.lh(TextStyle::Body) + self.s(2);
+                (mw + (p + box_pad) * 2, lh * (lines as u32) + (p + box_pad) * 2)
+            }
         };
         (self.length(n.width, w, 0), self.length(n.height, h, 0))
     }
@@ -314,7 +423,7 @@ impl Cx<'_> {
 fn visual_hash<M>(n: &Node<M>) -> u64 {
     let h = H::new().u64(u64::from(n.kind.tag()));
     match &n.kind {
-        Kind::Text { text, style, tone, wrap } => h.bytes(text.as_bytes()).u64(*style as u64 | (*tone as u64) << 8 | u64::from(*wrap) << 16),
+        Kind::Text { text, style, tone, color, wrap } => h.bytes(text.as_bytes()).u64(*style as u64 | (*tone as u64) << 8 | u64::from(*wrap) << 16).u64(u64::from(color.unwrap_or(0))),
         Kind::Button { label, kind, on_press } => h.bytes(label.as_bytes()).u64(*kind as u64 | u64::from(on_press.is_some()) << 8),
         Kind::Checkbox { label, checked, .. } | Kind::Toggle { label, on: checked, .. } => h.bytes(label.as_bytes()).u64(u64::from(*checked)),
         Kind::Slider { value, min, max, .. } => h.u64(*value as u64).u64(*min as u64).u64(*max as u64),
@@ -322,6 +431,17 @@ fn visual_hash<M>(n: &Node<M>) -> u64 {
         Kind::TextArea { value, placeholder, .. } => h.bytes(value.as_bytes()).bytes(b"\0").bytes(placeholder.as_bytes()),
         Kind::Item { label, detail, selected, .. } => h.bytes(label.as_bytes()).bytes(b"\0").bytes(detail.as_bytes()).u64(u64::from(*selected)),
         Kind::Progress { permille } => h.u64(u64::from(*permille)),
+        Kind::Image { width, height, pixels } => h.u64(u64::from(*width) | (u64::from(*height) << 32)).u64(Arc::as_ptr(pixels) as usize as u64),
+        Kind::RichText { spans, bg, border } => {
+            let mut acc = h.u64(u64::from(bg.unwrap_or(0))).u64(u64::from(border.unwrap_or(0)));
+            for sp in spans {
+                acc = acc
+                    .bytes(sp.text.as_bytes())
+                    .u64(u64::from(sp.bold) | (u64::from(sp.mono) << 1) | (u64::from(sp.underline) << 2) | (u64::from(sp.on_click.is_some()) << 3))
+                    .u64(u64::from(sp.color.unwrap_or(0)));
+            }
+            acc
+        }
         _ => h,
     }
     .0
@@ -870,6 +990,30 @@ impl<M: Clone> Ui<M> {
                                 }
                             }
                         }
+                        Kind::RichText { spans, bg, border } => {
+                            self.last_click = None;
+                            let l = self.laid[t];
+                            let sc = u32::from(self.settings.text_scale);
+                            let p = (u32::from(n.padding) * sc / 100) as i32;
+                            let box_pad = if bg.is_some() || border.is_some() { (8 * sc / 100) as i32 } else { 0 };
+                            let pad = p + box_pad;
+                            let avail = l.rect.w.saturating_sub(pad as u32 * 2).max(40);
+                            let (pieces, _, _) = layout_rich_spans(spans, avail, text);
+                            let lh = (text.line_height(TextStyle::Body) + (2 * sc / 100)) as i32;
+                            let rx = x - (l.rect.x + pad);
+                            let ry = y - (l.rect.y + pad);
+                            if rx >= 0 && ry >= 0 && lh > 0 {
+                                let target_line = (ry / lh) as usize;
+                                for pc in &pieces {
+                                    if pc.line == target_line && (rx as u32) >= pc.x && (rx as u32) < pc.x + pc.w {
+                                        if let Some(ref m) = spans[pc.span_idx].on_click {
+                                            out.push(m.clone());
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         _ => self.last_click = None,
                     }
                 }
@@ -925,13 +1069,16 @@ impl<M: Clone> Ui<M> {
         match &n.kind {
             Kind::Panel => c.fill_rounded_rect(clip, r, t.radius + 2, t.surface_raised, t.border_inactive),
             Kind::Divider => c.fill_rect(clip, Rect::new(r.x, mid, r.w, 1), t.border_inactive),
-            Kind::Text { text: s_txt, style, tone, wrap } => {
-                let col = match tone {
-                    Tone::Primary => t.text_primary,
-                    Tone::Muted => t.text_muted,
-                    Tone::Accent => t.accent_ring,
-                    Tone::Danger => t.ind_alert_red,
-                    Tone::Ok => t.status_ok,
+            Kind::Text { text: s_txt, style, tone, color, wrap } => {
+                let col = match color {
+                    Some(c) => readable_fg(*c, t.client_bg),
+                    None => match tone {
+                        Tone::Primary => t.text_primary,
+                        Tone::Muted => t.text_muted,
+                        Tone::Accent => t.accent_ring,
+                        Tone::Danger => t.ind_alert_red,
+                        Tone::Ok => t.status_ok,
+                    },
                 };
                 let p = s(u32::from(n.padding)) as i32;
                 if *wrap {
@@ -1101,6 +1248,83 @@ impl<M: Clone> Ui<M> {
                 let w = r.w * u32::from(*permille) / 1000;
                 if w > 0 {
                     c.fill_rounded_rect(clip, Rect::new(r.x, r.y, w, r.h), r.h / 2, t.accent, 0);
+                }
+            }
+            Kind::Image { width, height, pixels } => {
+                let sw = (*width).max(1) as usize;
+                let sh = (*height).max(1) as usize;
+                if pixels.len() >= sw * sh && r.w > 0 && r.h > 0 {
+                    let vis = r.intersect(clip);
+                    if !vis.is_empty() {
+                        let stride = c.stride_px as usize;
+                        let x0 = (vis.x - r.x).max(0) as u32;
+                        let y0 = (vis.y - r.y).max(0) as u32;
+                        let x1 = (x0 + vis.w).min(r.w);
+                        let y1 = (y0 + vis.h).min(r.h);
+                        for dy in y0..y1 {
+                            let sy = ((u64::from(dy) * sh as u64) / u64::from(r.h)).min((sh - 1) as u64) as usize;
+                            let dst_row = ((r.y + dy as i32) as usize) * stride;
+                            let src_row = sy * sw;
+                            for dx in x0..x1 {
+                                let sx = ((u64::from(dx) * sw as u64) / u64::from(r.w)).min((sw - 1) as u64) as usize;
+                                let px = pixels[src_row + sx];
+                                let a = (px >> 24) & 0xFF;
+                                if a == 0 {
+                                    continue;
+                                }
+                                let di = dst_row + (r.x + dx as i32) as usize;
+                                if di < c.pixels.len() {
+                                    if a >= 250 {
+                                        c.pixels[di] = px | 0xFF00_0000;
+                                    } else {
+                                        let dst = c.pixels[di];
+                                        let inv = 255 - a;
+                                        let rb = (((px >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv) / 255;
+                                        let gb = (((px >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv) / 255;
+                                        let bb = ((px & 0xFF) * a + (dst & 0xFF) * inv) / 255;
+                                        c.pixels[di] = 0xFF00_0000 | (rb << 16) | (gb << 8) | bb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Kind::RichText { spans, bg, border } => {
+                let p = s(u32::from(n.padding)) as i32;
+                let box_pad = if bg.is_some() || border.is_some() { s(8) as i32 } else { 0 };
+                let surface_bg = bg.unwrap_or(t.client_bg);
+                if bg.is_some() || border.is_some() {
+                    c.fill_rounded_rect(clip, r, t.radius, bg.unwrap_or(t.surface_raised), border.unwrap_or(t.border_inactive));
+                }
+                let pad = p + box_pad;
+                let avail = r.w.saturating_sub(pad as u32 * 2).max(40);
+                let (pieces, _, _) = layout_rich_spans(spans, avail, text);
+                let lh = (text.line_height(TextStyle::Body) + s(2)) as i32;
+                let asc = text.metrics(TextStyle::Body).ascent;
+                for pc in &pieces {
+                    let sp = &spans[pc.span_idx];
+                    let st_kind = span_style(sp);
+                    let st = text.style(st_kind);
+                    let px_x = r.x + pad + pc.x as i32;
+                    let px_y = r.y + pad + (pc.line as i32) * lh;
+                    if px_y + lh < clip.y || i64::from(px_y) > clip.bottom() {
+                        continue;
+                    }
+                    let cell_bg = sp.bg.unwrap_or(surface_bg);
+                    if let Some(sbg) = sp.bg {
+                        c.fill_rounded_rect(clip, Rect::new(px_x, px_y, pc.w, lh.max(1) as u32), 2, sbg, 0);
+                    }
+                    let fg = match sp.color {
+                        Some(col) => readable_fg(col, cell_bg),
+                        None if sp.on_click.is_some() => t.accent_ring,
+                        None => t.text_primary,
+                    };
+                    let slice = &sp.text[pc.start..pc.end];
+                    text.draw_at(c, clip, px_x, px_y + asc, slice, st, fg, pc.w + 4);
+                    if sp.underline || sp.on_click.is_some() {
+                        c.fill_rect(clip, Rect::new(px_x, px_y + asc + 2, pc.w, 1), fg);
+                    }
                 }
             }
             _ => {}

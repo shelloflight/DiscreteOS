@@ -74,7 +74,7 @@ fn the_system_manifests_parse() {
     let sh = parse(include_bytes!("../../../init/services/shell.dman")).unwrap();
     assert!(sh.audio_playback && sh.audio_control && !sh.audio_capture);
     assert!(sh.net_client && sh.net_icmp && sh.net_control);
-    assert!(sh.gpu_query && !sh.gpu_display && !sh.gpu_render);
+    assert!(sh.gpu_query && !sh.gpu_display && sh.gpu_render);
     let l = parse(include_bytes!("../../../init/services/log.dman")).unwrap();
     assert!(l.kernel_log && !l.boot_time && l.endpoints == vec!["read".to_string()]);
     assert_eq!(summary(&l), "log, kernel log");
@@ -311,8 +311,8 @@ fn the_shell_manifest_grants_its_session() {
     let s = parse(include_bytes!("../../../init/services/shell.dman")).unwrap();
     assert!(s.tools && s.manage_services && s.manage_power && s.log && s.vmex);
     assert_eq!(s.namespace, vec![NsGrant { path: "*".into(), volume: "*".into(), rights: NS_READ | NS_WRITE }]);
-    assert_eq!(summary(&s), "log, programs dcmpl.dx, terminal.session, log.read, clock.time, audio.playback, audio.control, net.client, net.icmp, net.control, gpu.query, awmi.admin, awmi.query, identity.admin, identity.query, appmgr.admin, appmgr.query, storaged.admin, every volume, VMEX, manager (services, power), tools, audio (playback, control), net (client, icmp, control), gpu (query), awmi (admin, query), identity (admin, query), appmgr (query, admin)");
-    assert!(s.awmi_admin && s.awmi_query && !s.awmi_window && !s.awmi_indicator && !s.identify && s.storaged_admin);
+    assert_eq!(summary(&s), "log, programs dcmpl.dx, terminal.session, log.read, clock.time, audio.playback, audio.control, net.client, net.icmp, net.control, gpu.query, gpu.render, awmi.admin, awmi.query, awmi.window, identity.admin, identity.query, appmgr.admin, appmgr.query, storaged.admin, every volume, VMEX, manager (services, power), tools, audio (playback, control), net (client, icmp, control), gpu (query, render), awmi (window, admin, query), identity (admin, query), appmgr (query, admin)");
+    assert!(s.awmi_admin && s.awmi_query && s.awmi_window && !s.awmi_indicator && !s.identify && s.storaged_admin);
     assert!(refused("name = \"x\"\nimage = \"x.dx\"\ngroup = \"test\"\n[grants]\nstoraged = [\"root\"]\n").contains("unknown storaged right"));
     assert!(refused("name = \"x\"
 image = \"x.dx\"

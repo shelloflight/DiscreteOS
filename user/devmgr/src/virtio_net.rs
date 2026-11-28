@@ -137,7 +137,7 @@ pub fn main(s: *const Startup) -> i32 {
         }
 
         // Drain outbound frames from `net.dsvc` and transmit via `txq`.
-        bridge.drain_tx(|frame| {
+        let tx_queued = bridge.drain_tx(|frame| {
             // Reap again if ring looks busy.
             while let Some((id, _)) = txq.pop() {
                 if (id as usize) < SLOTS {
@@ -165,9 +165,11 @@ pub fn main(s: *const Startup) -> i32 {
             );
             tx_in_use[slot] = true;
             txq.push(slot as u16);
-            v.notify(&txq);
             true
         });
+        if tx_queued > 0 {
+            v.notify(&txq);
+        }
 
         // Drain received frames from `rxq` and deliver to `net.dsvc`.
         let mut reposted = false;
@@ -191,5 +193,6 @@ pub fn main(s: *const Startup) -> i32 {
         if reposted {
             v.notify(&rxq);
         }
+        bridge.flush_rx_notify();
     }
 }

@@ -755,8 +755,8 @@ pub fn parse(src: &[u8]) -> Result<Manifest, Error> {
     if m.after.contains(&m.name) || m.connect.iter().any(|c| c.service == m.name) {
         return Err(err(0, "a service cannot depend on or connect to itself"));
     }
-    if m.connect.len() > 16 || m.namespace.len() > 16 || m.endpoints.len() > 16 || m.devices.len() > 16 || m.programs.len() > 16 {
-        return Err(err(0, "more than 16 entries in one grant"));
+    if m.connect.len() > 24 || m.namespace.len() > 16 || m.endpoints.len() > 16 || m.devices.len() > 16 || m.programs.len() > 16 {
+        return Err(err(0, "too many entries in one grant"));
     }
     Ok(m)
 }

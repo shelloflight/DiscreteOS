@@ -36,6 +36,8 @@ exclude = [
     "lib/fs",
     "lib/drm",
     "lib/net",
+    "lib/vk",
+    "lib/web",
 ]
 
 [profile.dev]

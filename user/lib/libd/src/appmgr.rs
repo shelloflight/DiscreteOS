@@ -19,6 +19,8 @@ pub const OP_INSTALL_CHECK: u32 = 1204;
 pub const OP_PERMS: u32 = 1205;
 pub const OP_RUNNING: u32 = 1206;
 pub const OP_SET_PIN: u32 = 1207;
+pub const OP_KEEP_FOREIGN: u32 = 1208;
+pub const OP_RUN_FOREIGN: u32 = 1209;
 
 pub const DECISION_ASK: u8 = 0;
 pub const DECISION_GRANTED: u8 = 1;
@@ -178,4 +180,42 @@ pub fn running_count(ep: Handle, app: &str) -> Result<u64, i64> {
 pub fn set_pin(ep: Handle, app: &str, pinned: bool) -> Result<(), i64> {
     let mut rep = [0u8; HEADER];
     call(ep, OP_SET_PIN, u64::from(pinned), 0, app.as_bytes(), &mut rep).map(|_| ())
+}
+
+/// Wrap a foreign Windows (PE) or Linux (ELF) executable into a local kept launcher entry
+/// with generated `.dman` permissions, SHA-256 pinning, and an explicit namespace prefix.
+pub fn keep_foreign(ep: Handle, name: &str, title: &str, path: &str, prefix: &str) -> Result<(), i64> {
+    let mut payload = [0u8; 256];
+    let mut n = 0usize;
+    for part in [name, title, path, prefix] {
+        let b = part.as_bytes();
+        if n + b.len() + 1 > payload.len() {
+            return Err(sys::ERR_INVALID_ARGS);
+        }
+        payload[n..n + b.len()].copy_from_slice(b);
+        n += b.len();
+        payload[n] = 0;
+        n += 1;
+    }
+    let mut rep = [0u8; HEADER];
+    call(ep, OP_KEEP_FOREIGN, 0, 0, &payload[..n], &mut rep).map(|_| ())
+}
+
+/// Launch a foreign Windows (PE) or Linux (ELF) executable directly via `appmgr` -> `init`
+/// (`MGR_SPAWN_FOREIGN`) without requiring `vmex` in the caller or `appmgr.dsvc`.
+pub fn run_foreign(ep: Handle, path: &str, prefix: &str) -> Result<(), i64> {
+    let mut payload = [0u8; 256];
+    let mut n = 0usize;
+    for part in [path, prefix] {
+        let b = part.as_bytes();
+        if n + b.len() + 1 > payload.len() {
+            return Err(sys::ERR_INVALID_ARGS);
+        }
+        payload[n..n + b.len()].copy_from_slice(b);
+        n += b.len();
+        payload[n] = 0;
+        n += 1;
+    }
+    let mut rep = [0u8; HEADER];
+    call(ep, OP_RUN_FOREIGN, 0, 0, &payload[..n], &mut rep).map(|_| ())
 }

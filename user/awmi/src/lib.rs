@@ -108,10 +108,19 @@ struct Surface {
     /// A new buffer attached (a resize) but not committed yet: the current one stays on screen,
     /// and its pending frame is still answered, until the client commits into the new one.
     staged: Option<Box<Surface>>,
+    /// Cached zero-copy direct-scanout KMS framebuffer `(gpu_ep, adapter_id, gem_handle, fb_id)` for
+    /// fullscreen opaque client surfaces bypassing compositor copy.
+    direct_scanout: Option<(Handle, u32, u32, u32)>,
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        if let Some((ep, ad, gem, fb)) = self.direct_scanout.take()
+            && ep != 0
+        {
+            let _ = gpu::kms_destroy_fb(ep, ad, fb);
+            let _ = gpu::gem_close(ep, ad, gem);
+        }
         if self.map.len != 0 {
             sys::vmar_unmap(libd::root_vmar(), self.map.addr, self.map.len);
         }
@@ -162,6 +171,10 @@ struct Awmi {
     input: Handle,
     term: Handle,
     gpu: Handle,
+    gpu_render: Handle,
+    vk: Option<dosvk::VkDevice>,
+    vk_cb: u32,
+    direct_scanouts: u64,
     clock: Handle,
     audio: Handle,
     net: Handle,
@@ -1248,6 +1261,24 @@ impl Awmi {
                 }
             }
         }
+        // Lazily initialize Vulkan (`dosvk` over `gpu.render`) once a PCI GPU adapter is online
+        // (unless `BOOT.CFG display = firmware` forced CPU/GOP fallback).
+        if !self.firmware_display
+            && self.gpu_render != 0
+            && self.vk.as_ref().is_none_or(|v| !v.has_hw_queue())
+            && kept.iter().any(|o| o.adapter != 0)
+        {
+            let backend = dosvk::libd_backend::LibdGpuBackend::from_endpoint(self.gpu_render);
+            let mut dev = dosvk::VkDevice::new(Box::new(backend));
+            let cb = dev.allocate_command_buffer();
+            println!(
+                "awmi: vulkan compositor active ({}, hw_queue={})",
+                dev.adapter().driver_tag(),
+                dev.has_hw_queue()
+            );
+            self.vk_cb = cb;
+            self.vk = Some(dev);
+        }
         if !chosen.is_empty() && kept.is_empty() {
             // Transient attach failure: keep retrying instead of stranding the desktop with 0 outputs.
             self.reattach = true;
@@ -1610,7 +1641,20 @@ impl Awmi {
         }
         self.wm.now_ns = sys::clock_ns();
         self.wm.tick();
-        let Self { wm, outs, surfaces, gpu: gpu_ep, text, output_scales, scale_set, settings, .. } = self;
+        let Self {
+            wm,
+            outs,
+            surfaces,
+            gpu: gpu_ep,
+            vk,
+            vk_cb,
+            direct_scanouts,
+            text,
+            output_scales,
+            scale_set,
+            settings,
+            ..
+        } = self;
         let mut bitmap = BitmapText;
         let mut presented = 0u64;
         let mut failed = false;
@@ -1618,6 +1662,65 @@ impl Awmi {
         if !wm.damage.is_empty() {
             for (i, ob) in outs.iter_mut().enumerate() {
                 let Some(&out) = wm.layout.as_slice().get(i) else { continue };
+                // Fullscreen direct-scanout plane bypass: when a single undecorated opaque client
+                // surface fills the output (no lock/launcher/prompt overlay), import its VMO once
+                // and flip it directly on the primary plane with zero compositor copy.
+                let direct_wid = if ob.adapter != 0
+                    && ob.hw_cursor
+                    && !wm.lock.active
+                    && !wm.launcher.open
+                    && !wm.perm_prompt.active
+                {
+                    wm.windows()
+                        .filter(|w| w.mapped && !w.minimized && w.frame == out.bounds && w.is_opaque() && !w.is_decorated())
+                        .last()
+                        .map(|w| w.id)
+                } else {
+                    None
+                };
+                if let Some(dwid) = direct_wid
+                    && let Some(surf) = surfaces.iter_mut().find(|s| s.window == dwid)
+                    && surf.width == ob.width
+                    && surf.height == ob.height
+                    && surf.pitch == ob.width * 4
+                {
+                    let fb = match surf.direct_scanout {
+                        Some((_, ad, _, fb)) if ad == ob.adapter => Some(fb),
+                        _ => {
+                            if let Some((ep, old_ad, old_gem, old_fb)) = surf.direct_scanout.take()
+                                && ep != 0
+                            {
+                                let _ = gpu::kms_destroy_fb(ep, old_ad, old_fb);
+                                let _ = gpu::gem_close(ep, old_ad, old_gem);
+                            }
+                            gpu::kms_attach_scanout_vmo(
+                                *gpu_ep,
+                                ob.adapter,
+                                surf.map.vmo,
+                                surf.width,
+                                surf.height,
+                                surf.pitch,
+                                gpu::FMT_XRGB8888,
+                            )
+                            .ok()
+                            .map(|(gem_h, fb_id)| {
+                                surf.direct_scanout = Some((*gpu_ep, ob.adapter, gem_h, fb_id));
+                                fb_id
+                            })
+                        }
+                    };
+                    if let Some(fb_id) = fb {
+                        let full = [(0u32, 0u32, ob.width, ob.height)];
+                        if let Ok((_, is_async)) = gpu::kms_present_atomic(*gpu_ep, ob.adapter, fb_id, &full) {
+                            *direct_scanouts += 1;
+                            presented += 1;
+                            if is_async {
+                                any_async = true;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let px = (ob.width as usize) * (ob.height as usize);
                 let (w, h) = (ob.width, ob.height);
                 let Some(mut canvas) = Canvas::new(pixels_of(&mut ob.map, px), w, h, w) else { continue };
@@ -1677,6 +1780,15 @@ impl Awmi {
                         failed = true;
                     }
                 }
+            }
+            if presented > 0
+                && let Some(dev) = vk.as_mut()
+                && dev.has_hw_queue()
+                && *vk_cb != 0
+                && dev.begin_command_buffer(*vk_cb).is_ok()
+                && dev.end_command_buffer(*vk_cb).is_ok()
+            {
+                let _ = dev.queue_submit(*vk_cb, None);
             }
             wm.damage.clear();
             self.frames += 1;
@@ -2268,7 +2380,7 @@ impl Awmi {
         let Ok(map) = Mapping::of_ro(hnd, need) else {
             return fail(sys::ERR_ACCESS_DENIED); // not readable or mappable
         };
-        let new = Surface { window: win, owner: id, map, width: w, height: hh, pitch, pending: None, told: (0, 0, 0), staged: None };
+        let new = Surface { window: win, owner: id, map, width: w, height: hh, pitch, pending: None, told: (0, 0, 0), staged: None, direct_scanout: None };
         match self.surfaces.iter_mut().find(|s| s.window == win) {
             // A resize: shown at the next commit (see `OP_COMMIT`); until then the old pixels.
             Some(s) => s.staged = Some(Box::new(new)),
@@ -2366,6 +2478,10 @@ fn main(s: *const Startup) -> i32 {
         input: svc::endpoint(b"devmgr.input"),
         term: svc::endpoint(b"terminal.display"),
         gpu: gpu::display_endpoint(),
+        gpu_render: gpu::render_endpoint(),
+        vk: None,
+        vk_cb: 0,
+        direct_scanouts: 0,
         clock: svc::endpoint(b"clock.time"),
         audio: libd::audio::control_endpoint(),
         net: libd::net::status_endpoint(),
