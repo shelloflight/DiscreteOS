@@ -1,4 +1,4 @@
-//! Host tests (`cargo test`, build.ps1 case `crypto-host`): FIPS 180 and RFC 8032 vectors, the SHA-2
+//! Host tests (`cargo test`, dbuild case `crypto-host`): FIPS 180 and RFC 8032 vectors, the SHA-2
 //! constant tables recomputed from the primes, Ed25519 and `.dsig` negative cases.
 
 extern crate std;

@@ -1,5 +1,5 @@
 /*
- * KASAN-style heap checking for the C kernel (test builds with build.ps1 -Kasan; kernel/lib/kasan.c).
+ * KASAN-style heap checking for the C kernel (test builds with dbuild --kasan; kernel/lib/kasan.c).
  *
  * The compiler (clang -fsanitize=kernel-address, outline mode) calls a check before every load and
  * store in instrumented C code. The check consults a shadow for the heap's slab pages: one shadow

@@ -1,5 +1,5 @@
 /*
- * In-kernel tests. Only compiled into test images (build.ps1 test); see ktest.h.
+ * In-kernel tests. Only compiled into test images (dbuild test); see ktest.h.
  *   KTEST_SELFTEST  - runtime library checks (formatting, string routines)
  *   KTEST_PANIC     - KASSERT must panic with location
  *   KTEST_STACKPROT - a stack buffer overflow must be caught by the stack protector
@@ -13,7 +13,7 @@
  *   KTEST_NX        - executing kernel data must fault (NX)
  *   KTEST_WX        - writing kernel code must fault (W^X)
  *   KTEST_KASLR     - the image runs relocated at its random base; the region bases are in their
- *                     windows and used (build.ps1 boots it three times: the layouts must differ)
+ *                     windows and used (dbuild boots it three times: the layouts must differ)
  *   KTEST_ROINIT    - writing ro-after-init data (the KASLR layout) must fault
  *   KTEST_BOUNDS    - an out-of-bounds array index must trap (-fsanitize=array-bounds, release flags)
  *   KTEST_NULLDEREF - NULL must be unmapped
@@ -31,7 +31,7 @@
  *                     load balancing, migration, per-CPU timers, churn
  *   KTEST_LOCKUP    - a CPU stuck with interrupts off must be caught by the watchdog (NMI backtrace)
  *   KTEST_SOFTLOCKUP - a CPU not switching while work waits must get a soft-lockup warning
- *   KTEST_SOAK      - randomized stress in rounds, with leak checks after each (build.ps1 soak)
+ *   KTEST_SOAK      - randomized stress in rounds, with leak checks after each (dbuild soak)
  *   KTEST_UBSANTRAP - in a UBSan build, a signed overflow must be caught and named
  *   KTEST_KASANOOB, KTEST_KASANUAF - in a KASAN build, a write past a slab allocation and a read
  *                     of a freed one must be caught and named (kind, size, offset, function)
@@ -1996,7 +1996,7 @@ void ktest_run(void)
  * affinities doing allocations, mutex/semaphore/event traffic, sleeps, yields, migrations and
  * nested thread creation). After each round everything must be accounted for: shared counters
  * exact, thread count back to its baseline, no lost memory beyond cached slab pages.
- * Runs until stopped; build.ps1 soak watches the "SOAK round" lines.
+ * Runs until stopped; dbuild soak watches the "SOAK round" lines.
  */
 #include "cpu.h"
 #include "mm.h"

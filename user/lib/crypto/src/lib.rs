@@ -1,16 +1,16 @@
-//! D-OS crypto for code signing and measured boot. See `docs/signing.md`.
+//! D-OS cryptography for code signing, measured boot, remote attestation, TLS 1.3, and SSH-2.
+//! See `docs/signing.md`, `docs/attestation.md`, and `docs/networking.md`.
 //!
-//! - [`sha2`]: SHA-256 (TPM PCR bank, measurements) and SHA-512 (Ed25519, `.dsig` content hashes)
-//! - [`ed25519`]: Ed25519 (RFC 8032): key from seed, sign (constant-time), verify (strict:
-//!   canonical S and A)
-//! - [`p256`]: ECDSA P-256 verification (the curve TPM attestation keys sign with)
-//! - [`tpm`]: TPM 2.0 quotes: attestation key public area, quote and signature parsing, verification;
-//!   the EK and AK templates; binding an AK to an EK (`make_credential`)
-//! - [`rsa`]: RSA public operations (PKCS #1 v1.5 verification, OAEP encryption) for EKs
-//! - [`sym`]: HMAC-SHA256, the TPM's KDFa, AES-128-CFB
-//! - [`x509`]: X.509 certificates (EK certificates): parsing, RSA signature checks
-//! - [`testkeys`]: fixed TEST keys and certificates (the test TPM simulator, tests); never trusted
-//! - [`dsig`]: the 256-byte `.dsig` detached signature (shared with D-PACK)
+//! - [`sha2`], [`sha3`], [`hkdf`]: SHA-256/384/512, SHA-3/SHAKE, HKDF-SHA256/SHA384
+//! - [`ct`]: constant-time primitives and volatile zeroing
+//! - [`aes_gcm`], [`chacha20`], [`sym`]: zero-table bitsliced AES-128/256-GCM, ChaCha20-Poly1305,
+//!   HMAC-SHA256, TPM KDFa, AES-128-CFB
+//! - [`ed25519`], [`x25519`], [`mlkem`]: Ed25519 (RFC 8032), X25519 (RFC 7748), ML-KEM-768 (FIPS 203)
+//! - [`p256`], [`p384`], [`rsa`]: ECDSA P-256/P-384, RSA PKCS #1 v1.5 / PSS / OAEP
+//! - [`x509`]: X.509 v3 certificate parsing and chain verification (TLS 1.3 and TPM EK)
+//! - [`tpm`]: TPM 2.0 quotes, EK/AK templates, credential binding (`make_credential`)
+//! - [`testkeys`]: fixed TEST keys and certificates for the simulated TPM; never trusted
+//! - [`dsig`]: the 256-byte `.dsig` detached signature format
 //! - [`attest`]: remote attestation reports (built and signed by the kernel, checked by verifiers)
 //!
 //! Signing is constant-time with respect to the key, the nonce and the message (the kernel signs

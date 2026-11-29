@@ -6,11 +6,9 @@
 //! the thread control block (`Tcb`), and the thread's FS base points at it: `current_id()` is one
 //! memory read, and the FS base is the anchor for thread-local data.
 //!
-//! Stacks are committed eagerly by the kernel (no demand paging yet), so the default is a modest
-//! 64 KiB (`Builder::stack_size` for more). The kernel has no call to give a reserved region back,
-//! so when a thread ends its stack pages are unmapped (memory returned) and the empty region is
-//! kept for the next thread with the same stack size: address space stays bounded by the peak
-//! number of threads.
+//! Stack pages commit on demand on first touch (`Builder::stack_size` sets the size, default
+//! 64 KiB). Up to 16 freed stack regions are cached for fast reuse; excess regions are reclaimed
+//! via `vmar_destroy`.
 //!
 //! A `JoinHandle` that is dropped detaches its thread; finished detached threads are reclaimed
 //! (handle closed, stack recycled) on the next `spawn` or `reap`.

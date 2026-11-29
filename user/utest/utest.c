@@ -8,7 +8,7 @@
  *   compat           the D-CMPL proofs (compat.c: W1, L1, start exception, PE fuzzing)
  *   cet              only the CET shadow-stack checks (cet.c; the Bochs test, which is slow)
  * Child modes (spawned by the modes above): crash <kind>, exit <code>, spin, block, threads,
- * fpu <seed>, quota, fuzzchild <seed> <n>, the IPC ones ("p10 ...", ipc.c) and "cet ..." (cet.c).
+ * fpu <seed>, quota, fuzzchild <seed> <n>, the IPC ones ("ipc ...", ipc.c) and "cet ..." (cet.c).
  *
  * Output lines start with "utest:"; failures print "FAIL" (the test harness looks for it).
  */
@@ -698,7 +698,7 @@ static int child(const char *a)
         return fuzz_child(parse_u(word(a, 1)), parse_u(word(a, 2)));
     if (!strncmp(a, "ipcchild ", 9))
         return ipc_fuzz_child(parse_u(word(a, 1)), parse_u(word(a, 2)));
-    if (!strncmp(a, "p10 ", 4))
+    if (!strncmp(a, "ipc ", 4))
         return ipc_child(a + 4);
     if (!strncmp(a, "cet ", 4))
         return cet_child(a + 4);

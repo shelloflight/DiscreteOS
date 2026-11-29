@@ -1,5 +1,5 @@
-//! The first user process: `init`, embedded in the kernel image with the other programs (there is
-//! no filesystem yet; build.ps1 links them in through programs.asm).
+//! The first user process: `init`, embedded in the kernel image with the bootstrap programs
+//! (before `sys:` mounts; dbuild links them in through programs.asm).
 //!
 //! init gets exactly these handles, and no other authority exists for it:
 //! - its own process, thread and root VMAR (like every spawned process);
@@ -31,7 +31,7 @@ use crate::object::{
 
 /// The embedded programs (name, bytes).
 pub fn programs() -> impl Iterator<Item = (&'static str, &'static [u8])> {
-    // SAFETY: the table and its count are emitted together by build.ps1 (programs.asm); every
+    // SAFETY: the table and its count are emitted together by dbuild (programs.asm); every
     // entry points at a NUL-terminated name and `len` bytes inside the kernel image.
     let table = unsafe {
         core::slice::from_raw_parts(

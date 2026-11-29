@@ -1,5 +1,5 @@
 /*
- * In-kernel test hooks. Only compiled into test images (build.ps1 test builds variants with -DKTEST -DKTEST_<NAME>).
+ * In-kernel test hooks. Only compiled into test images (dbuild test builds variants with -DKTEST -DKTEST_<NAME>).
  * Release images contain no test code.
  */
 #ifndef DOS_KTEST_H

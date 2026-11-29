@@ -6,8 +6,8 @@
  *                   refuses challenges it cannot answer.
  *   attest_print()  (utest attest) what a program does for a remote party: take its nonce, get a
  *                   report, send it. Here "sending" is printing the report in hex on the log; the
- *                   test harness (build.ps1 Test-AttestReport) plays the remote verifier with
- *                   dosimg attest-verify against the build's reference kernel and key.
+ *                   test harness (dbuild) plays the remote verifier with
+ *                   `dbuild img attest-verify` against the build's reference kernel and key.
  */
 
 #include "utest.h"

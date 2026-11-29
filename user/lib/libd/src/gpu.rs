@@ -505,7 +505,7 @@ impl KmsResourcesWire {
 
 // ---- Atomic KMS commit wire codec (`OP_KMS_ATOMIC_COMMIT` / `DRV_KMS_ATOMIC_COMMIT`) ------------
 
-pub const ATOMIC_COMMIT_HDR_BYTES: usize = 72;
+pub const ATOMIC_COMMIT_HDR_BYTES: usize = 80;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AtomicCommitWire {
@@ -582,8 +582,8 @@ impl AtomicCommitWire {
         out[50..52].copy_from_slice(&self.cursor_hot_y.to_le_bytes());
         out[52..56].copy_from_slice(&self.in_syncobj.to_le_bytes());
         out[56..60].copy_from_slice(&self.out_syncobj.to_le_bytes());
-        out[60..64].copy_from_slice(&(self.in_point as u32).to_le_bytes());
-        out[64..72].copy_from_slice(&self.out_point.to_le_bytes());
+        out[64..72].copy_from_slice(&self.in_point.to_le_bytes());
+        out[72..80].copy_from_slice(&self.out_point.to_le_bytes());
         for (i, &(x, y, w, h)) in self.damage.iter().take(cnt).enumerate() {
             let o = ATOMIC_COMMIT_HDR_BYTES + i * 16;
             out[o..o + 4].copy_from_slice(&x.to_le_bytes());
@@ -629,8 +629,8 @@ impl AtomicCommitWire {
             cursor_hot_y: u16::from_le_bytes([b[50], b[51]]),
             in_syncobj: u32::from_le_bytes([b[52], b[53], b[54], b[55]]),
             out_syncobj: u32::from_le_bytes([b[56], b[57], b[58], b[59]]),
-            in_point: u64::from(u32::from_le_bytes([b[60], b[61], b[62], b[63]])),
-            out_point: u64::from_le_bytes([b[64], b[65], b[66], b[67], b[68], b[69], b[70], b[71]]),
+            in_point: u64::from_le_bytes([b[64], b[65], b[66], b[67], b[68], b[69], b[70], b[71]]),
+            out_point: u64::from_le_bytes([b[72], b[73], b[74], b[75], b[76], b[77], b[78], b[79]]),
             damage,
             damage_count: cnt,
         })

@@ -449,9 +449,18 @@ impl SetupApp {
 
     fn apply_account(&mut self, skip_create: bool) -> Result<String, String> {
         let mut pass = self.passphrase.as_bytes().to_vec();
+        // SAFETY: zeroing bytes inside `self.passphrase` preserves valid UTF-8 before clear().
+        unsafe {
+            for b in self.passphrase.as_bytes_mut() {
+                core::ptr::write_volatile(b, 0);
+            }
+        }
         self.passphrase.clear();
         let wipe = |buf: &mut Vec<u8>| {
-            buf.fill(0);
+            for b in buf.iter_mut() {
+                // SAFETY: valid mutable reference to zeroize passphrase bytes.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
             core::hint::black_box(&*buf);
         };
         let uname = if skip_create { "" } else { self.username.trim() };
@@ -1095,7 +1104,6 @@ impl App for SetupApp {
                         self.install_summary = summary;
                         self.installed_disk = Some(dname);
                         self.status = String::from("Installed & verified! Proceed to Language & Keyboard.");
-                        // Automatically advance to Step 2 (Language & Keyboard) after successful install!
                         self.step = Step::Locale;
                     }
                     Err((e, n)) => {

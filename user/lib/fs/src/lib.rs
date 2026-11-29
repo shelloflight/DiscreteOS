@@ -1,5 +1,5 @@
-//! `dosfs`: D-OS storage code shared by the storage service (`storaged`, ring 3), the host image
-//! tool (`tools/dosimg`) and host tests (`cargo test`): BLAKE3, block devices, GPT, FAT32 and
+//! `dosfs`: D-OS storage code shared by the storage service (`storaged`, ring 3), `tools/dbuild`,
+//! and host tests (`cargo test`): BLAKE3, block devices, GPT, FAT32 and
 //! the D-OS native filesystem (DFS). no_std + alloc, no dependencies. Reference:
 //! docs/storage.md.
 //!

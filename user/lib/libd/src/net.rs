@@ -397,8 +397,8 @@ pub struct TcpStream {
     next_id: u32,
     /// Active in-flight `RING_RECV` SQE id (0 if none). Reused across timed-out `read()` calls.
     recv_id: u32,
-    /// Completed RX result received while waiting for a `RING_SEND` CQE (full-duplex safety).
-    stashed_rx: Option<Result<usize, i64>>,
+    /// Unconsumed RX slice `(offset_in_slot, remaining)` or error stashed from a prior `RING_RECV`.
+    stashed_rx: Option<Result<(usize, usize), i64>>,
 }
 
 impl TcpStream {
@@ -485,7 +485,7 @@ impl TcpStream {
                     self.stashed_rx = Some(if cqe.status != 0 {
                         Err(i64::from(cqe.status))
                     } else {
-                        Ok((cqe.a as usize).min(SOCK_SLOT_BYTES as usize))
+                        Ok((0, (cqe.a as usize).min(SOCK_SLOT_BYTES as usize)))
                     });
                     continue;
                 }
@@ -525,11 +525,15 @@ impl TcpStream {
         }
         let off = SOCK_SLOT_BYTES; // slot 1 for RX
         if let Some(res) = self.stashed_rx.take() {
-            let got = res?.min(dst.len()).min(SOCK_SLOT_BYTES as usize);
+            let (pos, rem) = res?;
+            let got = rem.min(dst.len());
             if got > 0
-                && let Some(src) = self.ring.data(off, got as u32)
+                && let Some(src) = self.ring.data(off + pos as u32, got as u32)
             {
                 dst[..got].copy_from_slice(src);
+            }
+            if rem > got {
+                self.stashed_rx = Some(Ok((pos + got, rem - got)));
             }
             return Ok(got);
         }
@@ -554,11 +558,15 @@ impl TcpStream {
                     if cqe.status != 0 {
                         return Err(i64::from(cqe.status));
                     }
-                    let got = (cqe.a as usize).min(dst.len()).min(SOCK_SLOT_BYTES as usize);
+                    let total = (cqe.a as usize).min(SOCK_SLOT_BYTES as usize);
+                    let got = total.min(dst.len());
                     if got > 0
                         && let Some(src) = self.ring.data(off, got as u32)
                     {
                         dst[..got].copy_from_slice(src);
+                    }
+                    if total > got {
+                        self.stashed_rx = Some(Ok((got, total - got)));
                     }
                     return Ok(got);
                 }
@@ -602,11 +610,15 @@ impl Drop for TcpStream {
 
 // ---- Zero-copy IoRing UDP socket ----------------------------------------------------------------
 
+type UdpRxResult = Result<(usize, [u8; 4], u16), i64>;
+
 pub struct UdpSocket {
     ch: Handle,
     pub sock_id: u32,
     ring: IoRing,
     next_id: u32,
+    recv_id: u32,
+    stashed_rx: Option<UdpRxResult>,
 }
 
 impl UdpSocket {
@@ -638,7 +650,7 @@ impl UdpSocket {
         if h.status != 0 {
             return Err(i64::from(h.status));
         }
-        Ok(Self { ch, sock_id: h.a as u32, ring, next_id: 1 })
+        Ok(Self { ch, sock_id: h.a as u32, ring, next_id: 1, recv_id: 0, stashed_rx: None })
     }
 
     pub fn send_to(&mut self, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i64> {
@@ -646,8 +658,8 @@ impl UdpSocket {
         if let Some(dst) = self.ring.data_mut(0, n as u32) {
             dst.copy_from_slice(&data[..n]);
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id.max(1);
+        self.next_id = id.wrapping_add(1).max(1);
         let sqe = Sqe {
             id,
             op: RING_SEND,
@@ -666,11 +678,25 @@ impl UdpSocket {
         loop {
             let mut tmp = [0u8; HEADER];
             while sys::channel_read(self.ch, &mut tmp, 0).is_ok() {}
-            if let Some(cqe) = self.ring.pop_cq() {
-                if cqe.status != 0 {
-                    return Err(i64::from(cqe.status));
+            while let Some(cqe) = self.ring.pop_cq() {
+                if self.recv_id != 0 && cqe.id == self.recv_id {
+                    self.recv_id = 0;
+                    self.stashed_rx = Some(if cqe.status != 0 {
+                        Err(i64::from(cqe.status))
+                    } else {
+                        let got = ((cqe.a & 0xFFFF) as usize).min(SOCK_SLOT_BYTES as usize);
+                        let rip = unpack_ipv4(cqe.a >> 16);
+                        let rport = ((cqe.a >> 48) & 0xFFFF) as u16;
+                        Ok((got, rip, rport))
+                    });
+                    continue;
                 }
-                return Ok(cqe.a as usize);
+                if cqe.id == id {
+                    if cqe.status != 0 {
+                        return Err(i64::from(cqe.status));
+                    }
+                    return Ok(cqe.a as usize);
+                }
             }
             if sys::clock_ns() >= dl {
                 return Err(sys::ERR_TIMED_OUT);
@@ -680,34 +706,50 @@ impl UdpSocket {
     }
 
     pub fn recv_from(&mut self, dst: &mut [u8], timeout_ms: u32) -> Result<(usize, [u8; 4], u16), i64> {
-        let want = dst.len().min(SOCK_SLOT_BYTES as usize) as u32;
         let off = SOCK_SLOT_BYTES;
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let sqe = Sqe { id, op: RING_RECV, a: u64::from(self.sock_id), b: 0, buf_off: off, buf_len: want };
-        if !self.ring.push_sq(sqe) {
-            return Err(sys::ERR_SHOULD_WAIT);
+        if let Some(res) = self.stashed_rx.take() {
+            let (total, ip, port) = res?;
+            let got = total.min(dst.len());
+            if got > 0
+                && let Some(src) = self.ring.data(off, got as u32)
+            {
+                dst[..got].copy_from_slice(src);
+            }
+            return Ok((got, ip, port));
         }
-        let mut m = [0u8; HEADER];
-        Header { txid: 0, op: OP_SOCK_KICK, status: 0, a: u64::from(self.sock_id), b: 0 }.put(&mut m);
-        let _ = sys::channel_write(self.ch, &m);
+        if self.recv_id == 0 {
+            let want = dst.len().min(SOCK_SLOT_BYTES as usize) as u32;
+            let id = self.next_id.max(1);
+            self.next_id = id.wrapping_add(1).max(1);
+            let sqe = Sqe { id, op: RING_RECV, a: u64::from(self.sock_id), b: 0, buf_off: off, buf_len: want };
+            if !self.ring.push_sq(sqe) {
+                return Err(sys::ERR_SHOULD_WAIT);
+            }
+            self.recv_id = id;
+            let mut m = [0u8; HEADER];
+            Header { txid: 0, op: OP_SOCK_KICK, status: 0, a: u64::from(self.sock_id), b: 0 }.put(&mut m);
+            let _ = sys::channel_write(self.ch, &m);
+        }
         let dl = sys::clock_ns().saturating_add(u64::from(timeout_ms) * MS);
         loop {
             let mut tmp = [0u8; HEADER];
             while sys::channel_read(self.ch, &mut tmp, 0).is_ok() {}
-            if let Some(cqe) = self.ring.pop_cq() {
-                if cqe.status != 0 {
-                    return Err(i64::from(cqe.status));
+            while let Some(cqe) = self.ring.pop_cq() {
+                if cqe.id == self.recv_id {
+                    self.recv_id = 0;
+                    if cqe.status != 0 {
+                        return Err(i64::from(cqe.status));
+                    }
+                    let got = ((cqe.a & 0xFFFF) as usize).min(dst.len()).min(SOCK_SLOT_BYTES as usize);
+                    let ip = unpack_ipv4(cqe.a >> 16);
+                    let port = ((cqe.a >> 48) & 0xFFFF) as u16;
+                    if got > 0
+                        && let Some(src) = self.ring.data(off, got as u32)
+                    {
+                        dst[..got].copy_from_slice(src);
+                    }
+                    return Ok((got, ip, port));
                 }
-                let got = ((cqe.a & 0xFFFF) as usize).min(dst.len());
-                let ip = unpack_ipv4(cqe.a >> 16);
-                let port = ((cqe.a >> 48) & 0xFFFF) as u16;
-                if got > 0
-                    && let Some(src) = self.ring.data(off, got as u32)
-                {
-                    dst[..got].copy_from_slice(src);
-                }
-                return Ok((got, ip, port));
             }
             let now = sys::clock_ns();
             if now >= dl {

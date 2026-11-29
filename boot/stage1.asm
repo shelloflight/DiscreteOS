@@ -6,17 +6,17 @@
 ;   - loads Stage 2 (STAGE2_SECTORS from STAGE2_LBA) to 0000:7E00 via INT 13h extensions
 ;   - jumps to Stage 2 with DL = boot drive
 ;
-; STAGE2_LBA / STAGE2_SECTORS are supplied by build.ps1 (-D).
+; STAGE2_LBA / STAGE2_SECTORS are supplied by dbuild (-D).
 ; =============================================================================
 
 [bits 16]
 [org 0x7C00]
 
 %ifndef STAGE2_LBA
-  %error "STAGE2_LBA not defined (build via build.ps1)"
+  %error "STAGE2_LBA not defined (build via dbuild)"
 %endif
 %ifndef STAGE2_SECTORS
-  %error "STAGE2_SECTORS not defined (build via build.ps1)"
+  %error "STAGE2_SECTORS not defined (build via dbuild)"
 %endif
 
 STAGE2_ADDR  equ 0x7E00
@@ -113,7 +113,7 @@ msg_disk    db "D-OS: stage2 read error", 13, 10, 0
 boot_drive  db 0
 
 ; Bytes 440-511 belong to the disk: disk signature and the (protective) MBR partition table, which
-; dosimg writes. Stage 1 must fit in the first 440 bytes; only those are copied into the image.
+; dbuild writes. Stage 1 must fit in the first 440 bytes; only those are copied into the image.
 times 440 - ($ - $$) db 0
 times 510 - ($ - $$) db 0
 dw 0xAA55

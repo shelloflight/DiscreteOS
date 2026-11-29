@@ -89,15 +89,16 @@ static TLS slots, running TLS callbacks and `DllMain` (`DLL_PROCESS_ATTACH` / `D
     `SelectObject`/`DeleteObject`, `SetPixel`/`GetPixel`, `StretchDIBits`, `BitBlt`,
     `ChoosePixelFormat`/`SetPixelFormat`, `SwapBuffers`, `MessageBoxA/W`).
   - `vulkan-1.dll`: native Vulkan 1.3 C ABI pass-through (`vkCreateInstance`,
-    `vkEnumeratePhysicalDevices`, `vkCreateDevice`, `vkCreateWin32SurfaceKHR`, swapchain
-    create/acquire/present directly onto `HWND` surfaces, buffers, images, shader modules, command
-    buffers, fences, `vkQueueSubmit`) backed by `dosvk` over `gpu.render`.
+    `vkEnumeratePhysicalDevices`, `vkCreateDevice`, `vkGetDeviceQueue`, `vkCreateWin32SurfaceKHR`,
+    swapchain create/acquire/present directly onto `HWND` surfaces, command pools/buffers,
+    `vkCmdClearColorImage`, `vkQueueSubmit`, `vkQueuePresentKHR`, wait-idle, `vkGet*ProcAddr`)
+    backed by `dosvk` over `gpu.render`.
   - `opengl32.dll`: Zink-style OpenGL-on-Vulkan bridge over `dosvk` (`wglCreateContext`,
     `wglMakeCurrent`, `glViewport`, `glClearColor`, `glClear`, `glBegin`/`glEnd`, `glColor3f/4f`,
     `glVertex2f/3f`, `glFlush`/`glFinish`, with Win64 XMM float ABI trampolines for soft-float
     userland).
-  - `d3d11.dll`, `dxgi.dll`: DXVK-style Direct3D 11 & DXGI COM interfaces (`D3D11CreateDevice`,
-    `D3D11CreateDeviceAndSwapChain`, `CreateDXGIFactory1`, `ID3D11Device`, `ID3D11DeviceContext`,
+  - `d3d11.dll`, `dxgi.dll`: DXVK-style Direct3D 11 & DXGI COM interfaces
+    (`D3D11CreateDeviceAndSwapChain`, `CreateDXGIFactory1`, `ID3D11Device`, `ID3D11DeviceContext`,
     `IDXGISwapChain`, `ClearRenderTargetView`, `Draw`, `Present`) backed by `dosvk` over
     `gpu.render`.
   - An unresolved DLL or export refuses the load, naming the DLL and function.

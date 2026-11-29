@@ -274,11 +274,18 @@ impl Mgr {
         let n = d.prog.len().min(18);
         name[..n].copy_from_slice(&d.prog.as_bytes()[..n]);
         name[n..n + 5].copy_from_slice(b".ddrv");
-        let (Ok(log), Ok(dev), Ok((mine, theirs))) = (
-            sys::handle_duplicate(libd::startup_handle(sys::TAG_LOG), sys::RIGHTS_SAME),
-            sys::handle_duplicate(d.dev, sys::RIGHTS_SAME),
-            sys::channel_pair(),
-        ) else {
+        let Ok(log) = sys::handle_duplicate(libd::startup_handle(sys::TAG_LOG), sys::RIGHTS_SAME) else {
+            println!("devmgr: out of handles starting {}", d.prog);
+            return false;
+        };
+        let Ok(dev) = sys::handle_duplicate(d.dev, sys::RIGHTS_SAME) else {
+            sys::handle_close(log);
+            println!("devmgr: out of handles starting {}", d.prog);
+            return false;
+        };
+        let Ok((mine, theirs)) = sys::channel_pair() else {
+            sys::handle_close(dev);
+            sys::handle_close(log);
             println!("devmgr: out of handles starting {}", d.prog);
             return false;
         };
@@ -1571,7 +1578,7 @@ fn tests(m: &mut Mgr) -> bool {
             check!(m.wait_ready(i, 10 * SEC), "{}.ddrv did not get ready", m.drv[i].as_ref().map_or("?", |d| d.prog));
         }
     }
-    // Block I/O: a known pattern (build.ps1 writes it), then write + read back.
+    // Block I/O: a known pattern (dbuild writes it), then write + read back.
     let cap = m.drv[b].as_ref().map_or(0, |d| d.capacity);
     check!(cap >= 256, "disk too small ({} sectors)", cap);
     let t0 = sys::clock_ns();

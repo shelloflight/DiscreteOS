@@ -1,6 +1,6 @@
 /*
  * L2 (docs/compat.md): a static Linux program with threads, memory, files and signals, built by
- * build.ps1 with clang for x86_64-linux (freestanding, raw system calls, as a C library's
+ * dbuild with clang for x86_64-linux (freestanding, raw system calls, as a C library's
  * internals make them). It is an ordinary Linux binary and runs unchanged on Linux. On D-OS it
  * runs under D-CMPL's Linux server: `dcmpl linux l2 [dir]`, or `run l2 [dir]` in the shell.
  *

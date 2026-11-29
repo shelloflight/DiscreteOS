@@ -66,7 +66,7 @@ void dj_set_prop(DosJsRuntime *rt, DjVal target, const char *key, size_t klen, D
         size_t idx = 0;
         if (parse_array_index(key, klen, &idx)) {
             if (idx < 65536) {
-                while (target.u.a->len <= idx) dj_arr_push(rt, target.u.a, dj_undef());
+                while (target.u.a->len <= idx && !rt->oom) dj_arr_push(rt, target.u.a, dj_undef());
                 if (idx < target.u.a->len) target.u.a->items[idx] = val;
             }
         } else if (klen == 6 && dj_memcmp(key, "length", 6) == 0) {
@@ -1089,7 +1089,7 @@ static DjVal arr_reduce_fn(DosJsRuntime *rt, DjVal tv, const DjVal *args, int ar
         acc = tv.u.a->items[0];
         start = 1;
     }
-    for (size_t i = start; i < tv.u.a->len && rt->flow == FLOW_NONE; i++) {
+    for (size_t i = start; i < tv.u.a->len && rt->flow == FLOW_NONE && !rt->timed_out && !rt->oom; i++) {
         DjVal cargs[4] = { acc, tv.u.a->items[i], dj_num((double)i), tv };
         acc = dj_call_val(rt, args[0], dj_undef(), cargs, 4);
     }
@@ -1464,18 +1464,21 @@ static DjVal bi_date_now(DosJsRuntime *rt, DjVal tv, const DjVal *args, int argc
 }
 
 static DjVal bi_promise_then(DosJsRuntime *rt, DjVal tv, const DjVal *args, int argc, void *ctx) {
-    (void)ctx;
+    bool is_catch = (ctx != NULL);
     if (tv.kind != DJ_VAL_OBJ || !tv.u.o) return tv;
     DjVal val = dj_obj_get_s(rt, tv.u.o, "__val");
     DjVal rej = dj_obj_get_s(rt, tv.u.o, "__rej");
     DjVal next_v = val;
+    DjVal on_ful = (!is_catch && argc > 0) ? args[0] : dj_undef();
+    DjVal on_rej = is_catch ? (argc > 0 ? args[0] : dj_undef())
+                            : (argc > 1 ? args[1] : dj_undef());
     if (dj_to_bool(rej)) {
-        if (argc > 1 && (args[1].kind == DJ_VAL_FUNC || args[1].kind == DJ_VAL_NATIVE)) {
-            next_v = dj_call_val(rt, args[1], dj_undef(), &val, 1);
+        if (on_rej.kind == DJ_VAL_FUNC || on_rej.kind == DJ_VAL_NATIVE) {
+            next_v = dj_call_val(rt, on_rej, dj_undef(), &val, 1);
             rej = dj_bool(false);
         }
-    } else if (argc > 0 && (args[0].kind == DJ_VAL_FUNC || args[0].kind == DJ_VAL_NATIVE)) {
-        next_v = dj_call_val(rt, args[0], dj_undef(), &val, 1);
+    } else if (on_ful.kind == DJ_VAL_FUNC || on_ful.kind == DJ_VAL_NATIVE) {
+        next_v = dj_call_val(rt, on_ful, dj_undef(), &val, 1);
     }
     if (next_v.kind == DJ_VAL_OBJ && next_v.u.o && next_v.u.o->obj_kind == DJ_OBJ_PROMISE) {
         return next_v;

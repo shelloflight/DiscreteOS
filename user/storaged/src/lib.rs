@@ -1011,7 +1011,7 @@ impl Svc {
                 let from: Vec<&[u8]> = fp::components(&p[..at]).ok_or(fp::ERR_BAD_NAME)?.collect();
                 let to: Vec<&[u8]> = fp::components(&p[at + 1..]).ok_or(fp::ERR_BAD_NAME)?.collect();
                 let fs = self.fs(vi)?;
-                // The parents, walking down from this directory; 	o's chain is kept to refuse
+                // The parents, walking down from this directory; `to`'s chain is kept to refuse
                 // moving a directory into itself.
                 let walk = |fs: &mut dyn FileSystem, comps: &[&[u8]]| -> Result<(Ino, Vec<Ino>), i64> {
                     let mut cur = ino;
@@ -1239,6 +1239,7 @@ impl Svc {
                 && let Err(e) = f.fs().sync()
             {
                 println!("storaged: '{}': background commit failed: {:?}", v.name, e);
+                continue;
             }
             v.dirty = false;
         }

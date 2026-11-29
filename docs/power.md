@@ -15,8 +15,8 @@ syscall `system_power` ([abi.md](abi.md)). Idle states and performance: `kernel/
 ## At boot
 
 `power_init` reads the **FADT** (PM1a/PM1b control blocks, SMI command port, reset register, 8042
-flag, hardware-reduced sleep register) and finds the `\_S5` package in the **DSDT** with a small
-scanner (`power_parse_s5`) that decodes SLP_TYPa/b. It prints, for example:
+flag, hardware-reduced sleep register) and finds the `\_S5`, `\_S3`, and `\_S0` packages in the
+**DSDT** with a small scanner (`power_parse_sx`) that decodes SLP_TYPa/b. It prints, for example:
 
 ```
 Power: power-off by ACPI S5 (SLP_TYP 0/0, PM1a port 0x604); reset by reset register (port 0xcf9 = 0xf)
@@ -146,9 +146,11 @@ missing MSRs are refused without a panic, CPPC and HWP are refused cleanly. `aml
 - S3 requires a 32-bit FACS waking vector and usable low RAM below 1 MiB (hardware-reduced ACPI /
   S0ix modern standby is not implemented).
 - Only the power button wakes from S3 (no `_PRW` wake GPEs are armed: no lid, keyboard or LAN wake).
-- The display is not re-initialised after S3: firmware does not restore the boot framebuffer's mode
-  on most real machines, so the screen can stay dark after a successful resume (the serial log and
-  the rest of the system keep working) until a native display driver exists.
+- On machines running on the UEFI GOP firmware framebuffer (without a native KMS driver such as
+  `amdgpu.ddrv`), the display is not re-initialised after S3: firmware does not restore the boot
+  framebuffer's mode on most real machines, so the screen can stay dark after a successful resume
+  (the serial log and the rest of the system keep working). Native `amdgpu.ddrv` re-initialises
+  AMD RDNA displays on S3 resume ([graphics.md](graphics.md)).
 - Idle and performance use the first present processor's objects for every CPU; `_LPI`, `_CSD`
   and `_PSD` (dependency domains) are not used.
 - `_CPC` registers in system memory or PCC (platform communication channel) are not reached.

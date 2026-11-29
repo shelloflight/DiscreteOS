@@ -1,5 +1,6 @@
 //! Real firmware: the build machine's own DSDT and SSDTs, when they have been dumped to
-//! `build/host/acpi` (build.ps1 does it on Windows from `HKLM\HARDWARE\ACPI`; never committed).
+//! `build/host/acpi` (dbuild does it from `HKLM\HARDWARE\ACPI` on Windows or
+//! `/sys/firmware/acpi/tables` on Linux; never committed).
 //! Also the mutation fuzzers, on built tables and on real ones.
 
 mod common;

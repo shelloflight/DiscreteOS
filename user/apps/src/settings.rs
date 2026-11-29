@@ -1035,7 +1035,12 @@ impl App for SettingsApp {
                     return;
                 }
                 let res = identity::enroll(self.id_admin, 0, self.pass_input.as_bytes());
-                // Wipe passphrase buffer from UI state immediately after enrollment.
+                // SAFETY: zeroing bytes inside `self.pass_input` preserves valid UTF-8 before clear().
+                unsafe {
+                    for b in self.pass_input.as_bytes_mut() {
+                        core::ptr::write_volatile(b, 0);
+                    }
+                }
                 self.pass_input.clear();
                 match res {
                     Ok(kind) => {

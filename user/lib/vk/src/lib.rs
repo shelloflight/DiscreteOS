@@ -630,8 +630,9 @@ impl VkDevice {
                             .and_then(|m| m.data.get(so..so.checked_add(size)?))
                             .map(<[u8]>::to_vec);
                         if let Some(bytes) = copied
+                            && let Some(dst_end) = doff.checked_add(size)
                             && let Some(dst_mem) = self.mems.iter_mut().find(|m| m.id == dm)
-                            && let Some(dst_slice) = dst_mem.data.get_mut(doff..doff + size)
+                            && let Some(dst_slice) = dst_mem.data.get_mut(doff..dst_end)
                         {
                             dst_slice.copy_from_slice(&bytes);
                         }
@@ -649,9 +650,10 @@ impl VkDevice {
                         .find(|i| i.id == image_id)
                         .map(|i| i.pixels.clone());
                     if let (Some((dm, doff)), Some(px)) = (dst_info, pixels) {
-                        let need = px.len() * 4;
-                        if let Some(dst_mem) = self.mems.iter_mut().find(|m| m.id == dm)
-                            && let Some(dst_slice) = dst_mem.data.get_mut(doff..doff + need)
+                        let need = px.len().saturating_mul(4);
+                        if let Some(dst_end) = doff.checked_add(need)
+                            && let Some(dst_mem) = self.mems.iter_mut().find(|m| m.id == dm)
+                            && let Some(dst_slice) = dst_mem.data.get_mut(doff..dst_end)
                         {
                             for (i, p) in px.iter().enumerate() {
                                 dst_slice[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());

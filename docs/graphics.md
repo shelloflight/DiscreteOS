@@ -74,7 +74,7 @@ gpu = ["render"]                    # isolated GEM BOs, GPU-VM, timeline syncobj
 
 ## Shell Command
 
-The shell holds `gpu = ["query"]` and `awmi = ["admin"]` and provides:
+The shell holds `gpu = ["query", "render"]` and `awmi = ["admin", "query", "window"]` and provides:
 
 - `gpu` (`display` alias) — list detected adapters with driver, PCI ID, active resolution, VRAM
   size, feature flags (`iommu`, `wc`, `atomic-kms`, `gem-vm`, `syncobj`, `edid`, `cursor`,

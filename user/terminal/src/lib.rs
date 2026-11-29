@@ -2,8 +2,8 @@
 //!
 //! It holds two things: the display device (manifest grant `devices = ["platform:display"]`;
 //! mapping it takes the screen from the kernel console) and the device manager's `input`
-//! endpoint. It offers one endpoint, `session`, to the shell, and keeps no other authority: what
-//! the shell can do is the shell's manifest, not the terminal's.
+//! endpoint. It offers four endpoints (`session`, `indicator`, `display`, `view`) and keeps no
+//! other authority: what the shell can do is the shell's manifest, not the terminal's.
 //!
 //! - Output: text from the session with colours (`libd::term`), kept as lines in a scrollback of
 //!   `MAX_LINES` lines (PgUp/PgDn, Shift too) and wrapped when drawn, so it reflows at any width.
@@ -881,15 +881,17 @@ fn main(s: *const Startup) -> i32 {
                             sys::handle_close(hs[0]);
                         }
                         let Some(h) = Header::get(&buf[..n]) else { continue };
-                        if let Some((status, a, handle)) = t.view_msg(h)
-                            && h.txid != 0
-                        {
-                            let mut rep = [0u8; HEADER];
-                            Header { txid: h.txid, op: h.op, status: status as i32, a, b: 0 }.put(&mut rep);
-                            match handle {
-                                Some(hd) => sys::channel_write_h(ch, &rep, &[MsgHandle { handle: hd, rights: sys::RIGHTS_SAME }]),
-                                None => sys::channel_write(ch, &rep),
-                            };
+                        if let Some((status, a, handle)) = t.view_msg(h) {
+                            if h.txid != 0 {
+                                let mut rep = [0u8; HEADER];
+                                Header { txid: h.txid, op: h.op, status: status as i32, a, b: 0 }.put(&mut rep);
+                                match handle {
+                                    Some(hd) => sys::channel_write_h(ch, &rep, &[MsgHandle { handle: hd, rights: sys::RIGHTS_SAME }]),
+                                    None => sys::channel_write(ch, &rep),
+                                };
+                            } else if let Some(hd) = handle {
+                                sys::handle_close(hd);
+                            }
                         }
                     }
                     Err(sys::ERR_SHOULD_WAIT) => {
@@ -942,7 +944,16 @@ fn main(s: *const Startup) -> i32 {
                                     sys::vmar_unmap(libd::root_vmar(), v.map.addr, v.map.len);
                                     sys::handle_close(v.map.vmo);
                                 }
-                                match Mapping::new(term::VIEW_BYTES as u64).and_then(|m| sys::handle_duplicate(m.vmo, sys::RIGHT_READ | sys::RIGHT_MAP | sys::RIGHT_TRANSFER | sys::RIGHT_DUPLICATE).map(|ro| (m, ro))) {
+                                match Mapping::new(term::VIEW_BYTES as u64).and_then(|m| {
+                                    match sys::handle_duplicate(m.vmo, sys::RIGHT_READ | sys::RIGHT_MAP | sys::RIGHT_TRANSFER | sys::RIGHT_DUPLICATE) {
+                                        Ok(ro) => Ok((m, ro)),
+                                        Err(e) => {
+                                            sys::vmar_unmap(libd::root_vmar(), m.addr, m.len);
+                                            sys::handle_close(m.vmo);
+                                            Err(e)
+                                        }
+                                    }
+                                }) {
                                     Ok((map, vmo_ro)) => {
                                         let mut v = View { ch: handle, map, vmo_ro, cols: 80, rows: 25, shown: Vec::new(), cursor: None, attached: false };
                                         v.resize(80, 25);

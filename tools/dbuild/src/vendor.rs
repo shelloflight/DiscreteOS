@@ -157,8 +157,8 @@ fn hash_file_content(path: &Path) -> Result<String, String> {
     Ok(to_hex(&h.finish()))
 }
 
-/// Write a deterministic GNU static archive (`!<arch>\n`) with zeroed mtime/uid/gid and a `/`
-/// symbol index when `llvm-ar` is unavailable, or invoke `llvm-ar rcsD` when available.
+/// Write a deterministic GNU static archive (`!<arch>\n`) via `llvm-ar rcsD` when available, or
+/// fall back to a pure-Rust deterministic archive writer with zeroed mtime/uid/gid.
 fn create_deterministic_archive(
     env: &Env,
     archive: &Path,

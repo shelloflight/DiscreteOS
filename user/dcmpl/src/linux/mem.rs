@@ -193,7 +193,14 @@ fn backing(s: &Server, len: u64, fd: i64, off: u64, prot: u64) -> Result<(Handle
         let mut done = 0u64;
         while done < len {
             let want = ((len - done) as usize).min(buf.len());
-            let got = match super::fs::read_at(s, fd as u64, off + done, &mut buf[..want]) {
+            let pos = match off.checked_add(done) {
+                Some(p) => p,
+                None => {
+                    sys::handle_close(v);
+                    return Err(-EINVAL);
+                }
+            };
+            let got = match super::fs::read_at(s, fd as u64, pos, &mut buf[..want]) {
                 Ok(g) => g,
                 Err(e) => {
                     sys::handle_close(v);

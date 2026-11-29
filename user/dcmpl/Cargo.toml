@@ -1,9 +1,8 @@
-# D-CMPL (docs/compat.md): runs Windows and Linux console programs unchanged, on libd.
-#   win <exe> [args]   PE32+ loader + kernel32: runs a Windows program in this process
-#   linux <elf> [args] Linux server: supervises a FORWARD process and serves its syscalls
-#   pefuzz <rounds>    mutates every embedded .exe and runs it through the PE parser and binder
-# Linked by dbuild (ld.lld, static PIE) like the other Rust programs. Only libd (same policy as
-# kernel/rust: CONTRIBUTING.md, "Dependencies").
+# D-CMPL (docs/compat.md): runs Windows and Linux CLI, GUI, and 3D programs unchanged, on libd + dosvk.
+#   win <exe> [args]   PE32+ loader + Win32/CRT/Vulkan/GL/D3D11 shims: runs a Windows program
+#   linux <elf> [args] Linux server: supervises a FORWARD process and serves Linux syscalls + Wayland
+#   pefuzz <rounds>    mutates every embedded .exe/.dll and runs it through the PE parser and binder
+# Linked by dbuild (ld.lld, static PIE) like the other Rust programs. In-tree crates only.
 [package]
 name = "dcmpl"
 version = "0.1.0"

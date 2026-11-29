@@ -72,7 +72,7 @@ const char *bootinfo_validate(const BootInfo *bi)
  * runs them on modified copies). `mm` is read only after mmap_addr and mmap_count passed. */
 const char *bootinfo_check(const BootInfo *bi, uintptr_t addr, const MemoryMapEntry *mm)
 {
-    if (addr < LOWMEM_MIN || addr + sizeof(*bi) > LOWMEM_MAX)
+    if (addr < LOWMEM_MIN || addr + sizeof(*bi) < addr || addr + sizeof(*bi) > LOWMEM_MAX)
         return "BootInfo pointer outside conventional memory";
     if (bi->magic != BOOTINFO_MAGIC)
         return "bad BootInfo magic";
@@ -93,7 +93,7 @@ const char *bootinfo_check(const BootInfo *bi, uintptr_t addr, const MemoryMapEn
     if (bi->mmap_count == 0 || bi->mmap_count > BOOTINFO_MMAP_MAX)
         return "memory map entry count out of range";
     uint64_t mm_end = bi->mmap_addr + (uint64_t)bi->mmap_count * sizeof(MemoryMapEntry);
-    if (bi->mmap_addr < LOWMEM_MIN || mm_end > LOWMEM_MAX)
+    if (bi->mmap_addr < LOWMEM_MIN || mm_end < bi->mmap_addr || mm_end > LOWMEM_MAX)
         return "memory map outside conventional memory";
     if (bi->mmap_addr < addr + sizeof(*bi) && addr < mm_end)
         return "memory map overlaps BootInfo";
@@ -131,7 +131,7 @@ const char *bootinfo_check(const BootInfo *bi, uintptr_t addr, const MemoryMapEn
 
     /* ACPI root pointer (UEFI: from the configuration table); kmain copies it while the boot
      * identity map is still live. */
-    if (bi->rsdp && (bi->rsdp < LOWMEM_MIN || bi->rsdp + 36 > BOOT_IDENTITY_END))
+    if (bi->rsdp && (bi->rsdp < LOWMEM_MIN || bi->rsdp + 36 < bi->rsdp || bi->rsdp + 36 > BOOT_IDENTITY_END))
         return "ACPI RSDP address out of range";
 
     /* The kernel's .dsig (structure only: the signature itself is checked by verify_boot, kmain):

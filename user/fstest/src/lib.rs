@@ -32,11 +32,11 @@ macro_rules! check {
     };
 }
 
-/// The files the host image tool (tools/dosimg) wrote.
+/// The files the host image tool (`dbuild img`) wrote.
 const README: &[u8] = b"D-OS boot volume (FAT32). Written by dosimg on the host.\r\n";
 const HOST_NOTE: &[u8] = b"Hello from the host: long file names work.\r\n";
 const DFS_HELLO: &[u8] = b"Hello from DFS, written on the host.\n";
-/// What this test writes to the FAT32 volume (build.ps1 checks it on the host with 7-Zip).
+/// What this test writes to the FAT32 volume (`dbuild` checks it on the host with 7-Zip).
 pub const FROM_DOS: &[u8] = b"Hello from D-OS: FAT32 write works.\r\n";
 
 fn pattern(seed: u64, n: usize) -> Vec<u8> {

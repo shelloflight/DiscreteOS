@@ -533,6 +533,8 @@ int power_suspend(void)
 
     volatile uint8_t *facs = vmm_map_phys_rw(pw.facs_pa, 64);
     if (!facs) {
+        dkrnl_acpi_wake(3);
+        dkrnl_tpm_resume();
         thread_set_affinity(old_aff);
         return -1;
     }
@@ -544,6 +546,8 @@ int power_suspend(void)
         pm1a_addr = (uint64_t)(uintptr_t)vmm_map_phys(pw.pm1a.address, 8, VMM_W | VMM_UC);
         mmio_mask |= 1;
     } else if (pw.pm1a.space != GAS_IO || pw.pm1a.address > 0xFFFF) {
+        dkrnl_acpi_wake(3);
+        dkrnl_tpm_resume();
         thread_set_affinity(old_aff);
         return -1;
     }
@@ -561,6 +565,8 @@ int power_suspend(void)
 
     if (!smp_suspend()) {
         smp_resume();
+        dkrnl_acpi_wake(3);
+        dkrnl_tpm_resume();
         thread_set_affinity(old_aff);
         return -1;
     }

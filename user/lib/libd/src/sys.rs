@@ -1,4 +1,4 @@
-//! D-OS user ABI v7 (docs/abi.md): every raw syscall and structure. Mirrors user/include/dos.h;
+//! D-OS user ABI v16 (docs/abi.md): every raw syscall and structure. Mirrors user/include/dos.h;
 //! numbers and layouts never change meaning. Results: `Ok(value)` or `Err(status)` (< 0).
 //! Programs built on libd need a kernel of at least `ABI_VERSION` (checked by `init`).
 
@@ -545,7 +545,7 @@ pub fn status(r: i64) -> &'static str {
     if r <= 0 && r > -(N.len() as i64) { N[(-r) as usize] } else { "?" }
 }
 
-// ---- the rest of the ABI (v1-v6) ----------------------------------------------------------------
+// ---- ABI structures and constants ---------------------------------------------------------------
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

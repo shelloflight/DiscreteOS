@@ -1,7 +1,7 @@
 /*
  * L1 (docs/compat.md): a static Linux Hello World, freestanding (no libc; it does what musl's
  * startup does: set_tid_address, TLS through arch_prctl(ARCH_SET_FS), then raw syscalls).
- * Built by build.ps1 with clang for x86_64-linux (ET_EXEC at 0x400000); it is an ordinary Linux
+ * Built by dbuild with clang for x86_64-linux (ET_EXEC at 0x400000); it is an ordinary Linux
  * binary and runs unchanged on Linux. On D-OS it runs under D-CMPL's Linux server
  * (`dcmpl linux l1 [mode]`), which builds the initial stack and serves every syscall.
  *

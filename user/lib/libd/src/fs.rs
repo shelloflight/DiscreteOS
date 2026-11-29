@@ -327,6 +327,9 @@ impl Node {
     }
     pub fn clone_with(&self, rights: u64) -> Res<Node> {
         let (_, _, ch) = self.call(CLONE, 0, rights, &[], &mut [])?;
+        if ch == 0 {
+            return Err(sys::ERR_BAD_STATE);
+        }
         Ok(Node { ch })
     }
     pub fn volinfo(&self) -> Res<VolInfo> {
@@ -340,6 +343,9 @@ impl Node {
     }
     pub fn snapshot_open(&self, name: &[u8]) -> Res<Node> {
         let (_, _, ch) = self.call(SNAPSHOT_OPEN, 0, 0, name, &mut [])?;
+        if ch == 0 {
+            return Err(sys::ERR_BAD_STATE);
+        }
         Ok(Node { ch })
     }
     pub fn snapshot_delete(&self, name: &[u8]) -> Res<()> {

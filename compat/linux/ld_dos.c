@@ -119,9 +119,9 @@ static u32 gnu_hash_nsyms(const u32 *gh)
     const u64 *bloom = (const u64 *)(gh + 4);
     const u32 *buckets = (const u32 *)(bloom + bloom_size);
     const u32 *chains = buckets + nbuckets;
-    u32 max_idx = symoffset;
+    u32 max_idx = 0;
     for (u32 i = 0; i < nbuckets; i++) {
-        if (buckets[i] >= max_idx)
+        if (buckets[i] > max_idx)
             max_idx = buckets[i];
     }
     if (max_idx < symoffset)

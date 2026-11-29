@@ -7,7 +7,7 @@ code base.
 ## What makes a good contribution
 
 **Welcome:**
-- new hardware support (drivers: USB 3 hubs, mice and storage, network cards, ...);
+- new hardware support (drivers: native NVIDIA Open-GSP / Intel Xe GPUs, Wi-Fi, additional NICs or storage controllers, ...);
 - features that move the system forward (see the limitations at the end of each doc page);
 - bug fixes, with a test that reproduces the bug;
 - measurable performance work, with before/after numbers from the same machine;
@@ -70,9 +70,10 @@ Match the code around you.
 
 ## Dependencies
 
-No external crates or libraries: all code is in-tree, `no_std`, with `Cargo.lock` committed. A
-dependency must be discussed in an issue first, be compatible with `GPL-3.0-or-later`, be small and auditable, and
-must not break reproducible builds.
+No external Rust crates: all D-OS code is in-tree, `no_std`, with `Cargo.lock` committed (strictly
+scoped freestanding C/C++ vendor libraries and signed firmware blobs live under `vendor/` and run
+only in isolated user space). Any new dependency must be discussed in an issue first, be compatible
+with `GPL-3.0-or-later`, be small and auditable, and must not break reproducible builds.
 
 ## Review and merging
 

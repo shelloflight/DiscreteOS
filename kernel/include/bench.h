@@ -1,5 +1,5 @@
 /*
- * Benchmark harness (test builds only; build.ps1 test -Case bench).
+ * Benchmark harness (test builds only; dbuild test --case bench).
  * Runs `fn` in batches, reports the best batch (steady state, least interference) and the mean,
  * in cycles and nanoseconds per operation:
  *   BENCH <name>: <best> cycles/op (<ns> ns), mean <cycles> cycles/op

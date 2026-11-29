@@ -1810,6 +1810,7 @@ int dc_suspend(struct amdgpu_device *adev) {
         p->suspend_snapshot.refresh_mhz = p->current_mode.refresh_mhz;
         restore_pipe_snapshot(adev, dc->regs, &p->boot_snapshot);
     }
+    dc_dmub_fini(adev, dc);
     return 0;
 }
 

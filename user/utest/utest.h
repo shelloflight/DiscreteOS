@@ -54,7 +54,7 @@ void test_bases(void);
 void test_sealing(void);
 void test_avx(void);
 void bench_ipc(void);
-int  ipc_child(const char *a);   /* child modes "p10 ..." */
+int  ipc_child(const char *a);   /* child modes "ipc ..." */
 
 /* attest.c */
 void test_attest(void);

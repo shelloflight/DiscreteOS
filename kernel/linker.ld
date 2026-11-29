@@ -57,7 +57,7 @@ SECTIONS
         *(.data.rel.ro .data.rel.ro.*)   /* vtables, pointer tables: relocated by the loader, then read-only */
         *(.got .got.*)
         . = ALIGN(8);
-        __ksyms_start = .;               /* kernel symbol table (build.ps1, second link) */
+        __ksyms_start = .;               /* kernel symbol table (dbuild, second link) */
         KEEP(*(.ksyms))
         __ksyms_end = .;
     } :rodata

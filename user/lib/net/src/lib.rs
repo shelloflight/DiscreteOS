@@ -1,13 +1,15 @@
-//! In-tree, `no_std`, zero-unsafe networking stack and strict TLS 1.3 client (`dosnet`).
+//! In-tree, `no_std`, zero-unsafe networking stack, strict TLS 1.3 client, and SSH-2 client (`dosnet`).
 //!
 //! - [`wire`]: strict bounds-checked parsers/serializers for Ethernet II, ARP, IPv4, ICMPv4,
 //!   UDP, TCP, DHCPv4, and DNS (with compression-pointer loop & bounds protection).
 //! - [`arp`]: bounded ARP neighbor cache with TTL aging and pending transmit queue.
-//! - [`tcp`]: RFC 9293 TCP state machine with sequence windowing, retransmission backoff,
+//! - [`tcp`]: RFC 9293 TCP state machine with window scaling, fast retransmit, OOO reassembly,
 //!   and bounded per-connection buffers.
 //! - [`stack`]: sans-IO [`stack::NetStack`] engine combining L2..L4, DHCP, DNS, and ICMP ping.
-//! - [`tls`]: strict TLS 1.3 (RFC 8446) client over `doscrypt` (X25519 + ChaCha20-Poly1305 +
-//!   HKDF-SHA256 + RSA-PSS/ECDSA-P256/Ed25519 + full X.509 chain/SAN/expiry verification).
+//! - [`tls`]: strict TLS 1.3 (RFC 8446) client over `doscrypt` (`X25519MLKEM768` + X25519,
+//!   ChaCha20-Poly1305 / AES-128/256-GCM, HKDF-SHA256/384, RSA-PSS/ECDSA/Ed25519, full X.509).
+//! - [`roots`]: DER public Root CA bundle codec (`sys:/certs/roots.der`).
+//! - [`ssh`]: RFC 4251-4254 SSH-2 client (Curve25519, AES-GCM, host key TOFU, pubkey/password auth).
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -1,6 +1,6 @@
 # `dosweb`: pure `no_std`, `#![forbid(unsafe_code)]`, zero-dependency URL parser,
-# RFC 1951/1952 DEFLATE/GZIP decompressor, HTTP/1.1 framing codec, and safe HTML reader engine
-# backing Discrete Browse (`browse.dapp`).
+# RFC 1951/1952 DEFLATE/GZIP decompressor, HTTP/1.1 Keep-Alive codec, mutable DOM,
+# CSS box/flex cascade, 2D layout engine, and image decoders backing Browser (`browse.dapp`).
 [package]
 name = "dosweb"
 version = "0.1.0"

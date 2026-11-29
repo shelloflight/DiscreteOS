@@ -216,7 +216,7 @@ fn credential_binding() {
     }
 }
 
-/// The build machine's own EK certificate, when build.ps1 has saved one (never committed).
+/// The build machine's own EK certificate, when present at `build/host/ekcert.der` (never committed).
 #[test]
 fn host_ek_certificate() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../build/host/ekcert.der");

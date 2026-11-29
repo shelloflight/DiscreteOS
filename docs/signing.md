@@ -34,7 +34,7 @@ must carry its own `KIND_PROGRAM` `.dsig`).
 
 - Ed25519 (RFC 8032). A key is a 32-byte seed; its public half is compiled into both loaders and
   the kernel (generated `build/obj/trust.c`).
-- Development builds create `build\keys\dev-signing.seed` on first build; it is **never
+- Development builds create `build/keys/dev-signing.seed` on first build; it is **never
   committed**, so every checkout trusts only its own key. `DOS_SIGNING_KEY` selects another key.
 - Key id: the first 16 bytes of SHA-512(public key).
 
@@ -81,6 +81,9 @@ log and PCRs.
   ones).
 - `user`: unsigned images are refused unless a VMEX holder allows them.
 - `storage`: a signed program loaded from disk runs; tampered, padded and forged copies are refused.
+- `services`: signed `.dman` manifests (kind 5) accepted; unsigned and tampered manifests refused.
+- `apps-virtio`: `.dapp` bundles (`KIND_APP` + inner `KIND_PROGRAM`) verified; tampered and unsigned bundles refused.
+- `identity-tpm`: hardware-style `TPM_SEAL`/`TPM_UNSEAL` under the TPM 2.0 SRK.
 
 ## Limitations
 

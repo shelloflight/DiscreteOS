@@ -1,7 +1,7 @@
 # Boot: BIOS, UEFI, and hybrid ISO
 
-Every release build produces two 80 MiB images: `build\discrete.img` (GPT disk image for USB sticks
-and virtual hard disks) and `build\discrete.iso` (hybrid ISO 9660 + El Torito + GPT optical image
+Every release build produces two 80 MiB images: `build/discrete.img` (GPT disk image for USB sticks
+and virtual hard disks) and `build/discrete.iso` (hybrid ISO 9660 + El Torito + GPT optical image
 for VirtualBox, VMware, QEMU CD-ROM drives, and USB sticks). Both BIOS and UEFI loaders verify the
 kernel, relocate it to a random base (KASLR) and hand it the same machine state and the same
 BootInfo, so the kernel has a single entry contract.
@@ -20,13 +20,13 @@ and `dbuild img iso`).
 | LBA 1-33 | GPT (backup at the end of the disk) |
 | LBA 64-127 *(ISO only)* | ISO 9660 Primary/Boot/Terminator Volume Descriptors, El Torito Boot Catalog (BIOS No-Emulation + UEFI Platform `0xEF`), and 2 KiB `isoboot.bin` |
 | Partition 1 (LBA 2048) | BIOS boot partition: stage 2, stage 3, the kernel's `.dsig`, then `kernel.bin` |
-| Partition 2 `esp` | FAT32 EFI System Partition: `\EFI\BOOT\BOOTX64.EFI`, `\DOS\KERNEL.BIN`, `\DOS\KERNEL.DSIG`, `\DOS\BOOT.CFG` (also referenced directly by the El Torito UEFI catalog entry) |
-| Partition 3 `sys` | Immutable DFS system volume: signed `/bin/*.dx` + `.dsig`, `/services/*.dman` + `.dsig`, `/tools/*.dman` + `.dsig`, `/apps/*.dapp`, `/fonts/`, `/themes/`, `/certs/`, `/firmware/` |
+| Partition 2 `esp` | FAT32 EFI System Partition: `\EFI\BOOT\BOOTX64.EFI`, `\DOS\KERNEL.BIN`, `\DOS\KERNEL.DSIG`, `\DOS\README.TXT`, `\DOS\APPS\HELLO.DX` + `.DSIG` (plus optional `\DOS\BOOT.CFG`, written on installed disks or text-console configs; also referenced directly by the El Torito UEFI catalog entry) |
+| Partition 3 `sys` | Immutable DFS system volume: signed `/bin/*.dx`, `/bin/*.dsvc`, and PCI GPU `/bin/*.ddrv` + `.dsig`, `/services/*.dman` + `.dsig`, `/tools/*.dman` + `.dsig`, `/apps/*.dapp`, `/fonts/`, `/themes/`, `/certs/`, `/firmware/` |
 
 `kernel.bin` embeds only the minimal bootstrap chain (`init.dx`, `clock.dx`, `storaged.dx`,
-`devmgr.dx`, `*.ddrv`, and the bootstrap manifests) needed to mount the `sys` volume. Once `sys` is
-mounted read-only, `init` loads and Ed25519-verifies all remaining services, tools, and programs
-from it (`vmo_verify`).
+`devmgr.dx`, non-GPU bootstrap `*.ddrv` drivers, and the bootstrap manifests) needed to mount the
+`sys` volume. Once `sys` is mounted read-only, `init` loads and Ed25519-verifies all remaining
+services, PCI GPU drivers, tools, and programs from it (`vmo_verify`).
 
 Both images are deterministic (fixed GUIDs and timestamps), so the reproducible-build check covers
 both `discrete.img` and `discrete.iso`. The LBA constants live in `tools/dbuild/src/img.rs` and are
@@ -51,13 +51,14 @@ the entry point; it halts on any failure. Screen: VGA text mode.
 
 A small PE32+ application (C + a NASM hand-off stub, built with clang and lld-link `/Brepro`):
 
-1. on installed disks (when `\EFI\DOS\BOOTENTRY.BIN` is present alongside `\EFI\DOS\BOOTX64.EFI`),
+1. read `\DOS\KERNEL.BIN` and `\DOS\KERNEL.DSIG`, verify the signature, and check the header;
+2. on installed disks (when `\EFI\DOS\BOOTENTRY.BIN` is present alongside `\EFI\DOS\BOOTX64.EFI`),
    or when live media scans other attached UEFI filesystems and finds `\EFI\DOS\BOOTENTRY.BIN` on
    an installed disk's ESP, register a UEFI NVRAM `Boot00D0` entry and prepend `0x00D0` to
    `BootOrder` via `SetVariable` without overwriting other OS boot entries;
-2. read `\DOS\KERNEL.BIN`, verify its signature, check the header;
 3. allocate the kernel's physical range, copy it, zero `.bss`, relocate to a random base;
-4. take the GOP framebuffer and the ACPI RSDP;
+4. take the GOP framebuffer, ACPI RSDP, wall-clock time (`GetTime` -> `BOOT_WALL_OFFSET`), and
+   measure the verified kernel `.dsig` into TPM PCR 8 via UEFI TCG2 when a TPM is present;
 5. put BootInfo, page tables and the hand-off stub in low memory (below 512 KiB);
 6. identity-map all RAM plus the first GiB at the kernel's random base;
 7. `ExitBootServices`, convert the UEFI memory map to E820 types;
@@ -100,7 +101,7 @@ the image *offset* so reports can be symbolized against `kernel.elf`.
 ## Screen
 
 BIOS: VGA text. UEFI: framebuffer console (`fbcon.c`), mapped write-combining, drawn from a shadow
-buffer with the 8x16 VGA font, glyphs doubled at 2560 px and wider.
+buffer with the 8x16 VGA font, glyphs doubled at 2560x1440 and larger.
 
 ## Tests
 

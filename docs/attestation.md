@@ -6,8 +6,8 @@ answer.
 
 **Code:** `kernel/rust/src/security/attest.rs` (kernel side) and `tpm.rs` (TPM commands);
 `user/lib/crypto/src/attest.rs` (`doscrypt::attest`: report format, verifier, challenge);
-`doscrypt::{tpm, rsa, x509, sym}` (quotes, endorsement keys, certificates); `tools/dbuild` (`dbuild img`)
-(`attest-verify`, `attest-challenge`); `user/utest/attest.c`.
+`doscrypt::{tpm, p256, rsa, x509, sym}` (quotes, endorsement keys, certificates); `tools/dbuild` (`dbuild img`)
+(`attest-verify`, `attest-challenge`, `attest-test-ca`); `user/utest/attest.c`.
 
 ## Protocol
 
@@ -37,7 +37,8 @@ answer.
 ## The keys
 
 - **Report key** (Ed25519, per boot): at boot, right after measuring itself, the kernel creates it
-  from the CPU's RNG and measures the public key into PCR 8. The private key never leaves kernel
+  from the kernel ChaCha20 CSPRNG (seeded from `RDSEED`/`RDRAND` and timing) and measures the
+  public key into PCR 8. The private key never leaves kernel
   memory and dies with the boot; signing is constant-time and the key is wiped when dropped.
 - **TPM attestation key (AK)**: ECC P-256, restricted signing (the TPM only signs data it produced,
   such as quotes), a primary key of the endorsement hierarchy: the same key every boot.

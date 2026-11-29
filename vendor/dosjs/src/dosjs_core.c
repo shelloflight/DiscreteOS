@@ -291,6 +291,16 @@ double dj_pow(double base, double exp) {
     if (base <= 0.0) {
         return (base == 0.0 && exp > 0.0) ? 0.0 : (0.0 / 0.0);
     }
+    if (dj_isinf(base)) {
+        if (exp > 0.0) return 1.0 / 0.0;
+        if (exp < 0.0) return 0.0;
+        return 1.0;
+    }
+    if (dj_isinf(exp)) {
+        if (base == 1.0) return 0.0 / 0.0;
+        if (base > 1.0) return (exp > 0.0) ? (1.0 / 0.0) : 0.0;
+        return (exp > 0.0) ? 0.0 : (1.0 / 0.0);
+    }
     /* Approximate exp(exp * ln(base)) via range reduction. */
     double y = base;
     int k = 0;
@@ -368,7 +378,7 @@ double dj_strtod(const char *s, size_t len, bool *ok) {
         if (ok) *ok = true;
         return neg ? (-1.0 / 0.0) : (1.0 / 0.0);
     }
-    /* Hex 0x... / binary 0b... / octal 0o... */
+    /* Hex 0x... */
     if (!neg && i + 2 <= len && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
         i += 2;
         if (i == len) return 0.0 / 0.0;
@@ -556,6 +566,7 @@ DjVal dj_native(DjNativeFn fn, void *ctx) {
 }
 
 DjVal dj_str_n(DosJsRuntime *rt, const char *s, size_t len) {
+    if (!s) len = 0;
     DjStr *st = (DjStr *)dj_alloc(rt, sizeof(DjStr));
     if (!st) return dj_undef();
     st->data = dj_strdup_n(rt, s ? s : "", len);

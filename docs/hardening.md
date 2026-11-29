@@ -108,12 +108,14 @@ Every parser of untrusted input has a fuzzer in the suite:
 
 | Input | Fuzzer | Case |
 |---|---|---|
-| Syscalls | `utest fuzz` (random calls, handles, pointers) | `fuzz`, `kasan-fuzz` |
-| IPC | `utest ipcfuzz` (hostile messages, lying port rings; checks no object leaks) | `fuzz`, `kasan-fuzz` |
+| Syscalls & IPC | `utest fuzz` (random syscalls, handles, pointers, hostile IPC messages, lying port rings; checks no object leaks) | `fuzz`, `kasan-fuzz` |
 | ELF | `rust_elf_fuzz` (kernel) | `fuzz` |
-| PE | `dcmpl pefuzz` | `compat` |
+| PE & DLLs | `dcmpl pefuzz` | `compat` |
 | ACPI tables, `\_S5` | `rust_acpi_fuzz` (`dev/acpi_fuzz.rs`) | `fuzz`, `kasan-fuzz` |
+| AML bytecode | `kernel/aml` mutation fuzzer | `aml-host` |
 | GPT, FAT32, DFS | `user/lib/fs/src/fuzz.rs` (host) | `storage-host` |
+| Manifests (`.dman`) | `user/lib/dman` mutation fuzzer | `manifest-host` |
+| X.509, attestation, packets, TLS, audio, DRM/EDID, `amdgpu`, AWMI, fonts | host fuzzers across `user/lib/*` and `vendor/amdgpu` | `crypto-host`, `net-host`, `audio-host`, `gpu-host`, `awmi-host`, `ui-host`, `app-host`, `vk-host`, `web-host` |
 
 Host fuzzers take `DOS_FUZZ_SEED` (reproduce) and `DOS_FUZZ_SCALE` (longer campaigns). Kernel
 fuzzers are seeded from the clock and name the parser and invariant that broke. They are random
@@ -122,7 +124,7 @@ mutation fuzzers without coverage feedback.
 ## Static analysis (`static` case)
 
 - clang's analyzer (`core`, `unix`, `security`, `deadcode`, `nullability`) over every C translation
-  unit, in the release and test configurations.
-- clippy `-D warnings` over every Rust crate, including test code.
+  unit (kernel, loaders, userspace, and `vendor/` C stacks), in the release and test configurations.
+- clippy `-D warnings` over every Rust crate (all 35 standalone and workspace crates), including test code.
 
 Both must stay at zero findings.

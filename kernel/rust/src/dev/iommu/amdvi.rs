@@ -448,6 +448,10 @@ pub fn init() -> Option<(&'static str, Vec<Reserved>, u16)> {
     // Default deny: valid, translated through an empty table, no permission (quad 0); with
     // interrupt remapping, interrupts aborted (quad 2: IV, IntCtl 00).
     let Ok(empty) = alloc_table() else {
+        for i in 0..DEVTAB_PAGES {
+            // SAFETY: frames of `devtab` allocated above, referenced by no unit.
+            unsafe { ffi::pmm_free(devtab + i * PAGE) };
+        }
         return none("no memory for the AMD-Vi tables: device DMA is NOT confined, drivers are trusted with all memory");
     };
     let mut ir = ir_plan(&ivhds);
@@ -461,6 +465,8 @@ pub fn init() -> Option<(&'static str, Vec<Reserved>, u16)> {
             core::ptr::write_volatile(dt.wrapping_add(i * 4 + 2), deny_int);
         }
     }
+    let mut ioapic_tabs = [0u64; 16];
+    let mut n_ioapic_tabs = 0usize;
     if let Ok(plan) = &ir {
         for d in &ivhds {
             // SAFETY: quad 2 of the IOMMU function's own entry.
@@ -471,6 +477,10 @@ pub fn init() -> Option<(&'static str, Vec<Reserved>, u16)> {
                 ir = Err("out of memory");
                 break;
             };
+            if n_ioapic_tabs < ioapic_tabs.len() {
+                ioapic_tabs[n_ioapic_tabs] = t;
+                n_ioapic_tabs += 1;
+            }
             // The pins routed so far (the serial port's) get their entries now, before the IOMMU
             // is enabled: their interrupts are never refused in between (the pins stay as they are).
             let mut routed = [0u16; 256];
@@ -488,6 +498,11 @@ pub fn init() -> Option<(&'static str, Vec<Reserved>, u16)> {
                 // SAFETY: as above: interrupts back to unmapped (remapping stays off).
                 unsafe { core::ptr::write_volatile(dt.wrapping_add(i * 4 + 2), 0) };
             }
+            for &t in &ioapic_tabs[..n_ioapic_tabs] {
+                // SAFETY: IOAPIC interrupt table allocated above, no longer referenced.
+                unsafe { ffi::pmm_free(t) };
+            }
+            n_ioapic_tabs = 0;
         }
     }
     let mut units = Vec::new();
@@ -502,10 +517,16 @@ pub fn init() -> Option<(&'static str, Vec<Reserved>, u16)> {
         }
     }
     if units.is_empty() {
-        // Nothing points at the table: give it back.
+        // Nothing points at the tables: give them back.
         for i in 0..DEVTAB_PAGES {
             // SAFETY: frames of the device table allocated above, referenced by no unit.
             unsafe { ffi::pmm_free(devtab + i * PAGE) };
+        }
+        // SAFETY: `empty` table allocated above, referenced by no unit.
+        unsafe { ffi::pmm_free(empty) };
+        for &t in &ioapic_tabs[..n_ioapic_tabs] {
+            // SAFETY: IOAPIC interrupt table allocated above, referenced by no unit.
+            unsafe { ffi::pmm_free(t) };
         }
         return none("no usable AMD-Vi unit: device DMA is NOT confined, drivers are trusted with all memory");
     }

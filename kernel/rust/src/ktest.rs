@@ -401,13 +401,13 @@ mod bench {
         *L.lock() += 1;
     }
 
-    /// One klog record (no console echo: captured only).
     #[unsafe(no_mangle)]
     pub extern "C" fn rust_bench_spawn(_ctx: *mut core::ffi::c_void) {
         let h = crate::thread::spawn(c"bench.rs", crate::thread::prio::NORMAL, || 0);
         black_box(h.map(|h| h.join()));
     }
 
+    /// One klog record (no console echo: captured only).
     #[unsafe(no_mangle)]
     pub extern "C" fn rust_bench_klog(_ctx: *mut core::ffi::c_void) {
         crate::klog::capture(b"bench record\n");

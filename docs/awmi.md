@@ -70,7 +70,7 @@ left (up to 8 entries with a running dot; left-clicking focuses/restores an open
 `EVT_LAUNCH` when closed, and right-clicking a pinned dock pill unpins it; right-clicking an app row
 in the launcher toggles pinning), followed by the windows of the current workspace (each workspace
 has its own; click: focus, or minimize the focused one), workspaces `1`-`4`, network, audio,
-`MIC LIVE` (green) and security alert (red) indicators, and the UTC clock.
+`MIC LIVE` (green) and security alert (red) indicators, and the local clock (applying the configured timezone offset, defaulting to UTC).
 
 Desktop, display, and taskbar settings (theme, text scale, reduce motion, per-output UI scale,
 confirmed display mode, VRR, HDR10, and customized taskbar pins) are persisted on installed disks in
@@ -140,7 +140,7 @@ Requests are calls on the client's channel; events arrive on the same channel (t
 | `OP_COMMIT` (902) | window | show the buffer; payload = up to 16 damage rectangles (window-local); `EVT_FRAME_DONE` follows |
 | `OP_SET_TITLE` (903), `OP_DESTROY` (904) | window | the program's own windows only |
 | `OP_FONTS` (905) | window | one read-only VMO handle: the font pack; `a` = its size |
-| `OP_APP_REGISTER` (906) | window, launcher | a launcher entry: `a` = entry 0-3 (window) or 0-15 (launcher), `b` = `APP_FLAG_PINNED` (1) to pin in dock, payload = label (32 bytes) |
+| `OP_APP_REGISTER` (906) | window, launcher | a launcher entry: `a` = entry 0-3 (window) or 0-15 (launcher), `b` = `APP_FLAG_PINNED` (1) / `APP_FLAG_USER_PIN` (2) to pin in dock, payload = label (or `<label>\0<verified_app_id>` from `awmi.launcher`) |
 | `OP_SESSION_START` (930), `OP_SESSION_STOP` (931) | admin | `a`: `SESSION_DEMO` (1) opens the demo windows, `SESSION_DESKTOP` (2) starts the desktop session |
 | `OP_STATUS` (932) | query, admin | session, locked state, outputs, mode, windows, workspace, indicators, frames, input counters, settings, launcher, fonts, entries |
 | `OP_INDICATOR` (933) | indicator | `IND_SECURITY_ALERT` |
@@ -150,13 +150,14 @@ Requests are calls on the client's channel; events arrive on the same channel (t
 | `OP_SET_LOCK_POLICY` (938) | admin | update idle timeout seconds and lock-on-sleep policy |
 | `OP_PERM_PROMPT` (939) | launcher | display compositor-drawn permission prompt (`a` = request id, `b` = permission mask, payload = `<app>\0<title>`); answered with `EVT_PERM_RESULT` (929) |
 | `OP_TEST_*` (940-946) | admin, test mode only | inject keys and pointer events, read back a backbuffer pixel, list windows, add a virtual output, hash a frame, expire idle timer (`OP_TEST_IDLE_EXPIRE`, 946) |
+| `OP_SET_LOCALE` (947) | admin | update active language, keyboard layout, and timezone offset live across the compositor |
 
 Events: `EVT_CONFIGURE` (size and state after a snap, resize, maximize, minimize, focus change),
 `EVT_KEY`, `EVT_POINTER`, `EVT_FOCUS`, `EVT_CLOSE`, `EVT_FRAME_DONE`, `EVT_SESSION` (`a` bit 0
 active, bit 1 demo, bit 2 desktop), `EVT_LAUNCH` (`a` = the entry opened, optional UTF-8 path
 payload forwarded as app arguments), `EVT_SETTINGS` (`a` =
 settings, payload = the theme's colours), `EVT_PERM_RESULT` (929, `awmi.launcher`: user choice for
-`OP_PERM_PROMPT`).
+`OP_PERM_PROMPT`), `EVT_APP_PIN` (950, `awmi.launcher`: pin/unpin toggle from the dock or launcher).
 `libd::awmi::Window` creates a window with its own buffer, `resize`s it on `EVT_CONFIGURE` and
 `commit`s damage.
 
@@ -175,10 +176,11 @@ Window programs that ship with the desktop, all ordinary `awmi.window` clients:
 - **Vulkan 1.3 compositing with automatic CPU/GOP fallback:** Once a PCI GPU (`amdgpu.ddrv` or
   `virtio-gpu.ddrv`) comes online, `awmi.dsvc` lazily initializes `dosvk::VkDevice` over
   `gpu.render` (skipped when `display = firmware` is set in `BOOT.CFG`), submits timeline-synced
-  hardware packets on composited frames, and bypasses compositing via fullscreen direct-scanout
-  KMS planes whenever an opaque undecorated surface covers an entire output (with no modal
-  overlay active). Systems without a hardware render queue fall back seamlessly to damage-tracked
-  CPU compositing into RAM backbuffers (never reading write-combining memory back).
+  hardware packets on composited frames, and supports fullscreen direct-scanout KMS plane bypass
+  when an opaque undecorated surface covers an entire output with a hardware cursor and no modal
+  overlay active (client `OP_CREATE` windows currently enforce `FLAG_DECORATED`). Systems without
+  a hardware render queue fall back seamlessly to damage-tracked CPU compositing into RAM
+  backbuffers (never reading write-combining memory back).
 - The chrome is drawn with the shipped vector fonts; without them (a damaged system volume) the
   built-in 8x16 bitmap font keeps the desktop usable.
 - The window chrome and the launcher are drawn by the compositor, never by clients, so a program

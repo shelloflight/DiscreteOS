@@ -76,5 +76,6 @@ and reserved for it for 20 µs: no other CPU may take it in that time. The waker
 nanoseconds and switches straight to it. `channel calls that involved another CPU` shows whether
 calls stayed on one CPU.
 
-Known slow spots, good places to contribute: file reads of 32 KiB and more are bound by one driver
-request per 32 KiB (a channel message); larger requests need memory shared with the drivers.
+Known slow spots, good places to contribute: while `storaged` and block drivers (`ahci`, `nvme`,
+`virtio-blk`) already exchange 256 KiB zero-copy transfers over `libd::ring::IoRing`, the
+client-to-`storaged` file protocol (`fp::MAX_IO`) still transfers at most 32 KiB per channel call.

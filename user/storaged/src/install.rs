@@ -818,16 +818,22 @@ impl Svc {
         if !oobe_b.is_empty()
             && let Err(e) = put_file(&mut home_fs, ".dos/oobe.toml", oobe_b)
         {
+            drop(home_fs);
+            self.reset_disk_cache(di);
             return (libd::fs::ERR_IO, 0, 0, format!("write .dos/oobe.toml: {:?}", e).into_bytes());
         }
         if !net_b.is_empty()
             && let Err(e) = put_file(&mut home_fs, ".dos/network.toml", net_b)
         {
+            drop(home_fs);
+            self.reset_disk_cache(di);
             return (libd::fs::ERR_IO, 0, 0, format!("write .dos/network.toml: {:?}", e).into_bytes());
         }
         if !id_b.is_empty()
             && let Err(e) = put_file(&mut home_fs, ".dos/identities.toml", id_b)
         {
+            drop(home_fs);
+            self.reset_disk_cache(di);
             return (libd::fs::ERR_IO, 0, 0, format!("write .dos/identities.toml: {:?}", e).into_bytes());
         }
         if let Ok(uname) = core::str::from_utf8(user_b)
@@ -835,15 +841,27 @@ impl Svc {
             && uname.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
             && let Err(e) = mkdirs(&mut home_fs, uname)
         {
+            drop(home_fs);
+            self.reset_disk_cache(di);
             return (libd::fs::ERR_IO, 0, 0, format!("create home dir {}: {:?}", uname, e).into_bytes());
         }
         if let Err(e) = home_fs.sync() {
+            drop(home_fs);
+            self.reset_disk_cache(di);
             return (libd::fs::ERR_IO, 0, 0, format!("sync target home DFS: {:?}", e).into_bytes());
         }
         match home_fs.fsck() {
             Ok(r) if r.errors == 0 => {}
-            Ok(r) => return (libd::fs::ERR_CORRUPT, 0, 0, format!("target home fsck found {} error(s)", r.errors).into_bytes()),
-            Err(e) => return (libd::fs::ERR_IO, 0, 0, format!("target home fsck failed: {:?}", e).into_bytes()),
+            Ok(r) => {
+                drop(home_fs);
+                self.reset_disk_cache(di);
+                return (libd::fs::ERR_CORRUPT, 0, 0, format!("target home fsck found {} error(s)", r.errors).into_bytes());
+            }
+            Err(e) => {
+                drop(home_fs);
+                self.reset_disk_cache(di);
+                return (libd::fs::ERR_IO, 0, 0, format!("target home fsck failed: {:?}", e).into_bytes());
+            }
         }
         drop(home_fs);
 

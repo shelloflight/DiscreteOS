@@ -1,11 +1,11 @@
-//! `console.dsvc`: the graphical terminal. A window showing the terminal's shell session (one
-//! session: the same history, scrollback and running commands as the text console), drawn with the
-//! monospace face (Iosevka Term with Nerd Font symbols) in the theme's colours.
+//! `console.dx` (bundled in `terminal.dapp`): the graphical terminal. A window showing the
+//! terminal's shell session (one session: the same history, scrollback and running commands as the
+//! text console), drawn with the monospace face (Iosevka Term with Nerd Font symbols) in the
+//! theme's colours.
 //!
-//! It opens its window when a desktop session starts (a normal boot, the shell's `gui`) and from
-//! its launcher entry. It reads the cells from the terminal's view grid (`terminal.view`, mapped
-//! read-only; the terminal says which rows changed) and sends back the keys typed in the window.
-//! The grid follows the window's size and the text size; the shell is told the new width.
+//! It opens its window on launch, reads cells from the terminal's view grid (`terminal.view`,
+//! mapped read-only; the terminal says which rows changed), and sends back the keys typed in the
+//! window. The grid follows the window's size and the text size; the shell is told the new width.
 
 use alloc::vec::Vec;
 

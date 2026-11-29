@@ -1,14 +1,14 @@
-//! PE32+ parser for D-CMPL's Windows personality (`.exe`, x86-64).
+//! PE32+ parser for D-CMPL's Windows personality (`.exe` and `.dll`, x86-64).
 //!
 //! Strict, like the kernel's ELF parser: every field the loader relies on is checked with
 //! overflow-checked arithmetic and bounds-checked reads, and anything unusual is refused with a
 //! reason instead of being guessed at:
-//! - DOS header `MZ`, `e_lfanew` inside the file, `PE\0\0`, machine AMD64, an executable image
-//!   (not a DLL), PE32+ optional header with at most 16 data directories;
+//! - DOS header `MZ`, `e_lfanew` inside the file, `PE\0\0`, machine AMD64, an executable or DLL
+//!   image, PE32+ optional header with at most 16 data directories;
 //! - SectionAlignment a power of two >= 4 KiB (sections are mapped page by page), FileAlignment a
 //!   power of two in 512..=SectionAlignment, ImageBase 64 KiB aligned, SizeOfImage a multiple of
 //!   SectionAlignment and at most 64 MiB, headers inside the file and the image;
-//! - at most 16 sections, aligned, in address order without overlap, inside the image, raw data
+//! - at most 32 sections, aligned, in address order without overlap, inside the image, raw data
 //!   inside the file, never writable and executable (W^X);
 //! - the entry point inside an executable section;
 //! - data directories inside the image; delay-load imports and .NET images are refused (not

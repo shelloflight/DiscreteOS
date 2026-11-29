@@ -1,6 +1,6 @@
 /*
  * libd for C programs: the D-OS user runtime (heap, threads, mutexes) shared with Rust programs.
- * Implemented in Rust (user/lib/libd, feature `capi`); build.ps1 links it into every C program
+ * Implemented in Rust (user/lib/libd, feature `capi`); dbuild links it into every C program
  * that includes this header. Raw syscalls stay in dos.h.
  *
  * Call libd_init first (main's first line). Every function is safe to call from any thread.

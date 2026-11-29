@@ -1,10 +1,9 @@
 /*
- * Host test of the loaders' KASLR code (boot/common/kaslr.c), built with MinGW gcc by
- * build.ps1 (case kaslr-host).
+ * Host test of the loaders' KASLR code (boot/common/kaslr.c), built by dbuild (case kaslr-host).
  *   test_kaslr                 synthetic images: relocation applied exactly to the listed words,
  *                              bad tables and headers refused, bases in the window and spread out
  *   test_kaslr list KERNEL.BIN print every address the image's RELR table relocates (hex, one per
- *                              line): build.ps1 compares it with llvm-readobj's decoding of kernel.elf
+ *                              line): dbuild compares it with llvm-readobj's decoding of kernel.elf
  */
 #include <stdio.h>
 #include <stdlib.h>

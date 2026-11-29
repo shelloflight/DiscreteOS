@@ -137,18 +137,29 @@ impl Heap {
         if !p.is_null() {
             return p;
         }
-        // Map a new arena without holding the lock, then install it (the tail of the old one is
-        // given up; several threads may map one each, the losers' arenas still serve later).
+        // Map a new arena without holding the lock, then install it (if another thread already
+        // installed one that satisfies us, take from it and unmap our redundant arena).
         let a = map(ARENA);
         if a == 0 {
             return null_mut();
         }
-        self.arenas.fetch_add(1, Ordering::Relaxed);
         let size = CLASSES[c] as u64;
-        self.with(|s| {
-            (s.bump, s.end) = (a + size, a + ARENA);
+        let (ptr, unused) = self.with(|s| {
+            let at = s.bump.div_ceil(size) * size;
+            if at + size <= s.end {
+                s.bump = at + size;
+                (at as *mut u8, true)
+            } else {
+                (s.bump, s.end) = (a + size, a + ARENA);
+                (a as *mut u8, false)
+            }
         });
-        a as *mut u8
+        if unused {
+            sys::vmar_unmap(crate::root_vmar(), a, ARENA);
+        } else {
+            self.arenas.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
     }
 }
 

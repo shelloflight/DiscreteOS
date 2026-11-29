@@ -1,4 +1,4 @@
-//! The core tools (docs/shell.md): `list`, `show`, `copy`, `move`, `delete`, `make`.
+//! The core tools (docs/shell.md): `list`, `show`, `copy`, `move`, `delete`, `make`, `create`.
 //!
 //! Each is its own program (`<name>.dx`, entry `dx_<name>`) with a manifest that declares its
 //! parameters and the rights each one needs. A tool holds nothing but what the shell resolved for
@@ -28,7 +28,7 @@ libd::entry!(dx_delete, delete);
 libd::entry!(dx_make, make);
 libd::entry!(dx_create, create);
 
-/// Start a tool: (output, items). None if this is not a proper start.
+/// Start a tool and return its output channel. `None` if this is not a proper start.
 fn start(s: *const Startup, name: &'static str) -> Option<Out> {
     // SAFETY: `s` is the startup block pointer the kernel passed to the entry point.
     unsafe { libd::init(s, name) }.then(Out::startup)

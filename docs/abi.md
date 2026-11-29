@@ -113,25 +113,25 @@ Handles are 32-bit (`0` is never valid). Timeouts are relative nanoseconds: `0` 
 | 29 | spawn | `struct dos_spawn *` | process handle | MANAGE on parent, READ on image, TRANSFER on each handle |
 | 30 | clock_ns | | monotonic ns since boot | |
 | 31 | yield | | 0 | |
-| 32 | channel_create | `dos_handle_t out[2]` | 0 | |
-| 33 | channel_write | ch, `struct dos_msg *` | 0 (handles moved, consumed even on error) | WRITE; TRANSFER on each handle |
-| 34 | channel_read | ch, `struct dos_msg *`, ... | bytes | READ |
-| 35 | channel_call | ch, write msg, read msg, timeout | bytes of the reply | READ WRITE |
+| 32 | channel_create | `dos_handle_t *other` | first endpoint handle (second written to `*other`) | |
+| 33 | channel_write | ch, `struct dos_msg *`, flags (0) | 0 (handles moved, consumed even on error) | WRITE; TRANSFER on each handle |
+| 34 | channel_read | ch, `struct dos_msg *`, flags (0), timeout | 0 (bytes and handles written to `msg->len`, `msg->nhandles`) | READ |
+| 35 | channel_call | ch, write msg, read msg, timeout | 0 (reply counts written to `rd->len`, `rd->nhandles`) | READ WRITE |
 | 36 | port_create | entries (power of 2, <= 4096), `dos_handle_t *vmo` | port handle + ring VMO | |
-| 37 | port_enter | port, submit count, min completions, timeout | submissions taken | READ WRITE |
-| 38 | object_wait_async | h, mask, port, key | 0 | WAIT; WRITE on port |
+| 37 | port_enter | port, submit count, min completions, timeout | submissions taken | WRITE |
+| 38 | object_wait_async | h, mask, port, key, flags (0) | 0 | WAIT; WRITE on port |
 | 39 | port_cancel | port, h, key | waits cancelled | WRITE |
 | 40 | process_exception_channel | process | channel handle | MANAGE |
 | 41 | exception_get_regs | exception, `struct dos_regs *` | 0 | READ |
 | 42 | exception_set_regs | exception, `const struct dos_regs *` | 0 (validated) | WRITE |
-| 43 | exception_resume | exception, `RESUME`, `KILL` (the process) or `EXIT_THREAD` (v10: only that thread), code | 0 | MANAGE |
+| 43 | exception_resume | exception, `RESUME`, `KILL` (the process) or `EXIT_THREAD` (v10: only that thread), code | 0 | WRITE |
 | 44 | thread_set_exception_handler | entry, stack top (0, 0 removes) | 0 | |
 | 45 | exception_return | `const struct dos_exception_record *` | does not return | |
 | 46 | thread_set_base | `FS` or `GS`, base | 0 | |
 | 47 | thread_get_base | `FS` or `GS` | base | |
 | 48 | vmo_make_executable | vmo, VMEX resource | new handle: EXECUTE, no WRITE | MANAGE on resource |
-| 49 | process_read_memory | process, addr, buf, len (<= 64 KiB) | 0 | MANAGE |
-| 50 | process_write_memory | process, addr, buf, len (<= 64 KiB) | 0 | MANAGE |
+| 49 | process_read_memory | process, addr, buf, len (<= 64 KiB) | bytes copied | MANAGE |
+| 50 | process_write_memory | process, addr, buf, len (<= 64 KiB) | bytes copied | MANAGE |
 | 51 | device_info | device, `struct dos_device_info *` | 0 | INSPECT |
 | 52 | device_config_read | device, offset, size (1/2/4) | value | READ |
 | 53 | device_config_write | device, offset, size, value | 0 | WRITE |
@@ -298,13 +298,14 @@ manager, which grants each to its driver.
   width, height, pitch, colour shifts); VGA text has the CRT controller ports as I/O window 1.
   **Mapping BAR 0 takes the screen**: the kernel console writes to serial only from then on, until
   a panic takes the screen back. The graphics card's PCI BAR that holds the framebuffer can no
-  longer be mapped by a driver. Init gives it to the terminal ([shell.md](shell.md)).
+  longer be mapped by a driver. Init gives it to `gpu` and `terminal` ([graphics.md](graphics.md), [shell.md](shell.md)).
 
 ## Tests
 
 `user` (`utest all`: handles, rights, invalid pointers, memory, threads, spawn, user faults, kill,
 FPU state, IPC, ports, exceptions; `kasan-user` repeats it under KASAN), `fuzz` (ELF parser
 mutations and random syscalls), `smap`, `smep`, `compat`, `drivers` (`drivers-amd` on AMD-Vi),
-`keyboard`, `usbkbd` (`usbnokbd`: a mouse and a tablet, no keyboard; `usbhub`: behind two hubs; `usbplug`: hot-plug, a reconnecting device; `usbtwo`: two keyboards on one controller; `usbrepeat`: key repeat and Caps Lock; `usbhold`: a new keyboard held; `usbstorage`, `usbstorage2`: a USB stick on a USB 3 port, behind a hub), `attest` (`attest-tpm`: with the simulated TPM), `poweroff`,
+`keyboard`, `usbkbd` (`usbnokbd`: a mouse and a tablet, no keyboard; `usbhub`: behind two hubs; `usbplug`: hot-plug, a reconnecting device; `usbtwo`: two keyboards on one controller; `usbrepeat`: key repeat and Caps Lock; `usbhold`: a new keyboard held; `usbstorage`, `usbstorage2`: a USB stick on a USB 3 port, behind a hub), `attest` (`attest-tpm`: with the simulated TPM), `poweroff`, `s3` (`POWER_SUSPEND`),
 `services` (MANIFEST and MEASURE handles, `measure`, manifest signatures, `klog_read` filtering,
-`log_record` levels), `time`, `time-uefi` (BOOT_TIME), `shell` (the display, `process_handles`).
+`log_record` levels), `time`, `time-uefi` (BOOT_TIME), `shell` (the display, `process_handles`),
+`identity-tpm` (`tpm_seal`/`tpm_unseal`), `apps-virtio` (`vmo_verify` `KIND_APP`).

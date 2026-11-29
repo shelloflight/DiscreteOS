@@ -1,5 +1,5 @@
 /*
- * D-OS user ABI, version 7 (C binding). Reference: docs/abi.md. A program built for version N runs
+ * D-OS user ABI, version 16 (C binding). Reference: docs/abi.md. A program built for version N runs
  * on any kernel whose version is at least N (syscall numbers and structures never change meaning).
  *
  * Every syscall: `syscall` with the number in RAX, arguments in RDI, RSI, RDX, R10, R8, R9.
@@ -273,7 +273,7 @@ static inline int64_t dos_syscall6(uint64_t n, uint64_t a, uint64_t b, uint64_t 
     return ret;
 }
 #ifdef __clang_analyzer__
-/* Static analysis (build.ps1 test, case static): the kernel writes through pointer arguments,
+/* Static analysis (dbuild test --case static): the kernel writes through pointer arguments,
  * which the analyzer cannot see through inline assembly. An undefined function stands in for
  * the syscall instruction: the analyzer then assumes, as it should, that every pointer passed may
  * have been written. Never compiled into a program. */
@@ -386,8 +386,6 @@ static inline int64_t dos_vmo_allow_unsigned(dos_handle_t vmo, dos_handle_t vmex
 /* ---- remote attestation (ABI v5; docs/attestation.md) ------------------------------------------ */
 #define DOS_ATTEST_MAX 26624u   /* the largest report (a full 256-event log, TPM evidence) */
 #define DOS_ATTEST_CHALLENGE 328u /* a TPM credential challenge: blob (70 bytes), then secret (258) */
-/* A signed report of what this machine runs, for a remote party's 32-byte nonce. Returns its
- * length, or DOS_ERR_BUFFER_TOO_SMALL (cap < length; nothing written). */
 #define DOS_POWER_OFF     1
 #define DOS_POWER_REBOOT  2
 #define DOS_POWER_SUSPEND 3

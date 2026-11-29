@@ -15,7 +15,7 @@
 ;      (KASLR) and moves the higher-half mapping there; halt if it fails
 ;   9. Jump to the kernel entry stage 3 returned (higher half) with RDI = &BootInfo
 ;
-; STAGE3_LBA / STAGE3_SECTORS / KSIG_LBA / KERNEL_LBA / KERNEL_SECTORS are supplied by build.ps1 (-D).
+; STAGE3_LBA / STAGE3_SECTORS / KSIG_LBA / KERNEL_LBA / KERNEL_SECTORS are supplied by dbuild (-D).
 ;
 ; Low memory map used by the bootloader:
 ;   0x1000 - 0x3FFF   page tables (PML4, PDPT low, PD)
@@ -35,13 +35,13 @@
 [org 0x7E00]
 
 %ifndef KERNEL_LBA
-  %error "KERNEL_LBA not defined (build via build.ps1)"
+  %error "KERNEL_LBA not defined (build via dbuild)"
 %endif
 %ifndef KERNEL_SECTORS
-  %error "KERNEL_SECTORS not defined (build via build.ps1)"
+  %error "KERNEL_SECTORS not defined (build via dbuild)"
 %endif
 %ifndef STAGE3_LBA
-  %error "STAGE3_LBA not defined (build via build.ps1)"
+  %error "STAGE3_LBA not defined (build via dbuild)"
 %endif
 
 PML4            equ 0x1000

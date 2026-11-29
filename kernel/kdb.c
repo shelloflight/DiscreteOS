@@ -1,6 +1,5 @@
 /*
- * kdb: kernel inspection commands on the boot console (kmain's line loop, until user space has a
- * shell). Read-only: they print state, they never change it.
+ * kdb: kernel debugger commands on the serial console.
  *   help      list the commands
  *   threads   every thread: state, CPU, priority, switches, run time, kernel or user
  *   cpus      per-CPU state: current thread, run queue, switches, interrupts, TLB flushes
@@ -11,6 +10,8 @@
  *             latency histograms (syscalls, wake-ups, interrupts)
  *   lat       the latency histograms of the last profiling session
  *   power     idle states (entries and time per CPU) and CPU performance control
+ *   poweroff  switch the machine off via ACPI S5
+ *   reboot    reset the machine
  */
 
 #include <stdbool.h>

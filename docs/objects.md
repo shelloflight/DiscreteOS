@@ -24,15 +24,15 @@ for the machinery); devices in `object/device.rs` and `kernel/rust/src/dev/`.
 |---|---|---|
 | Process | handle table + root VMAR + quota account | `TERMINATED` |
 | Thread | a thread in a process | `TERMINATED` |
-| VMO | physical pages (committed eagerly, zeroed) | |
+| VMO | virtual memory object (anonymous pages committed lazily on demand and zeroed; port rings, DMA pins, and CET shadow stacks commit eagerly) | |
 | VMAR | a range of an address space: mappings and child regions | |
 | Event | one user-settable signal | `SIGNALED` |
 | Timer | one-shot deadline | `SIGNALED` |
 | Log | the right to print on the kernel console | |
 | Channel | one endpoint of a message pipe (data + handles) | `READABLE` `WRITABLE` `PEER_CLOSED` |
-| Port | shared-memory submission/completion rings + async waits | |
+| Port | shared-memory submission/completion rings + async waits | `READABLE` |
 | Exception | a stopped thread's fault, held by its supervisor | |
-| Resource | a kernel privilege: `VMEX` (make code executable), `POWER` | |
+| Resource | a kernel privilege: `VMEX`, `POWER`, `MEASURE`, `KLOG`, `TPM_SEAL` | |
 | Device | one PCI function or platform device, for a user-space driver | |
 | Interrupt | one interrupt source of a device | `SIGNALED` |
 | Pin | VMO pages mapped for DMA in a device's IOMMU domain | |
@@ -100,6 +100,5 @@ count returns to baseline.
 
 ## Limitations
 
-- VMO pages are committed eagerly (no demand paging yet).
 - Unmapping shoots down the TLB only on CPUs that have the address space loaded.
 - `handle_grant` and failed channel writes consume the handle; duplicate first to keep a copy.

@@ -1,8 +1,7 @@
-# `doscrypt`: D-OS signing and measurement crypto: SHA-256, SHA-512, Ed25519 (RFC 8032)
-# and the `.dsig` signature format. Shared by the kernel (verification, measured boot), the host tool
-# (tools/dosimg: key generation, signing) and later D-PACK. no_std, no dependencies (CONTRIBUTING.md,
-# "Dependencies"). The boot loaders verify with their own C implementation (boot/common), which
-# the tests cross-check against this one.
+# `doscrypt`: D-OS signing, attestation, and TLS 1.3 cryptography: SHA-2/3, Ed25519, X25519,
+# ML-KEM-768, AES-GCM, ChaCha20-Poly1305, HKDF, P-256/P-384, RSA, X.509, TPM 2.0, and `.dsig`.
+# Shared by the kernel, user services, and `tools/dbuild`. no_std, no dependencies. The boot
+# loaders verify with their own C implementation (boot/common), cross-checked in `crypto-host`.
 [package]
 name = "doscrypt"
 version = "0.1.0"

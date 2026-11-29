@@ -172,6 +172,26 @@ int main(void) {
     }
     check_eval(rt, "timer_effect", "tval", "99");
 
+    /* Regression tests: Promise.catch, Math.pow(Infinity), escaped strings, BigInt suffix, unterminated comment. */
+    check_eval(rt, "promise_catch_rej",
+        "let pc = ''; Promise.reject('err').catch(e => { pc = 'caught:' + e; }); pc;",
+        "caught:err");
+    check_eval(rt, "promise_catch_ok",
+        "let po = 'ok'; Promise.resolve('val').catch(() => { po = 'bad'; }); po;",
+        "ok");
+    check_eval(rt, "pow_inf",
+        "Math.pow(Infinity, 0.5) === Infinity && Math.pow(Infinity, -0.5) === 0",
+        "true");
+    check_eval(rt, "escaped_str",
+        "const s = 'a\\nb\\tc\\\"d'; s.length",
+        "7");
+    check_eval(rt, "bigint_num",
+        "42n + 8",
+        "50");
+    check_eval(rt, "unterm_comment",
+        "123 /* unterminated",
+        "123");
+
     /* Step-budget sandbox test: infinite loop must terminate cleanly! */
     char errbuf[128];
     dosjs_reset_steps(rt, 5000);
@@ -183,7 +203,7 @@ int main(void) {
 
     dosjs_destroy(rt);
     if (failures == 0) {
-        printf("dosjs host tests: 12/12 passed\n");
+        printf("dosjs host tests: 18/18 passed\n");
         return 0;
     }
     fprintf(stderr, "dosjs host tests: %d failure(s)\n", failures);

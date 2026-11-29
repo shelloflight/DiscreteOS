@@ -1,4 +1,4 @@
-# The core tools the shell runs (docs/shell.md): list, show, copy, move, delete, make. One library,
+# The core tools the shell runs (docs/shell.md): list, show, copy, move, delete, make, create. One library,
 # linked once per tool with its own entry (dx_<name>); each tool has a manifest in manifests/.
 [package]
 name = "tools"

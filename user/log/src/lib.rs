@@ -120,7 +120,7 @@ impl Log {
     fn batch(&self, from: u64, max: usize, out: &mut Vec<u8>) -> (u64, u64) {
         let start = from.max(self.oldest());
         let lost = start - from.min(start);
-        let end = self.next.min(start + max as u64);
+        let end = self.next.min(start.saturating_add(max as u64));
         for s in start..end {
             let r = &self.ring[(s % RING as u64) as usize];
             let at = out.len();
@@ -149,7 +149,10 @@ impl Log {
                     }
                     let max = ((h.b & 0xFFFF_FFFF) as usize).clamp(1, lp::MAX_PER_READ);
                     if h.b & lp::WAIT != 0 && h.a >= self.next {
-                        self.waiters.push(Waiter { reader: i, txid: h.txid, from: h.a, max });
+                        self.waiters.retain(|w| w.reader != i);
+                        if self.waiters.len() < MAX_READERS {
+                            self.waiters.push(Waiter { reader: i, txid: h.txid, from: h.a, max });
+                        }
                     } else {
                         self.reply(ch, h.txid, h.a, max);
                     }
@@ -190,9 +193,15 @@ impl Log {
             match sys::channel_read_h(self.ctl, &mut buf, &mut hs, 0) {
                 Ok((n, nh)) => {
                     let handle = if nh > 0 { hs[0] } else { 0 };
+                    let Some(h) = Header::get(&buf[..n]) else {
+                        if handle != 0 {
+                            sys::handle_close(handle);
+                        }
+                        continue;
+                    };
                     let payload = &buf[HEADER..n];
-                    match Header::get(&buf[..n]) {
-                        Some(h) if h.op == svc::CONNECT && payload == b"read" && handle != 0 => {
+                    match h {
+                        h if h.op == svc::CONNECT && payload == b"read" && handle != 0 => {
                             let slot = self.readers.iter().position(|r| r.is_none()).or_else(|| (self.readers.len() < MAX_READERS).then(|| {
                                 self.readers.push(None);
                                 self.readers.len() - 1
@@ -208,12 +217,12 @@ impl Log {
                                 }
                             }
                         }
-                        Some(h) if h.op == svc::LOG_LEVEL && h.a <= u64::from(sys::LOG_DEBUG) => {
+                        h if h.op == svc::LOG_LEVEL && h.a <= u64::from(sys::LOG_DEBUG) => {
                             let name = String::from_utf8_lossy(payload).into_owned();
                             self.levels.retain(|(n, _)| *n != name);
                             self.levels.push((name, h.a as u8));
                         }
-                        Some(h) if h.op == svc::SHUTDOWN => {
+                        h if h.op == svc::SHUTDOWN => {
                             if handle != 0 {
                                 sys::handle_close(handle);
                             }

@@ -19,8 +19,9 @@ C programs use the same code through `user/include/libd.h`.
 | `heap` | the global allocator and its statistics (feature `alloc`) |
 | `Port`, `Mapping`, `Dma` | async waits on many objects; VMOs mapped here; DMA pins |
 | `ring` | `IoRing`: shared-memory VMO submission/completion ring with a zero-copy data arena (hostile-peer validated, used by `storaged` and block drivers) |
-| `fs`, `proto` | files as handles and namespaces ([storage.md](storage.md)); the driver protocol |
-| `svc` | the service manager's protocol (`CONNECT`, `SYNC`, `SHUTDOWN`, `LOG_LEVEL`, `SUSPEND`, `RESUME`) and `endpoint(name)` ([services.md](services.md)) |
+| `fs`, `proto`, `install` | files as handles and namespaces ([storage.md](storage.md)); the driver protocol; the `storaged.admin` disk installer client |
+| `svc` | the service manager's protocol (`CONNECT`, `SHUTDOWN`, `SYNC`, `LOG_LEVEL`, `SUSPEND`, `RESUME`, `GIVE_PROGRAM`, `GIVE_FIRMWARE`, `MGR_*`) and `endpoint(name)` ([services.md](services.md)) |
+| `audio`, `net`, `gpu`, `awmi`, `identity`, `appmgr` | capability-gated service client modules for audio, networking, GPU (Atomic KMS + GEM/syncobj), D-AWMI compositor, identity, and `.dapp` application management |
 | `rec`, `term`, `tool` | typed records (what shell commands exchange; `Out` for a program's output); the terminal's session protocol; how the shell starts a tool or a foreign program (`TAG_IMAGE`, `TAG_TIME_BASE`) ([shell.md](shell.md)) |
 | `log`, `time` | the log service's records and reader; wall-clock time (`Time`, ns since 2000-01-01 UTC) and the clock service's client; levels: `log_warn!`, `log_error!`, `log_debug!` |
 | `capi` | the C binding (feature `capi`) |
@@ -83,4 +84,4 @@ that includes `libd.h`. C allocations carry a 16-byte size header (C's `free` ha
 ## Measured
 
 QEMU TCG (indicative only): uncontended mutex lock+unlock 16 ns, 64-byte `Box` alloc+free 63 ns,
-thread spawn+join with a 64 KiB stack 180 µs (mostly the eagerly committed stack).
+thread spawn+join with a 64 KiB demand-paged stack ~180 µs.

@@ -1,6 +1,6 @@
 /*
  * KASAN-style heap shadow (see kasan.h). Built into every image but empty unless KTEST_KASAN;
- * this file itself is never instrumented (build.ps1).
+ * this file itself is never instrumented (dbuild).
  *
  * Shadow layout: a table indexed by physical frame number holds, for each slab page, the frame of
  * its shadow (0 = not a slab page: never checked). A shadow frame uses its first 512 bytes: one
@@ -139,8 +139,9 @@ static inline void check(uint64_t va, uint64_t size, bool write, uint64_t ip)
         return;
     uint64_t last = va + size - 1;
     if ((last & ~(PAGE_SIZE - 1)) != (va & ~(PAGE_SIZE - 1))) {
-        check(va, PAGE_SIZE - (va & (PAGE_SIZE - 1)), write, ip);   /* split at the page edge */
-        check(last & ~(PAGE_SIZE - 1), (last & (PAGE_SIZE - 1)) + 1, write, ip);
+        uint64_t first = PAGE_SIZE - (va & (PAGE_SIZE - 1));
+        check(va, first, write, ip);                                /* split at the page edge */
+        check(va + first, size - first, write, ip);
         return;
     }
     for (uint64_t a = va; a <= last; a = (a | 7) + 1) {

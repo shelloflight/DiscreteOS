@@ -14,9 +14,9 @@ measured**. Where standards cost nothing, D-OS uses them: ELF, UEFI, ACPI, GPT, 
 | Component | Role | State |
 |---|---|---|
 | **D-KRNL** | the kernel | working, hardened, extensively tested |
-| **D-CMPL** | compatibility layer for Windows and Linux programs | console programs run |
-| **D-AWMI** | compositor, window manager, UI toolkit & core apps | desktop, lock screen, `.dapp` apps (Terminal, Files, Text Editor, Settings, System Monitor, Installer, First-Boot Setup), native AMD display |
-| **D-PACK** | signed packages and updates | planned |
+| **D-CMPL** | compatibility layer for Windows and Linux programs | static, dynamic, GUI & 3D programs run |
+| **D-AWMI** | compositor, window manager, UI toolkit & core apps | desktop, Vulkan 1.3 compositing, lock screen, 7 `.dapp` apps (Terminal, Files, Text Editor, Browser, Settings, System Monitor, Install D-OS), native AMD display |
+| **D-PACK** | signed packages and updates | `.dapp` app bundles working; `.dpk` updates planned |
 
 ## Where it stands
 
@@ -27,44 +27,55 @@ the text console when there is no display.
 - Own BIOS and UEFI loaders with verified boot (Ed25519) and KASLR; builds both a GPT disk image
   (`build/discrete.img`) and a hybrid ISO 9660 + El Torito CD-ROM image (`build/discrete.iso`) for
   VMs (VirtualBox, VMware, QEMU) and USB sticks
-- SMP kernel (x2APIC), W^X everywhere, SMEP/SMAP/UMIP, KPTI, retpolines and other speculation
-  mitigations chosen per CPU
+- SMP kernel (x2APIC), W^X everywhere, SMEP/SMAP/UMIP, CET shadow stacks (supervisor and user),
+  KPTI, retpolines/eIBRS/AutoIBRS and other speculation mitigations chosen per CPU, demand-paged
+  VMOs, kernel Fast-Key-Erasure ChaCha20 CSPRNG, and ACPI AML + CPPC/idle + S3 sleep/resume
 - Capability objects, quotas, ring-3 processes, IPC (channels, shared-memory rings, fast
   call/reply, zero-copy memory), a versioned ABI
 - User-space drivers: PCI/PCIe, MSI-X, Intel VT-d and AMD-Vi IOMMUs (DMA and interrupt
   remapping), virtio, AHCI (SATA disks & ATAPI CD-ROMs), NVMe, PS/2,
-  USB (xHCI): keyboards, mice, mass storage, USB 2 and USB 3 hubs
+  USB (xHCI): keyboards, mice, mass storage, USB 2 and USB 3 hubs, USB Audio
+- Audio & networking: IOMMU-confined audio drivers (`hda`, `usbaudio`, `virtio-snd`) with
+  zero-copy `audio.dsvc` mixing/auto-switching and an unforgeable `MIC LIVE` indicator; wired NIC
+  drivers (`virtio-net`, `e1000e`/`igb`/`igc`, `r8169`/RTL8125–8127), `net.dsvc` TCP/IPv4/DHCP/DNS
+  stack, strict post-quantum hybrid TLS 1.3 (`X25519MLKEM768`, 130-root public CA bundle), and an
+  in-tree SSH-2 client (`ssh`)
 - Storage & disk installer: GPT, FAT32, and DFS (copy-on-write B+tree with BLAKE3 checksums and
   snapshots); files are handles; per-app namespaces; live media is read-only by default; dual-boot
-  safe disk installer (`installer.dapp` & `install` CLI) supporting unallocated GPT free space,
-  whole-disk installs on blank drives, and explicitly confirmed wipe/repartition + partition deletion,
-  plus skippable first-boot setup (`oobe.dapp`) and persistent multi-user `/home` isolation
+  safe disk installer & first-boot setup (`oobe.dapp` & `install` CLI) supporting unallocated GPT
+  free space, whole-disk installs on blank drives, and explicitly confirmed wipe/repartition +
+  partition deletion, plus persistent multi-user `/home` isolation
 - A service manager: each service gets exactly the capabilities its signed manifest lists, and is
   restarted with backoff when it fails; core services for a structured system log, wall-clock time
   and keyboard input
-- A terminal and a shell whose commands pass typed records (`list | where size > 1M | sort
-  modified`); each tool gets only the paths typed, with the rights its manifest declares
+- A terminal (full VT100/xterm screen emulator) and a shell whose commands pass typed records
+  (`list | where size > 1M | sort modified`); each tool gets only the paths typed, with the rights
+  its manifest declares
 - A desktop (D-AWMI), identity model, `.dapp` app ecosystem and modern GPU stack: IOMMU-confined
-  GPU drivers (`virtio-gpu`, native AMD RDNA / DCN 4.0.1 & 3.x tear-free vsync flipping with
-  hardware cursor, VRR/HDR10 and high-refresh mode switching, Intel Xe, NVIDIA Open-GSP),
-  damage-tracked compositing, non-root user identities with TPM 2.0-sealed credentials and an
-  unforgeable compositor lock/login screen (idle and S3 sleep lock), signed `.dapp` app bundles
-  with revocable per-identity permissions and compositor permission prompts, core native apps
-  (Terminal, Files, Text Editor, Settings, System Monitor), floating and snapped windows with
-  verified title bars, a floating dock with pinned apps and unforgeable indicators, a
-  type-to-search launcher, anti-aliased Inter and Iosevka text, a declarative toolkit, Dark Slate
-  and High Contrast themes, and per-output scaling up to 200 %
+  GPU drivers (`virtio-gpu`, native AMD RDNA 2/3/4 Display Core `amdgpu` with tear-free vsync
+  flipping, hardware cursor, VRR/HDR10, high-refresh mode switching, and S3 resume; UEFI GOP
+  baseline for Intel/NVIDIA/other cards), `dosvk` user-space Vulkan 1.3 runtime powering
+  GPU-composited D-AWMI with automatic CPU/GOP fallback, non-root user identities with TPM
+  2.0-sealed credentials and an unforgeable compositor lock/login screen (idle and S3 sleep lock),
+  signed `.dapp` app bundles with revocable per-identity permissions and compositor permission
+  prompts, 7 core native apps (Terminal, Files, Text Editor, Browser with `dosweb` DOM/CSS/layout +
+  strict-W^X `vendor/dosjs` JS engine, Settings, System Monitor, Install D-OS), floating and
+  snapped windows with verified title bars, a floating dock with pinned apps and unforgeable
+  indicators, a type-to-search launcher, anti-aliased Inter and Iosevka text, a declarative
+  toolkit, Dark Slate and High Contrast themes, and per-output scaling up to 200 %
 - Measured boot with TPM 2.0, code signing for programs and `.dapp` bundles, remote attestation
-- Windows console programs built with MSVC's static C runtime (threads, TLS, SEH, C++
-  exceptions, files) and static Linux programs (threads, `mmap`, files, signals, `futex`) run
-  unchanged, started from the shell with `run` and given only the current directory
-- Over 120 automated test cases: protections firing, fuzzers, sanitizers, static analysis,
+- Windows programs (static `/MT`, dynamic `/MD` + PE DLLs, threads, TLS, SEH, C++ exceptions,
+  files, Win32 `user32`/`gdi32`, `vulkan-1`/`opengl32`/`d3d11`/`dxgi`) and Linux programs (static
+  and `PT_INTERP` dynamic ELF64, threads, `mmap`, files, signals, `futex`, synthetic `/proc` &
+  `/dev`, Wayland GUI, `/dev/dri/renderD128`) run unchanged, started from the shell (`run
+  [--prefix <dir>]`), **Files**, **Browser**, or pinned into the launcher (`apps keep`)
+- 124 automated test cases: protections firing, fuzzers, sanitizers, static analysis,
   multi-core stress, reproducible builds
 
 ## Quick start
 
 Windows x64 or Linux x64 with LLVM (Clang + LLD), NASM, Rust (rustup), and QEMU (plus Visual
-Studio C++ tools and the Windows SDK on Windows for the W2 CRT compatibility test;
+Studio C++ tools and the Windows SDK on Windows for the W2/W3/W4 MSVC compatibility tests;
 [full setup](docs/building.md)):
 
 ```powershell
@@ -79,8 +90,8 @@ Studio C++ tools and the Windows SDK on Windows for the W2 CRT compatibility tes
 ./dbuild.sh test      # run the full test suite
 ```
 
-To try it on real hardware, see [docs/hardware.md](docs/hardware.md). D-OS never writes your
-disks.
+To try it on real hardware, see [docs/hardware.md](docs/hardware.md). Live boots never write your
+disks unless you explicitly run the installer.
 
 ## Documentation
 

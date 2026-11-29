@@ -1,6 +1,7 @@
 # D-OS core native GUI applications (packaged as signed `.dapp` bundles):
-# File Manager (`files.dapp`), Text Editor (`editor.dapp`), Settings (`settings.dapp`),
-# and System Monitor (`sysmon.dapp`). Terminal (`terminal.dapp`) is built from `user/awmi`.
+# File Manager (`files.dapp`), Text Editor (`editor.dapp`), Browser (`browse.dapp`),
+# Settings (`settings.dapp`), System Monitor (`sysmon.dapp`), and Install D-OS (`oobe.dapp`).
+# Terminal (`terminal.dapp`) is built from `user/awmi`.
 [package]
 name = "apps"
 version = "0.1.0"

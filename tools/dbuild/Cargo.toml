@@ -1,6 +1,6 @@
 # `dbuild`: cross-platform (Windows & Linux) host build, test, image, and contributor CLI for D-OS.
-# Zero external crates: uses only std and the in-tree `dosfs`, `doscrypt`, `dosnet` and `dosfont`
-# libraries.
+# Zero external crates: uses only std and the in-tree `dosfs`, `doscrypt`, `dosnet`, `dosfont`,
+# and `dosapp` libraries.
 [package]
 name = "dbuild"
 version = "0.1.0"

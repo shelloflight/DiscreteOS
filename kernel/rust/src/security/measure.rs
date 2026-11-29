@@ -1,7 +1,7 @@
 //! Measured boot: the kernel's measurement log and its software PCRs (SHA-256 bank, the TPM's
 //! extend rule: PCR' = SHA-256(PCR || digest)). Every event also goes to the TPM when there is one;
 //! events recorded before the TPM was found are replayed into it, except those the loader already
-//! put there (UEFI TCG2). The log is what a verifier replays to check a TPM quote (section 6,
+//! put there (UEFI TCG2). The log is what a verifier replays to check a TPM quote (remote
 //! attestation): with a TPM, the hardware PCRs must equal the software ones.
 //!
 //! PCR map (docs/signing.md): 8 kernel (its signed .dsig header), 10 code the kernel verified or

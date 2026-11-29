@@ -1,4 +1,4 @@
-//! D-OS core native GUI applications (`files`, `editor`, `settings`, `sysmon`, `oobe`).
+//! D-OS core native GUI applications (`files`, `editor`, `browse`, `settings`, `sysmon`, `oobe`).
 
 #![no_std]
 

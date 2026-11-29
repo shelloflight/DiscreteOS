@@ -29,7 +29,7 @@ made with `dbuild font-subset <in.ttf> <out.ttf>`. The licences (SIL OFL 1.1 for
 the icon sets' own licences) are next to the files, in `OFL-Inter.txt`, `OFL-Iosevka.txt` and
 `NOTICE-NerdFonts-icons.txt`.
 
-The compositor reads the faces once from the signed system volume (`namespace = ["/sys=sys:r"]`).
+The compositor reads the faces once from the signed system volume (`sys:/fonts/`).
 It packs them into one VMO (`DFNT` header, then the faces) and gives window programs a read-only
 duplicate (`OP_FONTS`). A program parses the pack in place and never copies or writes it. Without
 fonts, the compositor falls back to its built-in 8x16 bitmap font.
@@ -44,7 +44,8 @@ fonts, the compositor falls back to its built-in 8x16 bitmap font.
   method FreeType's smooth renderer uses. A light gamma curve is applied for dark backgrounds.
   Glyphs are positioned at quarter-pixel steps. Below 28 px the x-height snaps to whole pixels
   (vertical-only hinting), which keeps small text sharp without a bytecode interpreter.
-- **Cache:** 4096 glyph bitmaps, at most 3 MiB, least-recently-used.
+- **Cache:** 4096-slot open-addressing glyph hash table (flushed when 75% full or when bitmap
+  storage exceeds 3 MiB).
 - **Layout:** advances plus kerning, measuring, caret positions, hit testing, word wrap, and an
   ellipsis when text is cut. Characters missing from a face fall back to the other face
   (Inter ↔ Iosevka).
@@ -68,9 +69,10 @@ column([
 ```
 
 - **Widgets:** column, row, panel, scroll, spacer, divider, text (caption, heading, label, mono;
-  tones; wrapping), button (primary, secondary, danger), checkbox, toggle, slider, text input
-  (including `.secret()` masked input for passphrases), multiline monospace `textarea` (line
-  numbers, cursor navigation, scrolling), list item (single-click `on_select` plus 450 ms
+  tones; wrapping), `rich_text` (inline word-wrapped clickable links and CSS colors), `image`
+  (zero-copy `Arc` pixel buffers), button (primary, secondary, danger), checkbox, toggle, slider,
+  text input (including `.secret()` masked input for passphrases), multiline monospace `textarea`
+  (line numbers, cursor navigation, scrolling), list item (single-click `on_select` plus 450 ms
   double-click / Enter `on_activate`), progress bar. Sizes are `Auto`, `Px` or `Fill`.
 - **Shapes:** rounded rectangles, borders, focus rings and circles are anti-aliased by exact
   coverage: the signed distance from each pixel centre to the edge, in 1/256 px, integer only.

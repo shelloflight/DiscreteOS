@@ -50,9 +50,9 @@ Every `.dapp` declares its permissions explicitly in three lists inside `manifes
 kind = "app"
 name = "editor"
 title = "Text Editor"
-version = "0.1.0"
+version = "1.0.0"
 binary = "editor.dx"
-pinned = true
+pinned = false
 
 [permissions]
 required = ["window", "files:read"]
@@ -60,25 +60,25 @@ optional = []
 prompt = ["files:write"]
 
 [quota]
-memory = "64M"
-handles = 256
-threads = 16
+memory = "32M"
+handles = 128
+threads = 4
 ```
 
 | Permission | Capability / Handles granted | Identity cap required |
 |---|---|---|
 | `window` | `awmi.window` (identified by verified app name) | *(always allowed)* |
-| `files:read` | Per-identity `/home` (and `/data` for Operator), read-only | `FILES_READ` |
-| `files:write` | Per-identity `/home` (and `/data` for Operator), read-write | `FILES_WRITE` |
+| `files:read` | Per-identity `/home` (and `/data` for Operator), plus read-only `/sys` & `/system`, read-only | `FILES_READ` |
+| `files:write` | Per-identity `/home` (and `/data` for Operator) read-write, plus read-only `/sys` & `/system` | `FILES_WRITE` |
 | `terminal` | `terminal.view` (shared with system terminal session) | *(always allowed)* |
-| `display:query` | `gpu.query`, `awmi.query` | `DISPLAY_QUERY` |
+| `display:query` | `gpu.query` | `DISPLAY_QUERY` |
 | `display:admin` | `awmi.admin` | `DISPLAY_ADMIN` |
 | `audio:control` | `audio.control` | `AUDIO_CONTROL` |
 | `audio:playback` | `audio.playback` | `AUDIO_PLAYBACK` |
-| `net:status` | `net.status` | `NET_STATUS` (`NET_CLIENT`) |
+| `net:status` | `net.status` | *(always allowed)* |
 | `net:control` | `net.control` | `NET_CONTROL` |
-| `net:client` | `net.client` (outbound TCP/DNS connections) | `NET_CLIENT` |
-| `gpu:render` | `gpu.render` (isolated GEM BOs, GPU-VM, Vulkan queues) | `DISPLAY_QUERY` |
+| `net:client` | `net.client`, `clock.time` (outbound TCP/DNS + TLS validity clock) | `NET_CLIENT` |
+| `gpu:render` | `gpu.render` (isolated GEM BOs, GPU-VM, Vulkan queues) | *(always allowed)* |
 | `system:query` | `log.read`, `clock.time`, read-only `manager` (`MGR_LIST`/`MGR_OBJECTS`) | `SYSTEM_QUERY` |
 | `identity:query` | `identity.query` | *(always allowed)* |
 | `identity:admin` | `identity.admin` | `IDENTITY_ADMIN` |
@@ -115,7 +115,7 @@ D-AWMI code and registered with the compositor launcher and dock via `awmi.launc
 |---|---|---|---|
 | `terminal.dapp` | **Terminal** | pinned, autostart | Graphical terminal (`console.dx`) attached to `terminal.view`; shares session history and scrollback with the text console. |
 | `files.dapp` | **Files** | pinned | File Manager (`files.dx`): browse `/home` (and `/data` for Operator) with double-click / Enter directory navigation, parent navigation, folder summary & scrollable file preview inspector, create folder/file, delete (requires `files:write`), live namespace indicator, and direct double-click **Run App** / **Keep in Launcher** support for Windows (`MZ`) and Linux (`\x7FELF`) executables via D-CMPL (`OP_RUN_FOREIGN` / `OP_KEEP_FOREIGN`). |
-| `editor.dapp` | **Text Editor** | pinned | Multiline monospace text editor (`editor.dx`, `dosui::textarea`): open/edit files in `/home`, save with `Ctrl+S` (prompts for `files:write` via compositor prompt; runs read-only if denied), unsaved indicator. |
+| `editor.dapp` | **Text Editor** | launcher | Multiline monospace text editor (`editor.dx`, `dosui::textarea`): open/edit files in `/home`, save with `Ctrl+S` (prompts for `files:write` via compositor prompt; runs read-only if denied), unsaved indicator. |
 | `browse.dapp` | **Browser** | pinned | Native zero-`vmex` HTTPS/HTTP web browser and streaming file downloader (`browse.dx`, `dosweb` DOM/CSS/2D layout engine + sandboxed strict-W^X `vendor/dosjs` ES6+ JavaScript engine): uses a persistent HTTP/1.1 Keep-Alive + TLS 1.3 connection pool (ChaCha20-Poly1305 preferred, post-quantum `X25519MLKEM768`, shared `/sys/certs/roots.der`, 0 ms socket liveness probe and instant fresh-connection failover on stale pooled sockets, 1.8 s sub-resource budget), clean minimal 2-row tab + address-bar chrome over `dosawmi::Canvas` + `dosfont`, multi-tab browsing, search engine switcher (DuckDuckGo / Brave / Wikipedia), centered proportional page & table layout, session cookies, external + inline CSS, interactive JS DOM/events/timers/`fetch()`, inline PNG/JPEG/BMP/GIF images, GET/POST forms, and streaming downloads to `/home/Downloads` (fallback `/data/Downloads`) with SHA-256 verification and one-click **Run** / **Keep as App**. |
 | `settings.dapp` | **Settings** | pinned | 6-tab system settings (`settings.dx`): **Display** (output selector, mode/Hz switching, VRR, HDR10, per-output scale via `awmi.admin` `OP_SET_DISPLAY`), **Appearance** (Dark Slate / High Contrast theme, 100–200% text scale, reduce motion), **Audio** (output selection, volume, mute/unmute, microphone gate; persisted in `/home/.dos/audio.toml`), **Network** (link/IP/DNS status, DHCP/static IPv4 & DNS editing; persisted in `/home/.dos/network.toml`), **Identity & Lock** (active identity, lock now, enroll passphrase, create non-root identity, idle timeout & lock-on-sleep/boot policy; persisted in `/home/.dos/identities.toml`), **Apps & Permissions** (list bundles, pin/unpin on taskbar, live grant/revoke permission toggles). |
 | `sysmon.dapp` | **System Monitor** | launcher | 4-tab live monitor (`sysmon.dx`): **Overview** (system summary & memory/handle/thread totals), **Services** (live service table + read-only kernel handle inspector via `MGR_OBJECTS`), **Apps** (installed `.dapp` bundles, verified status, running counts, granted permissions), **System Log** (live `log.read` viewer with level filter). |
@@ -138,6 +138,7 @@ appmgr = ["admin"]   # launch/stop apps, grant/revoke permissions, verify bundle
 | `OP_INSTALL_CHECK` (1204) | admin | verify a `.dapp` file path (outer `KIND_APP` + TOC hashes + manifest + inner `KIND_PROGRAM`) |
 | `OP_PERMS` (1205) | query, admin | fetch current permission bitmasks for one app |
 | `OP_RUNNING` (1206) | query, admin | count running instances of an app |
+| `OP_SET_PIN` (1207) | admin | pin or unpin an app on the floating taskbar dock |
 | `OP_KEEP_FOREIGN` (1208) | admin | validate a Windows (`MZ`) or Linux (`\x7FELF`) binary, record its SHA-256 hash and generated `.dman` permissions in `/home/.dos/kept.toml` (fallback `/data/apps/kept.toml`), and register it in `awmi.launcher`; launched via `init` `MGR_SPAWN_FOREIGN` (316) so `appmgr.dsvc` never holds `vmex` |
 | `OP_RUN_FOREIGN` (1209) | admin | validate and directly launch a Windows (`MZ`) or Linux (`\x7FELF`) binary from **Files** or **Browser** via `init` `MGR_SPAWN_FOREIGN` (316) without granting `vmex` to the caller or `appmgr.dsvc` |
 

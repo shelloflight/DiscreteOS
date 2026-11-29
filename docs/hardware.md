@@ -1,25 +1,31 @@
 # Booting D-OS on a real PC
 
-D-OS boots to its kernel and services, then a shell (`log` there shows the whole boot log). This page
-explains how to try it on your own machine safely and what to report.
+D-OS boots to its kernel and services, then straight to the **D-AWMI desktop** (with a terminal
+window and, on live media, the unified Installer & First-Boot Setup wizard), or to the text console
+when there is no display or `desktop = off` is set in `esp:/DOS/BOOT.CFG` (`log` in the shell shows
+the whole boot log). This page explains how to try it on your own machine safely and what to report.
 
-## Safety: D-OS never writes your disks
+## Safety: live boots never write your disks by default
 
-A normal boot is read-only for every disk, enforced in three independent places:
+A normal live boot is read-only for every disk, enforced in three independent places:
 
-1. **Block drivers** refuse every write and flush before it reaches the controller.
-2. **The device manager** starts drivers writable only in test modes, and logs
+1. **Block drivers** refuse every write and flush before it reaches the controller (AHCI ATAPI
+   CD-ROM drives are permanently read-only).
+2. **The device manager** starts block drivers read-only on normal boots and logs
    `devmgr: disks are read-only`.
 3. **The storage service** mounts every volume read-only and hands out read rights only.
 
-D-OS mounts FAT32 and DFS partitions it finds (including a Windows EFI partition) but only reads
-them. The `readonly`, `boot` and `uefi` tests check that every disk image is byte-identical after a
-boot. Nothing is saved anywhere, so reports are photos of the screen.
+D-OS mounts FAT32 and DFS partitions it finds (including a Windows EFI partition) read-only. The
+`readonly`, `boot` and `uefi` tests check that every disk image is byte-identical after a boot.
+Disk writes only occur if you explicitly run the disk installer (`oobe.dapp` / `install` CLI,
+capability-gated via `storaged.admin`) or boot an already-installed disk (`BOOT.CFG installed =
+true`, which unlocks only `/home` read-write while keeping `sys` immutable read-only;
+[storage.md](storage.md)).
 
-## 1. Make a USB stick
+## 1. Make a USB stick or ISO
 
 ```powershell
-.\dbuild.ps1          # build/discrete.img (BIOS + UEFI; ./dbuild.sh on Linux)
+.\dbuild.ps1          # build/discrete.img + build/discrete.iso (BIOS + UEFI; ./dbuild.sh on Linux)
 ```
 
 > **Writing the image erases the whole USB stick.** Double-check you picked the stick, not an
@@ -54,30 +60,37 @@ Management and create a new one.
 
 Large screens get doubled glyphs. If the log scrolls too fast, film it.
 
-## 4. Not supported yet
+## 4. Hardware support and limits
 
-- **USB** (xHCI, any port, behind USB 2 and USB 3 hubs): keyboards (boot protocol, US layout, key
-  repeat, Caps Lock LED; up to four at once, as receivers and lighting controllers often offer a
-  keyboard interface too), mice (up to two; their input reaches the device manager's input
-  endpoint, nothing uses it yet), USB sticks and disks (bulk-only mass storage, 512-byte
-  sectors, read-only like every disk), and USB Audio Class 1.0/2.0 devices via xHCI isochronous
-  transfers (`usbaudio.ddrv`). The driver prints one line per device it finds
-  (xhci 10:00.0: port 8.2: mouse ready on port 8.2 ...), with the controller's PCI address and the
-  port path through any hubs. A device that keeps disconnecting and reconnecting on its own is
-  left alone after three tries, until it is unplugged. Not supported: tablets and other absolute
-  pointers, USB video, UAS-only disks, 4K-sector disks.
-- **Audio** ([audio.md](audio.md)): Intel HD Audio (`hda.ddrv`, dynamic codec/widget/pin graph
-  discovery, jack sense, HDMI/DP ELD), USB Audio (`usbaudio.ddrv`), and VirtIO Sound
-  (`virtio-snd.ddrv`), routed through `audio.dsvc` with automatic output switching and the shell's
-  `audio` command.
+- **USB** (xHCI, any port, behind USB 2 and USB 3 hubs): keyboards (boot protocol, switchable
+  US/UK/DE/FR/ES layouts, key repeat, Caps Lock LED; up to four at once, as receivers and lighting
+  controllers often offer a keyboard interface too), mice (up to two, driving the D-AWMI desktop
+  cursor), USB sticks and disks (bulk-only mass storage, 512-byte sectors), and USB Audio Class
+  1.0/2.0 devices via xHCI isochronous transfers (`usbaudio.ddrv`). The driver prints one line per
+  device it finds (`xhci 10:00.0: port 8.2: mouse ready on port 8.2 ...`), with the controller's PCI
+  address and the port path through any hubs. A device that keeps disconnecting and reconnecting on
+  its own is left alone after three tries, until it is unplugged.
 - **Several keyboards**: the first keyboard that types is in use. A keyboard plugged in while
   another is in use is held: nothing it types arrives until it is accepted with
   **Ctrl+Alt+Insert** on a keyboard already in use (so a USB device posing as a keyboard cannot
   type commands on its own).
-- **Network, GPU acceleration.**
+- **Audio** ([audio.md](audio.md)): Intel HD Audio (`hda.ddrv`, dynamic codec/widget/pin graph
+  discovery, jack sense, HDMI/DP ELD), USB Audio (`usbaudio.ddrv`), and VirtIO Sound
+  (`virtio-snd.ddrv`), routed through `audio.dsvc` with automatic output switching and the shell's
+  `audio` command.
+- **Networking** ([networking.md](networking.md)): wired Ethernet via Realtek (`r8169.ddrv`,
+  RTL8168/8125/8126/8127 1/2.5/5GbE), Intel (`e1000e.ddrv`, `e1000e`/`igb`/`igc` I210/I217–I226),
+  and VirtIO (`virtio-net.ddrv`), with DHCPv4/static IPv4, DNS, ICMP, TCP, strict TLS 1.3
+  (`X25519MLKEM768`), and SSH-2.
+- **Display & GPU** ([graphics.md](graphics.md)): UEFI GOP baseline, `virtio-gpu.ddrv`, native
+  AMD RDNA 2/3/4 Display Core KMS (`amdgpu.ddrv`, high refresh, VRR, HDR10, hardware cursor, S3
+  resume), and user-space Vulkan 1.3 (`dosvk`).
+- **Not supported yet:** Wi-Fi, Bluetooth, native Intel Xe / NVIDIA Open-GSP display & 3D drivers
+  (these cards currently use the UEFI GOP framebuffer), USB absolute pointers/tablets, USB video,
+  UAS-only disks, and 4K-sector USB disks.
 - The kernel debugger needs a serial port.
 
-Switch off with the power button; nothing needs saving.
+Switch off from the launcher power menu, `power off` in the shell, or the power button.
 
 ## 5. If something goes wrong
 

@@ -30,21 +30,22 @@ throttling, TOML store codec, wire codecs), `user/identity/` (`identity.dsvc`),
 Credential secrets never sit in plaintext on disk or in another service's memory:
 
 1. **Key derivation:** PBKDF2-HMAC-SHA256 (16,000 iterations, 16-byte random salt from
-   `sys::get_random`) derives a 32-byte passphrase auth digest (and an independent 32-byte key for
-   software fallback).
+   `sys::get_random`) derives a 32-byte seal key used as the TPM `userAuth` value (or as the
+   ChaCha20-Poly1305 key on the software fallback path).
 2. **TPM 2.0 path (`SEAL_TPM2`):** `identity.dsvc` is the only service holding `grants.tpm-seal = true`
    (`DOS_TAG_TPM_SEAL`, ABI v16). On enrollment, the kernel creates a TPM 2.0 keyed-hash sealed
    data object (`TPM2_Create`) under the owner-hierarchy ECC P-256 Storage Root Key (SRK,
    `0x81000001`, created on demand if absent) bound to the passphrase auth value (`TPM_SEAL`,
    syscall 75). On authentication, `TPM_UNSEAL` (syscall 76) loads the blob under the SRK and
-   unseals it inside the TPM; the kernel validates that the returned secret matches the stored
-   commitment in constant time.
+   unseals it inside the TPM; `identity.dsvc` validates that the returned secret matches the stored
+   HMAC commitment in constant time.
 3. **Software fallback (`SEAL_SOFTWARE`):** When no TPM 2.0 is present (`ERR_NOT_SUPPORTED`),
    `identity.dsvc` seals the 32-byte secret with ChaCha20-Poly1305 keyed from the passphrase-derived
-   seal key and bound with AAD containing the identity name and role.
+   seal key and bound with AAD containing the domain prefix, identity ID, and identity name.
 4. **Brute-force protection & memory hygiene:** Consecutive authentication failures trigger
-   exponential backoff (1 s, 2 s, 4 s, ... capped at 60 s) tracked per identity. Passphrase and
-   intermediate key buffers are wiped (`wipe_bytes`) immediately after verification.
+   stepped backoff (0 s for the first 3 failures, then 2 s, 5 s, 15 s, capped at 30 s) tracked per
+   identity. Passphrase and intermediate key buffers are wiped (`wipe_bytes`) immediately after
+   verification.
 
 ## Unforgeable compositor lock & login screen
 
@@ -54,21 +55,22 @@ directly, cannot suppress window decorations (`FLAG_DECORATED` is enforced by th
 
 - **Input isolation & chrome:** When locked, the compositor draws a minimal top bar (`D-OS`,
   colour-coded `TPM 2.0` state badge — green when hardware-sealed, amber when TPM is present but
-  unsealed, red when absent — and UTC clock), discards every application key and pointer event,
+  unsealed, red when absent — and local clock), discards every application key and pointer event,
   suppresses window rendering beneath an opaque backdrop, disables `Super+Esc` / `Ctrl+Alt+Esc`
   escape to the text console, and handles all typing inside its own `LockScreen` state machine.
 - **Triggers:**
   - **Manual lock:** `Super+L`, launcher *"Lock screen"*, shell `gui lock`, or `OP_LOCK` (`awmi.admin`).
-  - **Idle timeout:** Configurable per-system policy (`idle_timeout_secs`, default 15 min, `0` = off)
-    pushed via `OP_SET_LOCK_POLICY` and tracked in `awmi.dsvc`.
+  - **Idle timeout:** Configurable per-system policy (`idle_timeout_secs`, default 5 min / 300 s,
+    `0` = off) pushed via `OP_SET_LOCK_POLICY` and tracked in `awmi.dsvc`.
   - **Sleep lock:** Before ACPI S3 suspend (`power sleep`), `init` sends `svc::SUSPEND` to `awmi`
-    first; when `lock_on_sleep` is enabled (default `true`), the compositor locks the session and
-    renders the lock frame before `devmgr` quiesces drivers.
+    before quiescing drivers; when `lock_on_sleep` is enabled (default `true`), the compositor locks
+    the session and renders the lock frame before `devmgr` quiesces drivers.
   - **Boot login:** Engaged automatically when an enrolled credential exists or `lock = on` is set
     in `esp:/DOS/BOOT.CFG`.
-- **Identity switching:** The lock/login screen lets the user cycle identities (`Tab`) and sign in
-  directly; on unlock, `awmi` updates the active identity and `appmgr` applies the newly active
-  identity's namespace and permissions to launched apps.
+- **Identity switching:** In login mode (`LockMode::Login`), the screen lets the user cycle
+  identities (`Tab`, `Up`/`Down`, or selector pills) and sign in directly; on unlock, `awmi`
+  updates the active identity and `appmgr` applies the newly active identity's namespace and
+  permissions to launched apps.
 
 ## Capability model (`grants.identity`)
 
@@ -87,9 +89,10 @@ identity = ["session"]  # OP_AUTHENTICATE (awmi.dsvc ONLY)
 | `OP_AUTHENTICATE` (1103) | session | verify passphrase (TPM unseal or software AEAD), enforce backoff, wipe buffer |
 | `OP_ENROLL` (1104) | admin | enroll or rotate passphrase (TPM SRK seal or software fallback) |
 | `OP_CREATE` (1105) | admin | create a new Standard or Operator identity (refuses `root` and reserved names) |
-| `OP_SET_POLICY` (1106) | admin | update idle timeout and sleep-lock policy |
-| `OP_SWITCH` (1107) | admin | switch active identity (refused if target has an enrolled passphrase unless authenticated) |
-| `OP_TEST_STATUS` (1108) | query, admin | test-mode counters (auth successes, failures, lock/unlock events) |
+| `OP_SET_POLICY` (1106) | admin | update idle timeout, `lock_on_sleep`, and `lock_at_boot` policy |
+| `OP_SWITCH` (1107) | admin | switch active identity (payload `<name>\0<passphrase>`; verifies enrolled passphrase) |
+| `OP_TEST_STATUS` (1108) | query, admin | status counters (`tpm_available`, `tpm_seal_ops`, `tpm_unseal_ops`, `auth_failures`) |
+| `OP_EXPORT_STORE` (1109) | admin | export serialized `identities.toml` store for `oobe.dapp` / `OP_COMMIT_OOBE` |
 
 ## Trade-offs
 

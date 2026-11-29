@@ -38,9 +38,13 @@ audio = ["playback", "control"]  # playback + device routing, volume, and mic po
   channel is refused with `ERR_ACCESS_DENIED`.
 - **Visible active microphone indicator:** whenever any capture stream is active, `audio.dsvc`
   signals `terminal.indicator` (`term::INDICATOR`), displaying a red `[MIC LIVE]` badge in the
-  top-right corner of the screen and logging `terminal: indicator: MIC LIVE`. Closing the stream,
-  revoking microphone access (`audio mic off`), or disconnecting the client immediately clears the
-  badge.
+  top-right corner of the text console and logging `terminal: indicator: MIC LIVE`; in graphical
+  sessions, D-AWMI polls `audio.control` (`OP_STATUS`) to show a green `MIC LIVE` indicator in the
+  dock. Closing the stream, revoking microphone access (`audio mic off`), or disconnecting the
+  client immediately clears the badge.
+
+Volume, mute state, and manual output selection are persisted on installed disks in
+`/home/.dos/audio.toml`.
 
 ## Automatic output switching
 

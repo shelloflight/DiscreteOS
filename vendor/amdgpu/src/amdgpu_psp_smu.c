@@ -6,27 +6,15 @@
 static bool psp_c2pmsg_off(const struct amdgpu_device *adev, u32 msg_idx, u64 *out_byte) {
     u32 dword_off = 0;
     u8 seg = 0;
-    if (adev->family == AMDGPU_FAMILY_RDNA4) {
-        /* MP0 v14.0.x (BASE_IDX 0) */
-        if (msg_idx == 35u) dword_off = 0x0063u;
-        else if (msg_idx == 36u) dword_off = 0x0064u;
-        else if (msg_idx == 64u) dword_off = 0x0080u;
-        else if (msg_idx == 69u) dword_off = 0x0085u;
-        else if (msg_idx == 70u) dword_off = 0x0086u;
-        else if (msg_idx == 71u) dword_off = 0x0087u;
-        else if (msg_idx == 81u) dword_off = 0x0091u;
-        else return false;
-    } else {
-        /* MP0 v11 / v13 (BASE_IDX 0) */
-        if (msg_idx == 35u) dword_off = 0x0063u;
-        else if (msg_idx == 36u) dword_off = 0x0064u;
-        else if (msg_idx == 64u) dword_off = 0x0080u;
-        else if (msg_idx == 69u) dword_off = 0x0085u;
-        else if (msg_idx == 70u) dword_off = 0x0086u;
-        else if (msg_idx == 71u) dword_off = 0x0087u;
-        else if (msg_idx == 81u) dword_off = 0x0091u;
-        else return false;
-    }
+    /* MP0 v11 / v13 / v14.0.x (BASE_IDX 0) */
+    if (msg_idx == 35u) dword_off = 0x0063u;
+    else if (msg_idx == 36u) dword_off = 0x0064u;
+    else if (msg_idx == 64u) dword_off = 0x0080u;
+    else if (msg_idx == 69u) dword_off = 0x0085u;
+    else if (msg_idx == 70u) dword_off = 0x0086u;
+    else if (msg_idx == 71u) dword_off = 0x0087u;
+    else if (msg_idx == 81u) dword_off = 0x0091u;
+    else return false;
     return amdgpu_discovery_reg_offset(&adev->discovery, AMDGPU_HWID_MP0, 0, seg, dword_off, out_byte);
 }
 
@@ -388,16 +376,14 @@ int amdgpu_smu_resume(struct amdgpu_device *adev) {
     if (!adev) {
         return -EINVAL;
     }
+    u32 dispclk = adev->smu.min_dispclk_mhz;
+    u32 dppclk = adev->smu.min_dppclk_mhz;
+    u32 dcfclk = adev->smu.min_dcfclk_mhz;
+    u32 dtbclk = adev->smu.min_dtbclk_mhz;
+    u32 uclk = adev->smu.min_uclk_mhz;
     int rc = amdgpu_smu_init(adev);
-    if (rc == 0 && adev->smu.min_dispclk_mhz > 0) {
-        (void)amdgpu_smu_set_display_clocks(
-            adev,
-            adev->smu.min_dispclk_mhz,
-            adev->smu.min_dppclk_mhz,
-            adev->smu.min_dcfclk_mhz,
-            adev->smu.min_dtbclk_mhz,
-            adev->smu.min_uclk_mhz
-        );
+    if (rc == 0 && dispclk > 0) {
+        (void)amdgpu_smu_set_display_clocks(adev, dispclk, dppclk, dcfclk, dtbclk, uclk);
     }
     return rc;
 }

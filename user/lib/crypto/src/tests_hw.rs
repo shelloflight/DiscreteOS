@@ -1,5 +1,5 @@
 //! Host tests for the hardware-attestation crypto: constant-time Ed25519 scalar multiplication,
-//! ECDSA P-256 (RFC 6979 vectors, edge cases, signatures from .NET when build.ps1 provides them),
+//! ECDSA P-256 (RFC 6979 vectors, edge cases, external vectors when provided),
 //! TPM 2.0 quote parsing and verification (good quotes, every kind of bad one, hostile blobs).
 
 extern crate std;
@@ -160,8 +160,7 @@ fn p256_random_sign_verify() {
     }
 }
 
-/// Signatures made by another implementation (.NET's ECDsa, written by build.ps1 crypto-host to the
-/// file named in DOSCRYPT_P256_VECTORS): `qx qy message signature expected` per line, hex.
+/// Signatures made by an external implementation (written to the path in `DOSCRYPT_P256_VECTORS`):
 #[test]
 fn p256_external_vectors() {
     let Ok(path) = std::env::var("DOSCRYPT_P256_VECTORS") else { return };

@@ -382,6 +382,13 @@ fn load_kept_apps(apps: &mut Vec<InstalledApp>) {
             continue;
         }
         let (name, title, pers, path, prefix, hex) = (cols[0], cols[1], cols[2], cols[3], cols[4], cols[5]);
+        if !matches!(pers, "win" | "linux")
+            || title.bytes().any(|b| matches!(b, b'"' | b'\\' | b'\r' | b'\n' | b'|'))
+            || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'|'))
+            || prefix.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'|'))
+        {
+            continue;
+        }
         let Some(sha256) = hex_decode_32(hex) else { continue };
         if apps.iter().any(|a| a.manifest.name == name) {
             continue;
@@ -736,7 +743,13 @@ impl AppMgr {
             }
         }
 
-        let proc = sys::spawn(libd::startup_handle(sys::TAG_PROC_SELF), prog_vmo, app_name.as_bytes(), launch_arg, &hs, &limits)?;
+        let proc = match sys::spawn(libd::startup_handle(sys::TAG_PROC_SELF), prog_vmo, app_name.as_bytes(), launch_arg, &hs, &limits) {
+            Ok(p) => p,
+            Err(e) => {
+                close_all(&hs);
+                return Err(e);
+            }
+        };
         let inst_id = self.next_inst;
         self.next_inst = self.next_inst.wrapping_add(1).max(1);
         self.port.arm(proc, sys::TERMINATED, KEY_PROC_BASE + u64::from(inst_id));
@@ -817,7 +830,18 @@ impl AppMgr {
             return Err(sys::ERR_BAD_SIGNATURE);
         };
         let digest = doscrypt::sha2::sha256(&bytes);
-        let disp_title = if title.is_empty() { name } else { title };
+        let disp_title_raw = if title.is_empty() { name } else { title };
+        if path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'|'))
+            || prefix.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'|'))
+        {
+            return Err(sys::ERR_INVALID_ARGS);
+        }
+        let disp_title: String = disp_title_raw
+            .chars()
+            .filter(|&c| !matches!(c, '"' | '\\' | '\r' | '\n' | '|'))
+            .take(40)
+            .collect();
+        let disp_title = if disp_title.is_empty() { name } else { disp_title.as_str() };
         let manifest_toml = format!(
             "kind = \"app\"\nname = \"{}\"\ntitle = \"{}\"\nversion = \"kept\"\nbinary = \"dcmpl.dx\"\ndescription = \"Kept foreign {} app\"\npinned = false\n[permissions]\nrequired = [\"window\", \"gpu:render\"]\noptional = [\"files:read\", \"files:write\", \"net:client\"]\nprompt = []\n[quota]\nmemory = \"256M\"\nhandles = 512\nthreads = 32\n",
             name, disp_title, personality
@@ -1402,7 +1426,13 @@ impl AppMgr {
                     Err(e) => (e, 0, 0, Vec::new()),
                 }
             }
-            wire::OP_LAUNCH | wire::OP_STOP | wire::OP_SET_PERM | wire::OP_INSTALL_CHECK | wire::OP_SET_PIN | wire::OP_KEEP_FOREIGN => {
+            wire::OP_LAUNCH
+            | wire::OP_STOP
+            | wire::OP_SET_PERM
+            | wire::OP_INSTALL_CHECK
+            | wire::OP_SET_PIN
+            | wire::OP_KEEP_FOREIGN
+            | wire::OP_RUN_FOREIGN => {
                 (sys::ERR_ACCESS_DENIED, 0, 0, Vec::new())
             }
             _ => (sys::ERR_NOT_SUPPORTED, 0, 0, Vec::new()),

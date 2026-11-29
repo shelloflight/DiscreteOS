@@ -1,8 +1,8 @@
 /*
  * D-CMPL W4: real MSVC /MD Win32 GUI + Vulkan 1.3 + OpenGL + Direct3D 11 test binary.
  *
- * Links against standard Windows SDK import libraries (user32.lib, gdi32.lib, opengl32.lib,
- * d3d11.lib) and dynamically loads vulkan-1.dll via LoadLibraryA/GetProcAddress, verifying:
+ * Links against standard Windows SDK import libraries (user32.lib, gdi32.lib, opengl32.lib)
+ * and dynamically loads vulkan-1.dll and d3d11.dll via LoadLibraryA/GetProcAddress, verifying:
  *   1. Win32 window class registration, window creation, WndProc dispatch, GDI FillRect/SetPixel.
  *   2. Native Vulkan 1.3 pass-through (`vulkan-1.dll`): instance, physical device properties,
  *      device, Win32 surface, swapchain, clear color command buffer, queue submit & present.

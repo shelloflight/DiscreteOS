@@ -44,11 +44,13 @@ const char *dos_status(int64_t r)
 {
     static const char *const names[] = { "OK", "NO_MEMORY", "INVALID_ARGS", "BAD_HANDLE", "WRONG_TYPE",
         "ACCESS_DENIED", "NO_RESOURCES", "OUT_OF_RANGE", "TIMED_OUT", "BAD_STATE", "NO_SPACE",
-        "BAD_ADDRESS", "NOT_SUPPORTED", "SHOULD_WAIT", "BUFFER_TOO_SMALL", "PEER_CLOSED" };
+        "BAD_ADDRESS", "NOT_SUPPORTED", "SHOULD_WAIT", "BUFFER_TOO_SMALL", "PEER_CLOSED",
+        "BAD_SIGNATURE", "NOT_SIGNED" };
     if (r > 0)
         return "OK (value)";
-    if (-r < (int64_t)(sizeof(names) / sizeof(names[0])))
-        return names[-r];
+    uint64_t idx = (uint64_t)0 - (uint64_t)r;
+    if (idx < (uint64_t)(sizeof(names) / sizeof(names[0])))
+        return names[idx];
     return "?";
 }
 
@@ -99,6 +101,8 @@ void dos_printf(const char *fmt, ...)
             continue;
         }
         p++;
+        if (!*p)
+            break;
         char pad = ' ';
         int width = 0, longs = 0;
         if (*p == '0') {
@@ -111,14 +115,17 @@ void dos_printf(const char *fmt, ...)
             longs++;
             p++;
         }
+        if (!*p)
+            break;
         switch (*p) {
         case 'd': {
             int64_t v = longs ? va_arg(ap, int64_t) : va_arg(ap, int);
+            uint64_t mag = (uint64_t)v;
             if (v < 0) {
                 put(&o, '-');
-                v = -v;
+                mag = (uint64_t)0 - mag;
             }
-            put_u(&o, (uint64_t)v, 10, width, pad);
+            put_u(&o, mag, 10, width, pad);
             break;
         }
         case 'u':

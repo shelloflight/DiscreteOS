@@ -148,7 +148,11 @@ int amdgpu_hw_ensure_vram_window(struct amdgpu_device *adev, u64 vram_base, u64 
         adev->vram_len = 0;
         adev->vram_win_base = 0;
     }
+    if (vram_base >= adev->bar_sizes[0] || len > adev->bar_sizes[0] - vram_base) {
+        return -ERANGE;
+    }
     u64 aligned_base = vram_base & ~4095ULL;
+    u64 rel = vram_base - aligned_base;
     u64 end = (vram_base + len + 4095ULL) & ~4095ULL;
     u64 map_len = end - aligned_base;
     u64 min_win = (adev->bar_sizes[0] >= (256ULL << 20)) ? (128ULL << 20) : (64ULL << 20);
@@ -156,9 +160,6 @@ int amdgpu_hw_ensure_vram_window(struct amdgpu_device *adev, u64 vram_base, u64 
         map_len = min_win;
     }
     if (aligned_base + map_len > adev->bar_sizes[0]) {
-        if (aligned_base >= adev->bar_sizes[0]) {
-            return -ERANGE;
-        }
         map_len = adev->bar_sizes[0] - aligned_base;
     }
     u32 vmo = 0;
@@ -167,6 +168,10 @@ int amdgpu_hw_ensure_vram_window(struct amdgpu_device *adev, u64 vram_base, u64 
     int rc = dosdrm_map_bar(adev->dev_handle, 0u, aligned_base, map_len, &vmo, &addr, &got_len);
     if (rc != 0) {
         return rc;
+    }
+    if (got_len < rel + len) {
+        dosdrm_unmap_bar(vmo, addr, got_len);
+        return -ERANGE;
     }
     adev->vram_vmo = vmo;
     adev->vram_addr = addr;
@@ -367,6 +372,7 @@ int amdgpu_device_suspend(struct amdgpu_device *adev) {
     amdgpu_ih_fini(adev);
     amdgpu_rings_fini(adev);
     (void)amdgpu_smu_suspend(adev);
+    amdgpu_psp_fini(adev);
     adev->suspended = true;
     return 0;
 }

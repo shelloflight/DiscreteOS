@@ -323,7 +323,6 @@ static inline uint64_t allowed_cpus(const struct thread *t)
     return m ? m : THREAD_CPU(0);                 /* affinity is validated when set; never empty */
 }
 
-/* Kick one idle CPU in `allowed` (other than this one) so it comes and steals work. */
 /* Make an idle CPU look for work. A CPU that is polling in its idle loop sees need_resched by
  * itself; only a halted one needs an IPI. Protocol (store, full barrier, load on both sides):
  *   waker: need_resched = 1; fence; if !idle_polling: IPI
@@ -338,6 +337,7 @@ static void wake_idle_cpu(uint32_t target)
         smp_send(target, IPI_RESCHED);
 }
 
+/* Kick one idle CPU in `allowed` (other than this one) so it comes and steals work. */
 static void kick_idle(uint64_t allowed)
 {
     uint64_t idle = __atomic_load_n(&idle_mask, __ATOMIC_RELAXED) & allowed & ~THREAD_CPU(percpu_cpu_id());

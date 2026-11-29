@@ -612,6 +612,8 @@ bool uspace_map(struct uspace *as, uint64_t va, const uint64_t *frames, uint64_t
         leaf |= nx_bit;
     if (flags & VMM_UC)
         leaf |= PTE_PCD | PTE_PWT;           /* device memory (MMIO BARs of user-space drivers) */
+    else if (flags & VMM_WC)
+        leaf |= cpu.pat ? PTE_PWT : PTE_PCD | PTE_PWT;   /* PAT entry 1 = WC (framebuffers, VRAM BARs) */
     if (flags & VMM_SHSTK)
         leaf |= PTE_D;                       /* read-only + dirty: a user shadow stack (CET) */
     uint64_t f = spin_lock_irqsave(&as->lock);
@@ -652,6 +654,8 @@ bool uspace_map_page(struct uspace *as, uint64_t va, uint64_t pa, uint32_t flags
         leaf |= nx_bit;
     if (flags & VMM_UC)
         leaf |= PTE_PCD | PTE_PWT;
+    else if (flags & VMM_WC)
+        leaf |= cpu.pat ? PTE_PWT : PTE_PCD | PTE_PWT;
     if (flags & VMM_SHSTK)
         leaf |= PTE_D;
     uint64_t f = spin_lock_irqsave(&as->lock);

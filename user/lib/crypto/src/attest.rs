@@ -1,5 +1,5 @@
 //! Remote attestation reports (docs/attestation.md): one format for the kernel,
-//! which builds and signs them, and for verifiers (`dosimg attest-verify`), which check them.
+//! which builds and signs them, and for verifiers (`dbuild img attest-verify`), which check them.
 //!
 //! A report answers "what is this machine running?" for a remote party, fresh for its question:
 //! - the party's 32-byte **nonce** (so an old report cannot be replayed);

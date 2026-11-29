@@ -438,7 +438,6 @@ impl ChannelObj {
         }
     }
 
-    /// Remove a call slot; its reply, if one came.
     /// Remove a call slot; its reply, if one came. `count`: a finished call (statistics).
     fn take_call(&self, txid: u32, count: bool) -> Option<Message> {
         let mut q = self.me.q.lock();

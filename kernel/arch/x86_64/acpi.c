@@ -65,7 +65,8 @@ static const struct rsdp *rsdp_scan(uint64_t start, uint64_t len)
     const uint8_t *base = vmm_map_phys(start, len, 0);    /* read-only, NX */
     for (uint64_t off = 0; off + sizeof(struct rsdp) <= len; off += 16) {
         const struct rsdp *r = (const struct rsdp *)(base + off);
-        if (rsdp_valid(r, 4096))
+        size_t max_len = (len - off < 4096) ? (size_t)(len - off) : 4096;
+        if (rsdp_valid(r, max_len))
             return r;
     }
     return NULL;

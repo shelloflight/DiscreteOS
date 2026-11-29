@@ -43,8 +43,9 @@ pub const OP_DESTROY: u32 = 904;
 /// The shipped fonts: reply with one read-only VMO handle (a font pack, `dosui::fonts`) and
 /// `a` = its size. `ERR_NOT_FOUND` when the compositor has no fonts.
 pub const OP_FONTS: u32 = 905;
-/// Name a launcher entry: `a` = entry number (0-3), `b` = flags (`APP_FLAG_PINNED`),
-/// payload = label. Shown with the program's verified identity and trust tier.
+/// Name a launcher entry: `a` = entry number (0-3 on `awmi.window`, 0-15 on `awmi.launcher`),
+/// `b` = flags (`APP_FLAG_PINNED`, `APP_FLAG_USER_PIN`), payload = label. Shown with the program's
+/// verified identity and trust tier.
 pub const OP_APP_REGISTER: u32 = 906;
 pub const APP_FLAG_PINNED: u64 = 1;
 /// Set when a pin/unpin came from an explicit user action (Settings / taskbar) rather than manifest defaults.
@@ -236,6 +237,9 @@ pub fn create(ep: Handle, w: u32, h: u32, flags: u32, title: &[u8]) -> Result<(u
 
 /// Attach `vmo` (duplicated read-only for the compositor) as window `id`'s pixels.
 pub fn attach(ep: Handle, id: u32, vmo: Handle, w: u32, h: u32, pitch: u32, format: u32) -> Result<(), i64> {
+    if ep == 0 {
+        return Err(sys::ERR_BAD_HANDLE);
+    }
     let dup = sys::handle_duplicate(vmo, sys::RIGHT_READ | sys::RIGHT_MAP | sys::RIGHT_TRANSFER)?;
     let mut p = [0u8; 8];
     p[..4].copy_from_slice(&pitch.to_le_bytes());
@@ -291,12 +295,13 @@ pub fn fonts(ep: Handle) -> Result<Mapping, i64> {
     })
 }
 
-/// Register launcher entry `app` (0-3) with `label`.
+/// Register launcher entry `app` (0-3 on `awmi.window`, 0-15 on `awmi.launcher`) with `label`.
 pub fn register_app(ep: Handle, app: u8, label: &[u8]) -> Result<(), i64> {
     register_app_pinned(ep, app, label, false)
 }
 
-/// Register launcher entry `app` (0-15) with `label`, optionally pinned in the floating dock.
+/// Register launcher entry `app` (0-3 on `awmi.window`, 0-15 on `awmi.launcher`) with `label`,
+/// optionally pinned in the floating dock.
 pub fn register_app_pinned(ep: Handle, app: u8, label: &[u8], pinned: bool) -> Result<(), i64> {
     let flags = if pinned { APP_FLAG_PINNED } else { 0 };
     simple(ep, OP_APP_REGISTER, u64::from(app), flags, &label[..label.len().min(32)]).map(|_| ())
@@ -699,7 +704,11 @@ impl Window {
             return Ok(());
         }
         let map = Mapping::new(u64::from(w) * u64::from(h) * 4)?;
-        attach(self.ep, self.id, map.vmo, w, h, w * 4, crate::gpu::FMT_XRGB8888)?;
+        if let Err(e) = attach(self.ep, self.id, map.vmo, w, h, w * 4, crate::gpu::FMT_XRGB8888) {
+            sys::vmar_unmap(crate::root_vmar(), map.addr, map.len);
+            sys::handle_close(map.vmo);
+            return Err(e);
+        }
         if let Some(old) = self.map.replace(map) {
             sys::vmar_unmap(crate::root_vmar(), old.addr, old.len);
             sys::handle_close(old.vmo);

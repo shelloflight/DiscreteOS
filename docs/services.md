@@ -16,8 +16,9 @@ the **whole** manifest, and the error names the line and the key.
 
 ```toml
 name = "devmgr"             # a-z 0-9 -, at most 24
-image = "devmgr.dx"         # an embedded program
+image = "devmgr.dx"         # bootstrap embedded program or signed sys:/bin/* image (.dx/.dsvc/.ddrv)
 args = ""
+description = ""            # optional short description
 group = "system"            # system: started at boot; test: only by the test run
 after = ["storaged"]        # started once these run (or have finished)
 log-level = "info"          # error | warn | info (default) | debug: lower records are not kept
@@ -32,6 +33,7 @@ log = true
 devices = ["pci", "platform:ps2"]   # "all", "pci", "pci:CC[SS[PP]]", "platform:<name>"
 programs = ["*.ddrv"]       # program images, by name or "*.dx" / "*.dsvc" / "*.ddrv"
 connect = ["storaged.disks"]
+storaged = ["admin"]        # optional storage installer/admin capability ("admin")
 audio = ["playback"]        # optional audio capabilities: "playback", "capture", "control"
 net = ["client"]            # optional network capabilities: "client", "icmp", "control", "status"
 gpu = ["query"]             # optional GPU capabilities: "query", "display", "render"
@@ -48,7 +50,7 @@ kernel-log = false          # the kernel log reader (the log service)
 boot-time = false           # the firmware's time at boot (the clock service)
 
 [quota]
-memory = "96M"              # bytes, or K / M / G; 64K .. 1G (default 32M)
+memory = "160M"             # bytes, or K / M / G; 64K .. 1G (default 32M)
 handles = 2048              # 16 .. 4096 (default 512)
 threads = 48                # 1 .. 256 (default 16)
 
@@ -75,16 +77,17 @@ On a normal boot the service manager starts the compositor with the argument `au
 machine comes up on the desktop ([awmi.md](awmi.md)). In the optional `DOS/BOOT.CFG` on the boot
 volume, `desktop = off` (or `no`, `false`, `0`) keeps the text console instead, `display = firmware`
 (or `gop`) passes `firmware-display` to the compositor so it stays on the UEFI GOP framebuffer
-instead of switching to a native PCI display driver, and `lock = on` (or `yes`, `true`, `1`)
-engages the compositor login/lock screen on boot ([identity.md](identity.md)). The file is not
-signed because it can only restrict the desktop, display takeover, or boot lock policy: it grants
-nothing.
+instead of switching to a native PCI display driver, `lock = on` (or `yes`, `true`, `1`) engages
+the compositor login/lock screen on boot ([identity.md](identity.md)), and `installed = true` (or
+`on`, `yes`, `1`, written by the disk installer) tells `init` to unlock the `/home` DFS volume
+read-write via `UNLOCK_HOME` while keeping `sys` immutable read-only. The file is not signed
+because it cannot widen service capabilities or make `sys` writable.
 
 ### Checks across manifests
 
-Two services with one name, an image that is not an embedded program, an `after` naming no service,
-or a `connect` to an endpoint no accepted service provides: refused. A refusal takes the services
-needing it along.
+Two services with one name, an image not found among embedded bootstrap programs or verified
+`sys:/bin` programs, an `after` naming no service, or a `connect` to an endpoint no accepted
+service provides: refused. A refusal takes the services needing it along.
 
 Every decision is **measured into PCR 10** (`measure`, ABI v7): `svc accept <name>`, `svc tool
 <name>` or `svc refuse <source>` with the manifest's SHA-256, so an attestation report shows what the system
@@ -97,8 +100,9 @@ was configured to grant ([attestation.md](attestation.md)).
 | always | its process, thread and root VMAR; a control channel to the manager (tag `TAG_CONTROL`) |
 | `log` | the debug log |
 | `devices` | each device the selectors match (tag `DEVICE`) |
-| `programs` | each embedded program the names match (tag `PROGRAM`) |
+| `programs` | each embedded or verified `sys:/bin` program the names match (tag `PROGRAM`); matching `*.ddrv` also grants read-only `sys:/firmware` (`TAG_FIRMWARE`) |
 | `connect` | one channel per endpoint (`TAG_ENDPOINT + i`, names in the `TAG_ENDPOINT_NAMES` VMO; `libd::svc::endpoint`) |
+| `storaged` | storage admin endpoint (`storaged.admin` for disk installation and partition management; [storage.md](storage.md)) |
 | `audio` | audio endpoints (`audio.playback`, `audio.capture`, `audio.control`); microphone capture requires explicit `capture` ([audio.md](audio.md)) |
 | `net` | network endpoints (`net.client`, `net.icmp`, `net.control`, read-only `net.status`); no grant means no network access ([networking.md](networking.md)) |
 | `gpu` | GPU endpoints (`gpu.query`, `gpu.display`, `gpu.render`); separates read-only inspection, display scanout, and command submission ([graphics.md](graphics.md)) |
@@ -106,7 +110,7 @@ was configured to grant ([attestation.md](attestation.md)).
 | `identity` | identity endpoints (`identity.query`, `identity.admin`, `identity.session`) ([identity.md](identity.md)) |
 | `appmgr` | application manager endpoints (`appmgr.query`, `appmgr.admin`) ([apps.md](apps.md)) |
 | `namespace` | each volume's root, narrowed to the rights granted, at its path ([storage.md](storage.md)); `*`: every volume at `/<volume>`, with at most the rights the volume has |
-| `manager` | a channel to the manager (`tool::TAG_MANAGER`): `MGR_LIST`, `MGR_STOP`, `MGR_RESTART`, `MGR_OBJECTS` with `services`; `MGR_POWER` with `power`; `MGR_LINK` with `apps` (links verified `.dapp` apps to whitelisted service endpoints) |
+| `manager` | a channel to the manager (`tool::TAG_MANAGER`): `MGR_LIST`, `MGR_STOP`, `MGR_RESTART`, `MGR_OBJECTS` with `services`; `MGR_POWER` with `power`; `MGR_LINK` and `MGR_SPAWN_FOREIGN` (316) with `apps` (links verified `.dapp` apps to whitelisted endpoints and spawns kernel-verified `dcmpl.dx` so `appmgr` stays zero-`vmex`) |
 | `tools` | every accepted tool manifest (`tool::TAG_TOOL_MANIFEST`, read-only) and each tool's program |
 | `vmex`, `power`, `tpm-seal` | the VMEX / POWER / TPM_SEAL resource |
 | `kernel-log` | the KLOG resource (`klog_read`); the manager also sends it every service's `log-level` |
@@ -133,8 +137,10 @@ was configured to grant ([attestation.md](attestation.md)).
 | `SHUTDOWN` (301) | manager -> service | make everything durable, exit 0 |
 | `SYNC` (302) | manager -> volume provider, call | make every volume durable; reply when done |
 | `LOG_LEVEL` (303) | manager -> kernel-log holder | a service's level: `a` = level, payload = its name |
-| `SUSPEND` (304) | manager -> device manager, call | quiesce PCI devices and stop every driver before ACPI S3 sleep |
+| `SUSPEND` (304) | manager -> `awmi` / `devmgr`, call | engage sleep lock in `awmi`, or quiesce PCI devices and stop every driver in `devmgr` before ACPI S3 sleep |
 | `RESUME` (305) | manager -> device manager, call | restart every driver after ACPI S3 wake and wait until ready |
+| `GIVE_PROGRAM` (306) | manager -> service | delivers a late-loaded verified `sys:/bin` program VMO (such as PCI GPU `.ddrv` drivers) once `sys` mounts |
+| `GIVE_FIRMWARE` (307) | manager -> service | delivers the read-only `sys:/firmware` directory handle once `sys` mounts |
 | `VOLUME`, `VOLUMES_DONE` | storage service -> manager | a mounted volume (carries its root); the boot-time set is complete |
 
 ## Shutdown and sleep
@@ -148,9 +154,9 @@ waits on the kernel's power-button event, startup tag `POWER_BUTTON`; [acpi.md](
    the last started first among those free to stop (`SHUTDOWN`, 5 s, then it is ended).
 3. Then `system_power`.
 
-For ACPI S3 sleep (`MGR_POWER` with `POWER_SUSPEND`, e.g. `power sleep`), init sends `SUSPEND` to
-`awmi` first so the compositor engages the lock screen when sleep-lock policy is active, sends
-`SYNC` to every volume provider, sends `SUSPEND` to `devmgr` to quiesce and stop drivers, calls
+For ACPI S3 sleep (`MGR_POWER` with `POWER_SUSPEND`, e.g. `power sleep`), init sends `SYNC` to
+every volume provider first, then `SUSPEND` to `awmi` so the compositor engages the lock screen
+when sleep-lock policy is active, then `SUSPEND` to `devmgr` to quiesce and stop drivers, calls
 `system_power(..., POWER_SUSPEND)`, and sends `RESUME` to `devmgr` upon wake.
 
 ## The system today
@@ -159,17 +165,17 @@ For ACPI S3 sleep (`MGR_POWER` with `POWER_SUSPEND`, e.g. `power sleep`), init s
 |---|---|---|
 | `log` | log, kernel log | `log.read` |
 | `clock` | log, the `rtc` device, boot time | `clock.time` |
-| `storaged` | log, `clock.time` (file times) | `storaged.disks`, volumes |
-| `devmgr` | log, every PCI device and `ps2`, the `*.ddrv` drivers, `storaged.disks` | `devmgr.input`, `devmgr.audio`, `devmgr.net`, `devmgr.gpu` |
-| `audio` | log, `devmgr.audio`, `terminal.indicator` | `audio.playback`, `audio.capture`, `audio.control` |
-| `net` | log, `devmgr.net`, `clock.time` | `net.client`, `net.icmp`, `net.control`, `net.status` |
+| `storaged` | log, `clock.time` (file times) | `storaged.disks`, `storaged.admin`, volumes |
+| `devmgr` | log, every PCI device and `ps2`, the `*.ddrv` drivers + `sys:/firmware`, `storaged.disks` | `devmgr.input`, `devmgr.audio`, `devmgr.net`, `devmgr.gpu` |
+| `audio` | log, `devmgr.audio`, `terminal.indicator`, every volume | `audio.playback`, `audio.capture`, `audio.control` |
+| `net` | log, `devmgr.net`, `clock.time`, every volume | `net.client`, `net.icmp`, `net.control`, `net.status` |
 | `gpu` | log, the `display` device, `devmgr.gpu` | `gpu.query`, `gpu.display`, `gpu.render` |
 | `terminal` | log, the `display` device, `devmgr.input` | `terminal.session`, `terminal.indicator`, `terminal.display`, `terminal.view` |
-| `identity` | log, `tpm-seal`, `/data` | `identity.query`, `identity.admin`, `identity.session` |
-| `awmi` | log, `gpu.display`, `audio.control`, `net.status`, `identity.session`, `devmgr.input`, `terminal.display`, `clock.time`, `sys:/` read-only (fonts, themes) | `awmi.window`, `awmi.admin`, `awmi.query`, `awmi.indicator`, `awmi.launcher` (identified clients) |
-| `appmgr` | log, `awmi.launcher`, `identity.query`, `manager` (`apps`), `sys:/` read-only, `/data` (no `vmex`) | `appmgr.query`, `appmgr.admin` |
+| `identity` | log, `tpm-seal`, every volume | `identity.query`, `identity.admin`, `identity.session` (identified clients) |
+| `awmi` | log, `gpu.display`, `gpu.render`, `audio.control`, `net.status`, `identity.session`, `devmgr.input`, `terminal.display`, `clock.time`, `manager` (`power`), every volume | `awmi.window`, `awmi.admin`, `awmi.query`, `awmi.indicator`, `awmi.launcher` (identified clients) |
+| `appmgr` | log, `awmi.launcher`, `identity.query`, `manager` (`apps`), every volume (no `vmex`) | `appmgr.query`, `appmgr.admin` |
 | `awmi-demo` | log, `awmi.window` | |
-| `shell` | log, `terminal.session`, `log.read`, `clock.time`, `audio.*`, `net.*`, `gpu.query`, `awmi.admin`, `awmi.query`, `identity.query`, `identity.admin`, `appmgr.query`, `appmgr.admin`, every volume, the manager (services, power), the tools | |
+| `shell` | log, `terminal.session`, `log.read`, `clock.time`, `audio.playback`, `audio.control`, `net.client`, `net.icmp`, `net.control`, `gpu.query`, `gpu.render`, `awmi.admin`, `awmi.query`, `awmi.window`, `identity.query`, `identity.admin`, `appmgr.query`, `appmgr.admin`, `storaged.admin`, `dcmpl.dx`, `vmex`, every volume, the manager (`services`, `power`), the tools | |
 
 ### The log service
 
@@ -206,9 +212,9 @@ only, until it sends `a` = 0 or its channel closes.
 ### Tool manifests
 
 Manifests with `kind = "tool"` describe the shell's tools, not services ([shell.md](shell.md)).
-They are embedded like service manifests, parsed strictly (`dman::tool`), refused if their image is
-not an embedded program or a name or alias is taken, and measured (`svc tool <name>`). A service
-with `grants.tools` gets them all.
+They live signed on `sys:/tools/*.dman` (with binaries on `sys:/bin/*.dx`), are parsed strictly
+(`dman::tool`), refused if their signature fails, their image is missing, or a name or alias is
+taken, and measured (`svc tool <name>`). A service with `grants.tools` gets them all.
 
 ## Tests
 
@@ -230,7 +236,7 @@ with `grants.tools` gets them all.
 
 ## Limitations
 
-- Manifests on disk are read from the boot volume only, once, at boot.
+- Manifests on disk are loaded once at boot (from `sys:/services/`, `sys:/tools/`, and `esp:/DOS/SERVICES/`).
 - The log service polls the kernel ring (50 ms); records are kept in memory only (2048).
 - The clock is read once per boot; there is no time zone, no network time and no way to set it.
 - The CMOS RTC device gives the clock service the whole CMOS (ports 0x70-0x71), not just the clock.

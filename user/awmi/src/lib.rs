@@ -200,7 +200,7 @@ struct Awmi {
     input_pointer: u32,
     next_frame: u64,
     next_tray: u64,
-    /// True while an asynchronous vsync flip is in flight waiting for `gpu::EVT_FLIP_DONE`.
+    /// True while an asynchronous vsync flip is in flight waiting for `gpu::EVT_VBLANK`.
     flip_pending: bool,
     /// Safety timeout for an in-flight async flip (recovers if a driver restarts mid-flip).
     flip_deadline: u64,
@@ -1324,7 +1324,7 @@ impl Awmi {
         let vmo = m.vmo;
 
         if self.cursor_adapter != adapter || self.cursor_restarts != restarts || self.cursor_fb == 0 {
-            if self.cursor_adapter != 0 && self.cursor_adapter == adapter && self.cursor_restarts == restarts {
+            if self.cursor_adapter != 0 && (self.cursor_adapter != adapter || self.cursor_restarts == restarts) {
                 if self.cursor_fb != 0 {
                     let _ = gpu::kms_destroy_fb(self.gpu, self.cursor_adapter, self.cursor_fb);
                 }
@@ -1833,7 +1833,7 @@ impl Awmi {
         }
     }
 
-    /// True if any attached real output uses asynchronous `EVT_FLIP_DONE` pacing.
+    /// True if any attached real output uses asynchronous `EVT_VBLANK` pacing.
     fn has_async_output(&self) -> bool {
         self.outs.iter().any(|o| o.adapter != 0 && o.async_flip)
     }
@@ -2241,6 +2241,12 @@ impl Awmi {
                 // The first commit into a newly attached buffer swaps it in (the old one is
                 // unmapped when `new`, now holding it, drops) and shows all of it.
                 if let Some(mut new) = s.staged.take() {
+                    if let Some((ep, old_ad, old_gem, old_fb)) = s.direct_scanout.take()
+                        && ep != 0
+                    {
+                        let _ = gpu::kms_destroy_fb(ep, old_ad, old_fb);
+                        let _ = gpu::gem_close(ep, old_ad, old_gem);
+                    }
                     core::mem::swap(&mut s.map, &mut new.map);
                     s.width = new.width;
                     s.height = new.height;
@@ -2580,7 +2586,7 @@ fn main(s: *const Startup) -> i32 {
             }
         }
         // Idle: wait for a request. In a session:
-        // - If an async flip is pending, wait for `EVT_FLIP_DONE` (or safety deadline) & tray.
+        // - If an async flip is pending, wait for `EVT_VBLANK` (or safety deadline) & tray.
         // - If async output is idle with no damage, sleep until next tray poll (zero CPU).
         // - Otherwise wait until next refresh-paced frame or late-frame skip window.
         let timeout = if !a.active {
@@ -2636,7 +2642,7 @@ fn main(s: *const Startup) -> i32 {
                 a.wm.damage_all();
             }
             a.poll_tray();
-            // Recover cleanly if a driver restarted mid-flip and missed `EVT_FLIP_DONE`.
+            // Recover cleanly if a driver restarted mid-flip and missed `EVT_VBLANK`.
             if a.flip_pending && a.flip_deadline != 0 && now >= a.flip_deadline {
                 a.flip_pending = false;
                 a.flip_deadline = 0;
@@ -2649,7 +2655,7 @@ fn main(s: *const Startup) -> i32 {
             };
             if a.due() && ready_to_draw {
                 a.frame();
-                // Refresh-paced for synchronous outputs; async outputs pace off real `EVT_FLIP_DONE`.
+                // Refresh-paced for synchronous outputs; async outputs pace off real `EVT_VBLANK`.
                 a.next_frame = now + a.frame_interval();
             }
         }

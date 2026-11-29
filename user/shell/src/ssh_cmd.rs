@@ -63,10 +63,21 @@ fn ssh_keygen(sh: &mut Shell, path_arg: Option<&str>) -> Res {
         content.push_str(&format!("{:02x}", b));
     }
     content.push('\n');
-    seed.fill(0);
+    for b in &mut seed {
+        // SAFETY: writing to a valid mutable reference to zeroize secret seed bytes.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
 
     ensure_parent_dir(sh, &key_path)?;
-    write_file_bytes(sh, "ssh keygen", &key_path, content.as_bytes())?;
+    let write_res = write_file_bytes(sh, "ssh keygen", &key_path, content.as_bytes());
+    // SAFETY: zeroing bytes inside `content` preserves valid UTF-8 before clear().
+    unsafe {
+        for b in content.as_bytes_mut() {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    content.clear();
+    write_res?;
     let pub_content = format!("{}\n", auth_line);
     let _ = write_file_bytes(sh, "ssh keygen", &pub_path, pub_content.as_bytes());
 
@@ -232,7 +243,12 @@ fn ssh_connect(sh: &mut Shell, args: &[String]) -> Res {
                 return Err(String::from("ssh: cancelled"));
             };
             let pw_bytes = pw.as_bytes().to_vec();
-            // SAFETY: zeroize local String bytes after copying into AuthMethod.
+            // SAFETY: zeroing bytes inside `pw` preserves valid UTF-8 before clear().
+            unsafe {
+                for b in pw.as_bytes_mut() {
+                    core::ptr::write_volatile(b, 0);
+                }
+            }
             pw.clear();
             client.authenticate(&user, AuthMethod::Password(pw_bytes)).map_err(|e| format!("ssh: {:?}", e))?;
             match pump_until(&mut stream, &mut client, |s| s == SshState::Authenticated, 15_000) {
@@ -367,8 +383,12 @@ fn ssh_connect(sh: &mut Shell, args: &[String]) -> Res {
         let mut saw_tilde = false;
         let mut disconnected_by_user = false;
 
+        let mut interactive_err: Option<String> = None;
         'interactive: loop {
-            flush_tx(&mut stream, &mut client)?;
+            if let Err(e) = flush_tx(&mut stream, &mut client) {
+                interactive_err = Some(e);
+                break 'interactive;
+            }
             while let Some(ev) = client.pop_event() {
                 match ev {
                     SshEvent::Stdout(b) | SshEvent::Stderr(b) => {
@@ -407,7 +427,10 @@ fn ssh_connect(sh: &mut Shell, args: &[String]) -> Res {
                 if !bytes.is_empty() {
                     after_newline = bytes == b"\r" || bytes == b"\n";
                     let _ = client.send_data(&bytes);
-                    flush_tx(&mut stream, &mut client)?;
+                    if let Err(e) = flush_tx(&mut stream, &mut client) {
+                        interactive_err = Some(e);
+                        break 'interactive;
+                    }
                 }
             }
 
@@ -417,7 +440,10 @@ fn ssh_connect(sh: &mut Shell, args: &[String]) -> Res {
                 cur_cols = nc;
                 cur_rows = nr;
                 client.send_window_change(cur_cols, cur_rows);
-                flush_tx(&mut stream, &mut client)?;
+                if let Err(e) = flush_tx(&mut stream, &mut client) {
+                    interactive_err = Some(e);
+                    break 'interactive;
+                }
             }
 
             // Poll TCP socket briefly (10 ms keeps typing responsive while yielding CPU).
@@ -425,9 +451,8 @@ fn ssh_connect(sh: &mut Shell, args: &[String]) -> Res {
                 Ok(0) => break,
                 Ok(n) => {
                     if let Err(e) = client.feed_rx(&rx_buf[..n]) {
-                        sh.set_raw_mode(false);
-                        stream.close();
-                        return Err(format!("ssh: {:?}", e));
+                        interactive_err = Some(format!("ssh: {:?}", e));
+                        break 'interactive;
                     }
                 }
                 Err(sys::ERR_TIMED_OUT) => {}
@@ -436,6 +461,10 @@ fn ssh_connect(sh: &mut Shell, args: &[String]) -> Res {
         }
 
         sh.set_raw_mode(false);
+        if let Some(e) = interactive_err {
+            stream.close();
+            return Err(e);
+        }
         client.disconnect();
         let fin = client.take_tx();
         if !fin.is_empty() {

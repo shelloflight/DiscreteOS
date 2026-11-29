@@ -1,6 +1,6 @@
 /*
  * Kernel symbol table: every text symbol, sorted by address, linked into the image by the
- * second link of build.ps1 (section .ksyms after .rodata, so the first link's function
+ * second link of dbuild (section .ksyms after .rodata, so the first link's function
  * addresses stay valid). Used for symbolized backtraces in panic and fault reports.
  *
  * Layout: header { 'KSYM', count, string-table offset }, then `count` entries of

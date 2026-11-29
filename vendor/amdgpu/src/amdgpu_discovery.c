@@ -162,7 +162,7 @@ int amdgpu_discovery_parse(const u8 *buf, size_t len, struct amdgpu_discovery_in
             out->gc.num_wgp1_per_sa = rd32(buf, (size_t)gc_off + 20u);
             out->gc.num_rb_per_se = rd32(buf, (size_t)gc_off + 24u);
             out->gc.wave_size = rd32(buf, (size_t)gc_off + 52u);
-            out->gc.lds_size = rd32(buf, (size_t)gc_off + 64u < (size_t)gc_size ? (size_t)gc_off + 64u : (size_t)gc_off + 56u);
+            out->gc.lds_size = rd32(buf, gc_size >= 68u ? (size_t)gc_off + 64u : (size_t)gc_off + 56u);
         }
     }
 

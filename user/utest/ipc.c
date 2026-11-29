@@ -4,7 +4,7 @@
  * exceptions (in-process handlers, supervisors, FORWARD syscalls, process memory), FS/GS bases,
  * VMO sealing (W^X for user-space loaders), XSAVE/AVX state, and the IPC benchmarks.
  *
- * Child modes ("p10 <mode>", spawned by the tests): echo, handlerfault, badreturn, null, ud2ret,
+ * Child modes ("ipc <mode>", spawned by the tests): echo, handlerfault, badreturn, null, ud2ret,
  * forward, fwdbench <n>, avx <seed>.
  */
 
@@ -230,7 +230,7 @@ void test_channels(void)
                "bad pointers, 3000 fuzzed messages\n");
 }
 
-/* Echo server (child "p10 echo"): replies with the request; 'd' = drop, 'm' = map the VMO it
+/* Echo server (child "ipc echo"): replies with the request; 'd' = drop, 'm' = map the VMO it
  * carries and fill it with 0xAB. Ends when the channel's peer is gone. */
 static int echo_server(void)
 {
@@ -261,7 +261,7 @@ void test_ipc_processes(void)
     dos_handle_t b;
     dos_handle_t a = (dos_handle_t)dos_channel_create(&b);
     struct dos_spawn_handle h = { b, DOS_RIGHTS_SAME, DOS_TAG_USER, 0 };
-    int64_t p = spawn_ex("p10 echo", &h, 1, 0, 0);
+    int64_t p = spawn_ex("ipc echo", &h, 1, 0, 0);
     CHECK(p > 0);
     uint8_t req[16], rep[16];
     uint32_t len = 0;
@@ -513,8 +513,8 @@ void test_exceptions(void)
     __asm__ volatile("mov %1, %%r12\n\tud2\n\tmov %%r12, %0" : "=r"(out) : "r"(in) : "r12", "memory");
     CHECK(out == in && hcount == 4);          /* every other register comes back exactly */
     EXPECT(dos_thread_set_exception_handler(0, 0), 0);
-    EXPECT(wait_exit(spawn_ex("p10 handlerfault", 0, 0, 0, 0), S10), DOS_EXIT_FAULT);
-    EXPECT(wait_exit(spawn_ex("p10 badreturn", 0, 0, 0, 0), S10), DOS_EXIT_FAULT);
+    EXPECT(wait_exit(spawn_ex("ipc handlerfault", 0, 0, 0, 0), S10), DOS_EXIT_FAULT);
+    EXPECT(wait_exit(spawn_ex("ipc badreturn", 0, 0, 0, 0), S10), DOS_EXIT_FAULT);
     dos_printf("utest: exceptions: in-process handler (#UD, #PF, #BP), registers resumed exactly, "
                "a fault in the handler or a bad return kills\n");
 }
@@ -590,7 +590,7 @@ void test_supervisor(void)
 {
     /* A fault goes to the supervisor; it kills with its own exit code. */
     dos_handle_t ch = 0;
-    int64_t p = spawn_ex("p10 null", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
+    int64_t p = spawn_ex("ipc null", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
     CHECK(p > 0 && ch != 0);
     struct dos_exception_msg m;
     dos_handle_t exc = 0;
@@ -611,7 +611,7 @@ void test_supervisor(void)
     dos_handle_close(ch);
 
     /* Resume: the supervisor skips the faulting instruction; registers are validated. */
-    p = spawn_ex("p10 ud2ret", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
+    p = spawn_ex("ipc ud2ret", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
     EXPECT(exc_read(ch, &m, &exc), 0);
     CHECK(m.kind == DOS_EXC_FAULT && m.vector == 6);
     EXPECT(dos_exception_get_regs(exc, &r), 0);
@@ -629,14 +629,14 @@ void test_supervisor(void)
     dos_handle_close(ch);
 
     /* An exception handle closed unresolved kills the process (fail closed). */
-    p = spawn_ex("p10 null", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
+    p = spawn_ex("ipc null", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
     EXPECT(exc_read(ch, &m, &exc), 0);
     EXPECT(dos_handle_close(exc), 0);
     EXPECT(wait_exit(p, S10), DOS_EXIT_FAULT);
     dos_handle_close(ch);
 
     /* The supervisor is gone before the fault: the usual crash report and kill. */
-    p = spawn_ex("p10 null", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
+    p = spawn_ex("ipc null", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL, &ch);
     EXPECT(dos_handle_close(ch), 0);
     EXPECT(wait_exit(p, S10), DOS_EXIT_FAULT);
 
@@ -656,8 +656,8 @@ void test_supervisor(void)
     dos_handle_close(cv);
 
     /* FORWARD: every syscall of the child is served here, with its memory and FS base. */
-    EXPECT(spawn_ex("p10 forward", 0, 0, DOS_SPAWN_FORWARD, &ch), DOS_ERR_INVALID_ARGS);   /* no supervisor */
-    p = spawn_ex("p10 forward", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL | DOS_SPAWN_FORWARD, &ch);
+    EXPECT(spawn_ex("ipc forward", 0, 0, DOS_SPAWN_FORWARD, &ch), DOS_ERR_INVALID_ARGS);   /* no supervisor */
+    p = spawn_ex("ipc forward", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL | DOS_SPAWN_FORWARD, &ch);
     CHECK(p > 0);
     EXPECT(serve_forward(ch, (dos_handle_t)p, 0), 6);
     EXPECT(wait_exit(p, S10), 42);
@@ -666,7 +666,7 @@ void test_supervisor(void)
                "unresolved = kill, supervisor gone), FORWARD syscalls with process memory and FS base\n");
 }
 
-/* Child "p10 forward": every syscall below is served by the supervisor. */
+/* Child "ipc forward": every syscall below is served by the supervisor. */
 static int forward_child(void)
 {
     if (DOS_SC(1000, 1, 2, 3, 0, 0, 0) != 6)
@@ -813,7 +813,7 @@ void test_avx(void)
     }
     int64_t p[3];
     for (int i = 0; i < 3; i++) {
-        char args[16] = "p10 avx 1";
+        char args[16] = "ipc avx 1";
         args[8] = (char)('3' + i);
         p[i] = spawn_ex(args, 0, 0, 0, 0);
     }
@@ -843,7 +843,7 @@ void bench_ipc(void)
 
     a = (dos_handle_t)dos_channel_create(&b);
     struct dos_spawn_handle h = { b, DOS_RIGHTS_SAME, DOS_TAG_USER, 0 };
-    int64_t p = spawn_ex("p10 echo", &h, 1, 0, 0);
+    int64_t p = spawn_ex("ipc echo", &h, 1, 0, 0);
     msg[4] = 'e';
     for (int i = 0; i < 200; i++)
         ch_call(a, msg, 16, rep, 64, &len, S10);
@@ -890,7 +890,7 @@ void bench_ipc(void)
 
     /* Forwarded syscall round trip (FORWARD child, supervisor here). */
     dos_handle_t ch = 0;
-    p = spawn_ex("p10 fwdbench 3000", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL | DOS_SPAWN_FORWARD, &ch);
+    p = spawn_ex("ipc fwdbench 3000", 0, 0, DOS_SPAWN_EXCEPTION_CHANNEL | DOS_SPAWN_FORWARD, &ch);
     t0 = rdtsc();
     int64_t served = serve_forward(ch, (dos_handle_t)p, 1);
     uint64_t fwd = served > 0 ? (rdtsc() - t0) / (uint64_t)served : 0;

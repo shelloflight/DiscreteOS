@@ -2,7 +2,7 @@
 # booleans, arrays) and the manifest schema the service manager (init) enforces: unknown keys,
 # wrong types and out-of-range values refuse the whole manifest, naming the line and the key.
 # no_std + alloc, no dependencies (CONTRIBUTING.md, "Dependencies"); unit tests and the fuzzer run
-# on the host (`cargo test`, build.ps1 test case `manifest-host`).
+# on the host (`cargo test`, dbuild test case `manifest-host`).
 [package]
 name = "dman"
 version = "0.1.0"

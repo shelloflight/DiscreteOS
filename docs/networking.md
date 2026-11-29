@@ -50,7 +50,7 @@ net = ["status"]                    # interface status only (read-only; the desk
 
 - `status(ctrl)` — query active link state, DHCP/static mode, MAC address, IPv4 address, netmask,
   gateway, primary/secondary DNS servers, public fallback flag, and packet counters.
-- `set_dns(ctrl, ip)` — override the primary DNS resolver address (requires `net.control`).
+- `set_dns(ctrl, ip, port)` — override the primary DNS resolver address and port (requires `net.control`).
 - `set_config(ctrl, &NetConfig)` — switch between automatic DHCPv4 (with optional custom DNS
   overrides) and manual static IPv4 (`ip`, `netmask`, `gateway`, `dns1`, `dns2`, `dns_fallback`;
   requires `net.control`). Also exposed in the **Settings → Network** panel and the shell `net`
@@ -60,14 +60,14 @@ net = ["status"]                    # interface status only (read-only; the desk
   and `NODATA`) across the configured primary and secondary resolvers and, when public fallback is
   enabled, 1.1.1.1, 9.9.9.9, and 8.8.8.8 (trade-off: fallback lookups are visible to the public
   resolver; toggleable in Settings).
-- `ping(icmp, ip, timeout_ms)` — send an ICMP Echo Request and return round-trip time (requires
+- `ping(icmp, ip, seq, timeout_ms)` — send an ICMP Echo Request and return `(rtt_ms, ttl)` (requires
   `net.icmp`).
-- `TcpStream::connect(client, ip, port)` — open a zero-copy `IoRing`-backed TCP connection
+- `TcpStream::connect(client, ip, port, timeout_ms)` — open a zero-copy `IoRing`-backed TCP connection
   (32 KiB per-slot IPC buffers, RFC 7323 window scaling with 256 KiB buffers, Path-MTU-safe
   `MSS = 1400` without `DF`, RFC 5681 fast retransmit and 20 ms delayed ACKs, dynamic
   Jacobson/Karels SRTT/RTO, back-pressure TX queueing in `net.dsvc`, and unicast-verified +
   proactive default-gateway ARP refresh; `read`, `write`, `close`).
-- `UdpSocket::bind(client, local_port)` — bind an `IoRing`-backed UDP socket (`send_to`,
+- `UdpSocket::open(client, bind_port)` — open an `IoRing`-backed UDP socket (`send_to`,
   `recv_from`).
 - `random_bytes(out)` / `random_bytes_strict(out)` — backed by the kernel Fast-Key-Erasure ChaCha20
   CSPRNG (`SYS_GET_RANDOM`, ABI v14, seeded from `RDSEED`/`RDRAND` + `TPM2_GetRandom`).
@@ -142,5 +142,5 @@ The shell holds `net = ["client", "icmp", "control"]` and provides:
   bring-up, DHCP lease acquisition, ungranted-process refusal, role separation, DNS lookup, ICMP
   ping, TCP HTTP round-trip, post-quantum `X25519MLKEM768` + `TLS_AES_256_GCM_SHA384` handshake
   backed by the kernel CSPRNG, and bad-SAN TLS 1.3 rejection.
-- `net-shell`: QEMU shell test verifying DHCP, `net` status output, `ping 10.0.2.2 2` and
-  `net check`.
+- `net-shell`: QEMU shell test verifying DHCP, `net` status output, `ping 10.0.2.2 2`,
+  `net check`, and end-to-end SSH-2 (`ssh probe` and remote command execution).

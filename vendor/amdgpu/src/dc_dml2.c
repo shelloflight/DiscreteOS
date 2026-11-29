@@ -209,12 +209,20 @@ int dc_dml2_plan_mode(
         }
         if (!found) {
             u64 cap = effective_link_payload_kbps(DC_LINK_HDMI_21, max_lanes, max_rate);
-            if (!dsc_ok || raw_bw_kbps > cap * 3ULL) {
+            u64 min_dsc_bw = pclk_khz * 8ULL;
+            if (!dsc_ok || raw_bw_kbps > cap * 3ULL || min_dsc_bw > cap) {
                 return -ERANGE;
             }
             use_dsc = true;
             chosen_lanes = max_lanes;
             chosen_rate = max_rate;
+            u64 max_bpp_x16 = (cap * 16ULL) / pclk_khz;
+            if (max_bpp_x16 > (u64)(bpc == 10u ? 240u : 192u)) {
+                max_bpp_x16 = (u64)(bpc == 10u ? 240u : 192u);
+            }
+            if (max_bpp_x16 < 128u) max_bpp_x16 = 128u; /* 8.0 bpp minimum */
+            target_bpp_x16 = (u16)max_bpp_x16;
+            slice_cnt = (timing->h_active >= 3840u) ? 4u : ((timing->h_active >= 2560u) ? 2u : 1u);
         }
     } else {
         /* DisplayPort 1.4 / 2.1 (pick lowest link rate that carries uncompressed stream, else enable DSC 1.2a). */

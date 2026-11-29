@@ -1,5 +1,5 @@
 //! OS build pipeline: kernel (C + NASM + Rust), user space (C + Rust workspace),
-//! D-CMPL foreign test binaries (W1/W2/L1/L2), BIOS/UEFI bootloaders, signing, and disk image.
+//! D-CMPL foreign test binaries (W1-W4/L1-L4), BIOS/UEFI bootloaders, signing, and disk/ISO images.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,7 +102,6 @@ fn extra_embedded_for_test(ktest: Option<&str>, name: &str) -> bool {
             "utest.dx"
                 | "dcmpl.dx"
                 | "w1.exe"
-                | "w1_32.exe"
                 | "w1fault.exe"
                 | "w1bad.exe"
                 | "l1"
@@ -1536,11 +1535,16 @@ fn link_rust_user_crate(
         .filter_map(|p| mtime_of(p))
         .chain(mtime_of(&a))
         .max();
+    let archive_names: Vec<String> = extra_archives
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let archive_stamp = hash_strings(&archive_names);
     let stamp = hash_strings(&ldflags);
 
     let link_one = |out_name: &str, entry: &str| -> Result<ProgramEntry, String> {
         let out_path = out_user.join(out_name);
-        let s = format!("{stamp}|{entry}|{}", extra_archives.len());
+        let s = format!("{stamp}|{entry}|{archive_stamp}");
         if needs_rebuild(&out_path, a_mtime, &s) {
             log(quiet, &format!("  LD    user/{out_name}"));
             let mut args = ldflags.clone();
@@ -1962,6 +1966,7 @@ fn build_compat(env: &Env, out_dir: &Path, quiet: bool) -> Result<(Vec<ProgramEn
                     "/GS".into(),
                     "/W4".into(),
                     "/WX".into(),
+                    "/Brepro".into(),
                     "/D_CRT_SECURE_NO_WARNINGS".into(),
                     format!("/Fo{}", w4_obj.to_string_lossy()),
                     w4_c.to_string_lossy().into_owned(),

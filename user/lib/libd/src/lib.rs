@@ -352,10 +352,19 @@ impl Dma {
         let map = Mapping::new(len)?;
         let pages = (map.len / sys::PAGE) as usize;
         if pages > Self::MAX_PAGES {
+            sys::vmar_unmap(root_vmar(), map.addr, map.len);
+            sys::handle_close(map.vmo);
             return Err(sys::ERR_INVALID_ARGS);
         }
         let mut addrs = [0u64; Self::MAX_PAGES];
-        let pin = sys::dma_map(dev, map.vmo, 0, map.len, flags, &mut addrs[..pages])?;
+        let pin = match sys::dma_map(dev, map.vmo, 0, map.len, flags, &mut addrs[..pages]) {
+            Ok(p) => p,
+            Err(e) => {
+                sys::vmar_unmap(root_vmar(), map.addr, map.len);
+                sys::handle_close(map.vmo);
+                return Err(e);
+            }
+        };
         Ok(Dma { map, pin, addrs, pages })
     }
 
@@ -383,7 +392,14 @@ impl Port {
     pub fn new(entries: u32) -> Result<Port, i64> {
         let (h, vmo) = sys::port_create(entries)?;
         let size = 4096 + u64::from(entries) * 64 + u64::from(entries) * 32;
-        let map = Mapping::of(vmo, size)?;
+        let map = match Mapping::of(vmo, size) {
+            Ok(m) => m,
+            Err(e) => {
+                sys::handle_close(vmo);
+                sys::handle_close(h);
+                return Err(e);
+            }
+        };
         sys::handle_close(vmo);
         Ok(Port { h, map })
     }

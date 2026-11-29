@@ -1,7 +1,7 @@
 /*
  * utest (`utest compat`, test case `compat`): the D-CMPL proofs, run through the
  * dcmpl program (user/dcmpl) on real foreign binaries (compat/):
- *   - the START exception (ABI addition of 10b): a supervisor stops a new process before its first
+ *   - the START exception: a supervisor stops a new process before its first
  *     instruction and can change its memory and registers, or kill it;
  *   - W1: the MSVC-built w1.exe runs through the PE loader and minimal kernel32 (exit 0), an
  *     unsupported import is refused naming DLL and function, a fault in W1 is reported like a
@@ -97,7 +97,7 @@ static void test_start_exception(void)
  * init gives them to programs it trusts). Returns its exit code. */
 static int64_t run_dcmpl(const char *pname, const char *args)
 {
-    struct dos_spawn_handle hs[64];   /* the log, VMEX and every program (31 today) */
+    struct dos_spawn_handle hs[64];   /* the log, VMEX and every program */
     uint32_t nh = 0;
     dos_handle_t image = 0;
     char buf[32];

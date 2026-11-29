@@ -5,9 +5,9 @@
 //! device; the VMEX, POWER and MEASURE resources. Nothing else exists for it.
 //!
 //! Arguments:
-//!   (none)              the system: the embedded manifests of group `system` (storaged,
-//!                       devmgr), then signed ones from the boot volume (`esp:/DOS/SERVICES`);
-//!                       supervised for ever. Disks are read-only (docs/hardware.md). The
+//!   (none)              the system: the embedded bootstrap manifests of group `system` (clock,
+//!                       storaged, devmgr), then signed manifests from immutable `sys:/services`
+//!                       and the boot volume (`esp:/DOS/SERVICES`); supervised for ever. Disks are
 //!                       compositor starts a desktop session as soon as there is a display,
 //!                       unless `esp:/DOS/BOOT.CFG` says `desktop = off` (then the text console)
 //!   shell test          the system with writable disks and the terminal mirrored to the log

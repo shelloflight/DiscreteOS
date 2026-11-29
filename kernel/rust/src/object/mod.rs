@@ -64,7 +64,7 @@ pub use timer::TimerObj;
 pub use vmar::Vmar;
 pub use vmo::Vmo;
 
-/// Result codes (future syscall ABI: 0 = OK, errors are negative).
+/// Result codes (syscall ABI: 0 = OK, errors are negative).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
 pub enum Status {

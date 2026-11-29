@@ -70,6 +70,7 @@ static void skip_ws_and_comments(DjParser *p, bool *newline) {
                 p->pos++;
             }
             if (p->pos + 1 < p->len) p->pos += 2;
+            else p->pos = p->len;
         } else if (c == '<' && p->pos + 3 < p->len && dj_strncmp(p->src + p->pos, "<!--", 4) == 0) {
             while (p->pos < p->len && p->src[p->pos] != '\n') p->pos++;
         } else {
@@ -143,11 +144,25 @@ static char *decode_string_lit(DosJsRuntime *rt, const char *s, size_t len, size
         }
     }
     buf[w] = '\0';
+    if (w != len) {
+        char *exact = (char *)dj_alloc(rt, w + 1);
+        if (!exact) {
+            dj_free(rt, buf, len + 1);
+            if (out_len) *out_len = 0;
+            return NULL;
+        }
+        dj_memcpy(exact, buf, w + 1);
+        dj_free(rt, buf, len + 1);
+        buf = exact;
+    }
     if (out_len) *out_len = w;
     return buf;
 }
 
 static void next_tok(DjParser *p) {
+    if (p->prev.decoded) {
+        dj_free(p->rt, p->prev.decoded, p->prev.decoded_len + 1);
+    }
     p->prev = p->cur;
     dj_memset(&p->cur, 0, sizeof(p->cur));
     bool nl = false;
@@ -248,11 +263,12 @@ static void next_tok(DjParser *p) {
                 while (p->pos < p->len && dj_is_digit(p->src[p->pos])) p->pos++;
             }
         }
+        size_t num_len = p->pos - s0;
         if (p->pos < p->len && p->src[p->pos] == 'n') p->pos++; /* BigInt suffix tolerated */
         p->cur.kind = TK_NUM;
         p->cur.len = p->pos - s0;
         bool ok = false;
-        p->cur.num = dj_strtod(p->src + s0, p->cur.len, &ok);
+        p->cur.num = dj_strtod(p->src + s0, num_len, &ok);
         p->can_regex = false;
         return;
     }
@@ -453,13 +469,20 @@ static DjNode *parse_primary(DjParser *p) {
         if (res) {
             res->str = p->cur.decoded;
             res->str_len = p->cur.decoded_len;
+            p->cur.decoded = NULL;
+            p->cur.decoded_len = 0;
         }
         next_tok(p);
     } else if (p->cur.kind == TK_TPL_START) {
         res = dj_node_new(p->rt, ND_TEMPLATE);
         if (res) {
             DjNode *s0 = dj_node_new(p->rt, ND_STR);
-            if (s0) { s0->str = p->cur.decoded; s0->str_len = p->cur.decoded_len; }
+            if (s0) {
+                s0->str = p->cur.decoded;
+                s0->str_len = p->cur.decoded_len;
+                p->cur.decoded = NULL;
+                p->cur.decoded_len = 0;
+            }
             dj_node_push(p->rt, res, s0);
             for (;;) {
                 next_tok(p);
@@ -553,8 +576,13 @@ static DjNode *parse_primary(DjParser *p) {
                     next_tok(p);
                 }
                 if (p->cur.kind == TK_IDENT || p->cur.kind == TK_STR) {
-                    const char *mn = p->cur.kind == TK_STR ? p->cur.decoded : p->cur.start;
-                    size_t ml = p->cur.kind == TK_STR ? p->cur.decoded_len : p->cur.len;
+                    char *owned_mn = (p->cur.kind == TK_STR) ? p->cur.decoded : NULL;
+                    const char *mn = owned_mn ? owned_mn : p->cur.start;
+                    size_t ml = owned_mn ? p->cur.decoded_len : p->cur.len;
+                    if (owned_mn) {
+                        p->cur.decoded = NULL;
+                        p->cur.decoded_len = 0;
+                    }
                     next_tok(p);
                     if (p->cur.kind == TK_LPAREN) {
                         DjNode *m = parse_func_expr(p, false, mn, ml);
@@ -563,6 +591,9 @@ static DjNode *parse_primary(DjParser *p) {
                     } else if (accept(p, TK_ASSIGN)) {
                         (void)parse_assign(p);
                         expect_semi(p);
+                    }
+                    if (owned_mn) {
+                        dj_free(p->rt, owned_mn, ml + 1);
                     }
                 } else {
                     next_tok(p);
@@ -610,7 +641,12 @@ static DjNode *parse_primary(DjParser *p) {
                     next_tok(p);
                 } else if (p->cur.kind == TK_STR) {
                     key_nd = dj_node_new(p->rt, ND_STR);
-                    if (key_nd) { key_nd->str = p->cur.decoded; key_nd->str_len = p->cur.decoded_len; }
+                    if (key_nd) {
+                        key_nd->str = p->cur.decoded;
+                        key_nd->str_len = p->cur.decoded_len;
+                        p->cur.decoded = NULL;
+                        p->cur.decoded_len = 0;
+                    }
                     next_tok(p);
                 } else if (p->cur.kind == TK_NUM) {
                     char nb[64];
@@ -1219,15 +1255,18 @@ DjNode *dj_parse_program(DosJsRuntime *rt, const char *src, size_t len) {
     next_tok(&p);
 
     DjNode *prog = dj_node_new(rt, ND_PROGRAM);
-    if (!prog) return NULL;
-    while (p.cur.kind != TK_EOF && !rt->oom && !p.err) {
-        size_t before = p.pos;
-        DjTokKind bk = p.cur.kind;
-        DjNode *st = parse_stmt(&p);
-        if (st) dj_node_push(rt, prog, st);
-        if (p.pos == before && p.cur.kind == bk) {
-            next_tok(&p); /* Guarantee forward progress on malformed input. */
+    if (prog) {
+        while (p.cur.kind != TK_EOF && !rt->oom && !p.err) {
+            size_t before = p.pos;
+            DjTokKind bk = p.cur.kind;
+            DjNode *st = parse_stmt(&p);
+            if (st) dj_node_push(rt, prog, st);
+            if (p.pos == before && p.cur.kind == bk) {
+                next_tok(&p); /* Guarantee forward progress on malformed input. */
+            }
         }
     }
+    if (p.prev.decoded) dj_free(rt, p.prev.decoded, p.prev.decoded_len + 1);
+    if (p.cur.decoded) dj_free(rt, p.cur.decoded, p.cur.decoded_len + 1);
     return prog;
 }

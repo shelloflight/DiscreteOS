@@ -1,11 +1,13 @@
 //! The service manager (docs/services.md).
 //!
-//! - **Manifests** come from two places only: embedded in the verified kernel image (startup tag
-//!   MANIFEST) or a volume's `DOS/SERVICES` directory with a valid `.dsig` of kind manifest by
-//!   the D-OS key (checked by the kernel, `vmo_verify`). Each is parsed strictly (`dman`), then
-//!   checked against the others: the image must be an embedded program, every `after` a known
-//!   service, every endpoint it connects to provided by one. Every decision (accept or refuse) is
-//!   measured into PCR 10 (`measure`), so an attestation shows what was granted.
+//! - **Manifests** come from three trusted places only: embedded in the verified kernel image
+//!   (startup tag MANIFEST), the immutable `sys:/services` & `sys:/tools` directories, or a
+//!   volume's `DOS/SERVICES` directory — every on-disk manifest requires a valid `.dsig` of kind
+//!   manifest by the D-OS key (checked by the kernel, `vmo_verify`). Each is parsed strictly
+//!   (`dman`), then checked against the others: the image must exist among embedded or verified
+//!   `sys:/bin` programs, every `after` a known service, every endpoint it connects to provided by
+//!   one. Every decision (accept or refuse) is measured into PCR 10 (`measure`), so an attestation
+//!   shows what was granted.
 //! - **Exact grants**: a service gets the handles its manifest names and nothing else: the log,
 //!   devices by class, program images by name, VMEX, POWER, directories of volumes (narrowed to
 //!   the rights granted) and channels to other services' endpoints; plus its control channel to
@@ -435,7 +437,8 @@ impl Mgr {
         let give = |hs: &mut Vec<SpawnHandle>, h: Handle, tag: u32| hs.push(SpawnHandle { handle: h, rights: sys::RIGHTS_SAME, tag, reserved: 0 });
         let close_all = |hs: &[SpawnHandle]| hs.iter().for_each(|h| { sys::handle_close(h.handle); });
         // The control channel to the manager: always.
-        let (ours, theirs) = sys::channel_pair().map_err(|e| format!("no channel: {}", sys::status(e)))?;
+        let (ours_raw, theirs) = sys::channel_pair().map_err(|e| format!("no channel: {}", sys::status(e)))?;
+        let ours = Owned::from_raw(ours_raw);
         give(&mut hs, theirs, proto::TAG_CONTROL);
         if m.log
             && let Some(h) = dup(startup(sys::TAG_LOG))
@@ -481,7 +484,13 @@ impl Mgr {
         // A channel to the manager itself (list, stop and restart services; power; app linking).
         let mut mgr_end = Owned::default();
         if m.manage_services || m.manage_power || m.manage_apps {
-            let (mine, theirs) = sys::channel_pair().map_err(|e| format!("no channel: {}", sys::status(e)))?;
+            let (mine, theirs) = match sys::channel_pair() {
+                Ok(p) => p,
+                Err(e) => {
+                    close_all(&hs);
+                    return Err(format!("no channel: {}", sys::status(e)));
+                }
+            };
             give(&mut hs, theirs, tool::TAG_MANAGER);
             mgr_end = Owned::from_raw(mine);
         }
@@ -561,7 +570,13 @@ impl Mgr {
                 k += 1;
             }
             if k > 0 {
-                let v = sys::vmo_create(names.len() as u64).map_err(|e| format!("no memory: {}", sys::status(e)))?;
+                let v = match sys::vmo_create(names.len() as u64) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        close_all(&hs);
+                        return Err(format!("no memory: {}", sys::status(e)));
+                    }
+                };
                 sys::vmo_write(v, 0, &names);
                 hs.push(SpawnHandle { handle: v, rights: sys::RIGHT_READ, tag: svc::TAG_ENDPOINT_NAMES, reserved: 0 });
             }
@@ -597,16 +612,27 @@ impl Mgr {
                 }
             }
             let mut out = [SpawnHandle::default(); fp::MAX_NS + 1];
-            let n = ns.finish(&mut out).map_err(|e| format!("namespace: {}", sys::status(e)))?;
+            let n = match ns.finish(&mut out) {
+                Ok(n) => n,
+                Err(e) => {
+                    close_all(&hs);
+                    return Err(format!("namespace: {}", sys::status(e)));
+                }
+            };
             hs.extend_from_slice(&out[..n]);
         }
         let limits = sys::Limits { memory: m.quota.memory, handles: m.quota.handles, threads: m.quota.threads };
         let args = self.svcs[i].args.clone().unwrap_or_else(|| m.args.clone());
-        let p = sys::spawn(startup(sys::TAG_PROC_SELF), image, m.name.as_bytes(), args.as_bytes(), &hs, &limits)
-            .map_err(|e| format!("spawn failed: {}", sys::status(e)))?;
+        let p = match sys::spawn(startup(sys::TAG_PROC_SELF), image, m.name.as_bytes(), args.as_bytes(), &hs, &limits) {
+            Ok(p) => p,
+            Err(e) => {
+                close_all(&hs);
+                return Err(format!("spawn failed: {}", sys::status(e)));
+            }
+        };
         let s = &mut self.svcs[i];
         s.proc = Owned::from_raw(p);
-        s.ctl = Owned::from_raw(ours);
+        s.ctl = ours;
         s.state = State::Running;
         s.starts += 1;
         s.on_exit = OnExit::Policy;
@@ -616,7 +642,7 @@ impl Mgr {
         }
         s.mgr = mgr_end;
         self.port.arm(p, sys::TERMINATED, (i as u64) << 8 | KEY_PROC);
-        self.port.arm(ours, sys::READABLE | sys::PEER_CLOSED, (i as u64) << 8 | KEY_CTL);
+        self.port.arm(ours_raw, sys::READABLE | sys::PEER_CLOSED, (i as u64) << 8 | KEY_CTL);
         self.order.retain(|&x| x != i);
         self.order.push(i);
         if m.kernel_log {

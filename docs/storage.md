@@ -4,7 +4,7 @@ Storage is entirely in user space: disk drivers, a storage service and filesyste
 
 **Code:** `user/devmgr/src/{blkserve,blk,ahci,nvme,virtio}.rs` (block drivers);
 `user/storaged/` (the service); `user/lib/fs/` (`dosfs`: GPT, FAT32, DFS, BLAKE3);
-`user/lib/libd/src/fs.rs` (file protocol, client, namespaces); `tools/dbuild` (`dbuild img`: host image tool, fsck).
+`user/lib/libd/src/{fs,install}.rs` (file protocol, namespaces, and `storaged.admin` installer client); `tools/dbuild` (`dbuild img`: host image tool, fsck).
 
 ## Processes
 
@@ -48,7 +48,7 @@ must be opt-in and verified by `readonly`.
   installed disk's `home` DFS volume (`sys` always stays immutable read-only, and live media never
   unlocks writes).
 - **Disk installer & partitioning (`storaged.admin`):** Capability-gated to `shell` and
-  `installer.dapp` (`Permission::StorageAdmin`, Operator-only; refused on live/optical media and
+  `oobe.dapp` (`Permission::StorageAdmin`, Operator-only; refused on live/optical media and
   under `ro` lock). Supports three modes planned and validated in `dosfs::install`:
   1. **Dual Boot (default):** Installs `sys` and `home` DFS volumes into unallocated GPT free space
      via `gpt::write_preserving()` without touching any existing OS partition, non-destructively
@@ -92,7 +92,7 @@ one: a cut in between leaves both names on the same data, never neither.
 
 ### Per-app namespaces
 
-A spawner builds a namespace from directory handles it holds (`dos::fs::NsBuilder`): startup
+A spawner builds a namespace from directory handles it holds (`libd::fs::NsBuilder`): startup
 handles tagged `TAG_NS + i` plus a VMO listing their paths. The program resolves absolute paths by
 longest prefix. There is no global root; anything not granted is unreachable.
 

@@ -4,8 +4,8 @@
 # and the device-manager protocol. A C binding of the same runtime is in user/include/libd.h.
 # no_std, no dependencies (CONTRIBUTING.md, "Dependencies").
 #
-# Linked into the program crates that use it (devmgr, storaged, fstest, ltest). dbuild also
-# builds it on its own as a static library with feature `capi` for C programs that include libd.h.
+# Linked into every Rust ring-3 program/service/driver crate. dbuild also builds it on its own
+# as a static library with feature `capi` for C programs that include libd.h.
 [package]
 name = "libd"
 version = "0.2.0"

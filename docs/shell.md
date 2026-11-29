@@ -4,11 +4,11 @@ What a person at the machine uses: the **terminal** owns the screen and the keyb
 **shell** runs one session on it, and **tools** are small programs the shell starts with exactly
 the paths typed. Commands pass **typed records** to each other, not byte streams.
 
-**Code:** `user/terminal/` (screen, line editor), `user/shell/` (`lib.rs`: the session, paths,
-tools and jobs; `cmds.rs`: built-in commands; `filter.rs`; `show.rs`: tables and values;
-`parse.rs`), `user/tools/` (the tools; manifests in `user/tools/manifests/`),
-`user/lib/libd/src/{rec,term,tool}.rs` (the protocols), `user/lib/dman/src/tool.rs` (tool
-manifests). **Test:** `shell`.
+**Code:** `user/terminal/` (screen, `vt.rs` VT100/xterm emulator, line editor), `user/shell/`
+(`lib.rs`: the session, paths, tools and jobs; `cmds.rs`: built-in commands; `ssh_cmd.rs`: SSH-2
+client; `filter.rs`; `show.rs`: tables and values; `parse.rs`), `user/tools/` (the tools;
+manifests in `user/tools/manifests/`), `user/lib/libd/src/{rec,term,tool}.rs` (the protocols),
+`user/lib/dman/src/tool.rs` (tool manifests). **Test:** `shell`.
 
 ```
 data ▸ list notes | where size > 1M | sort modified | take 3
@@ -24,7 +24,7 @@ data ▸ copy report.txt /backup
 | Process | Holds | Does not hold |
 |---|---|---|
 | `terminal` | the `display` device, `devmgr.input` | any file, endpoint or right of the session (offers `terminal.indicator` to `audio.dsvc` for the `[MIC LIVE]` badge, `terminal.display` to the compositor, which stops and restarts its drawing for a graphical session, and `terminal.view` to the terminal window) |
-| `shell` | its manifest: every volume (`namespace = ["*"]`, with `/home` scoped strictly to the active identity's `/home/<user>` directory on installed disks), `log.read`, `clock.time`, `audio.playback`, `audio.control`, `net.client`, `net.icmp`, `net.control`, `gpu.query`, `gpu.render`, `awmi.window`, `awmi.admin`, `awmi.query`, `identity.query`, `identity.admin`, `appmgr.query`, `appmgr.admin`, `storaged.admin`, a manager channel (`services`, `power`), the tools | the screen, the keyboard, the microphone, display modesetting, `identity.session`, `tpm-seal`, any other app's window pixels |
+| `shell` | its manifest: every volume (`namespace = ["*"]`, with `/home` scoped strictly to the active identity's `/home/<user>` directory on installed disks), `log.read`, `clock.time`, `audio.playback`, `audio.control`, `net.client`, `net.icmp`, `net.control`, `gpu.query`, `gpu.render`, `awmi.window`, `awmi.admin`, `awmi.query`, `identity.query`, `identity.admin`, `appmgr.query`, `appmgr.admin`, `storaged.admin`, `programs = ["dcmpl.dx"]`, `vmex = true`, a manager channel (`services`, `power`), the tools | the screen, the keyboard, the microphone, display modesetting, `identity.session`, `tpm-seal`, any other app's window pixels |
 | a tool | an output channel, one node per path argument with the rights its manifest declares, the log | the namespace, endpoints, anything else of the shell |
 
 The terminal and the shell are separate so that neither gets the other's authority: a bug in the
@@ -72,7 +72,8 @@ Session protocol (`libd::term`, endpoint `terminal.session`): `WRITE` text with 
 
 - **Names**: plain words, with the familiar names as aliases (`list`/`ls`/`dir`, `show`/`cat`,
   `copy`/`cp`, `move`/`mv`, `delete`/`rm`, `make`/`mkdir`, `create`/`touch`, `tasks`/`ps`,
-  `end`/`kill`, `time`/`date`, `go`/`cd`, `net`/`ip`). An unknown command suggests the closest
+  `objects`/`objs`, `end`/`kill`, `time`/`date`, `go`/`cd`, `audio`/`sound`, `net`/`ip`,
+  `clear`/`cls`, `help`/`?`). An unknown command suggests the closest
   name. `help` lists everything; `help <command>` shows its usage and, for a tool, the rights each
   parameter gives.
 - **Places**: there is no global root. `/` is the list of the session's places (`/home`, `/data`,
@@ -91,8 +92,9 @@ Session protocol (`libd::term`, endpoint `terminal.session`): `WRITE` text with 
 - **Built-ins** (they use the session's own grants): `go`, `places`, `tasks` (services through the
   manager, and jobs), `objects [job | service]` (handles held, through `process_handles`),
   `end`/`restart` (services through the manager), `log [source]`, `time`, `audio` (devices,
-  volume, mute/unmute, routing, test tone, mic policy; [audio.md](audio.md)), `net [check]` (`ip`,
-  link and IPv4 status; `check`: which step to the internet fails), `ping <host> [count]` (DNS +
+  volume, mute/unmute, routing, test tone, mic policy; [audio.md](audio.md)), `net [check | dhcp |
+  dns <ip|auto> [dns2] | static <ip> <mask> <gw> [dns1] [dns2]]` (`ip`, link and IPv4/DNS status
+  and configuration; `check`: which step to the internet fails), `ping <host> [count]` (DNS +
   ICMP echo, with a TCP reachability check when no reply comes), `tls <host> [port]` (TLS 1.3
   handshake & certificate verification against `/sys/certs/roots.der`), `ssh [user@]host [-p port]
   [-i key] [-y] [command...] | ssh probe <host> [port] | ssh keygen [path]` (in-tree SSH-2 client
@@ -106,9 +108,9 @@ Session protocol (`libd::term`, endpoint `terminal.session`): `WRITE` text with 
   text 100-200 | motion on|off]` (`awmi`: start the desktop, with the example apps too for `demo`,
   back with `Super+Esc` or `Ctrl+Alt+Esc`; `status`: the compositor's state; `lock`: engage the
   unforgeable lock screen; `theme`, `text`, `motion`: the accessibility settings;
-  [awmi.md](awmi.md), [ui.md](ui.md)), `identity [list | policy | create <name> [standard|operator]
-  | enroll <name> <pass> | switch <name> | lock-policy <idle_s> <sleep on|off>]` (`id`, `whoami`:
-  manage non-root D-OS identities, TPM-sealed credentials and lock policy;
+  [awmi.md](awmi.md), [ui.md](ui.md)), `identity [list | enroll <pass> | create <name> <display>
+  [standard|operator] | switch <name> [pass] | policy [idle <sec> | sleep on|off | boot on|off]]`
+  (`id`, `whoami`: manage non-root D-OS identities, TPM-sealed credentials and lock policy;
   [identity.md](identity.md)), `apps [list | launch <name> | stop <name> | perms <name> | grant
   <name> <perm> | revoke <name> <perm> | verify <path> | keep <path> [name] [prefix]]` (`app`:
   inspect, launch, stop, grant/revoke permissions on signed `.dapp` bundles, or pin a foreign
@@ -116,7 +118,7 @@ Session protocol (`libd::term`, endpoint `terminal.session`): `WRITE` text with 
   <disk> | plan <disk> [dual|whole|wipe [--confirm]] | delete-part <disk> <idx> --confirm | run
   <disk> [dual|whole|wipe [--confirm]]]` (dual-boot safe disk installer, whole-disk install, and
   partition management; [storage.md](storage.md)), `setup [status | skip | complete [lang] [kbd]
-  [tz] [skip|dhcp]]` (`oobe`: inspect, skip, or complete first-boot setup on installed disks),
+  [tz] [skip|dhcp|static]]` (`oobe`: inspect, skip, or complete first-boot setup on installed disks),
   `power off | restart | sleep` (the manager stops every service cleanly first), `clear`, `run <tool> [arguments]`.
 - **Foreign programs**: `run [--prefix <dir>] <file> [arguments]` with a file that is not a tool
   starts a Windows (PE) or Linux (ELF) program under D-CMPL, told apart by its header. It gets the
@@ -129,8 +131,8 @@ Session protocol (`libd::term`, endpoint `terminal.session`): `WRITE` text with 
 
 ## Tools and declared rights
 
-A tool is a program with a tool manifest, embedded in the kernel image and measured into PCR 10
-like a service manifest (`svc tool <name>`):
+A tool is a signed program on `sys:/bin/*.dx` with a signed tool manifest on `sys:/tools/*.dman`,
+verified by the kernel and measured into PCR 10 like a service manifest (`svc tool <name>`):
 
 ```toml
 kind = "tool"
@@ -181,6 +183,6 @@ the terminal; `uefi` sees the terminal take the framebuffer.
 - One session, one terminal; no second terminal or remote session yet.
 - Tools are only producers: a stage after `|` must be a filter.
 - Copying directories and moving a directory to another directory are not supported yet.
-- Typed lines go to the system log in clear text.
+- Ordinary typed lines go to the system log in clear text (`READ_SECRET` passphrase prompts are masked and omitted from both history and log).
 - Scripted input over the serial line is not supported (the kernel debugger owns COM1 input); the
   serial line carries the mirrored output.

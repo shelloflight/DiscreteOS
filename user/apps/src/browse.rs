@@ -998,7 +998,24 @@ fn start_page_html(engine: SearchEngine) -> String {
     )
 }
 
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn error_page_html(url: &str, err: &str) -> String {
+    let url = html_escape(url);
+    let err = html_escape(err);
     format!(
         "<!doctype html><html><head><title>Unable to Load</title>\
         <style>\
@@ -1227,6 +1244,18 @@ impl Browser {
         force_dl: bool,
         push_history: bool,
     ) {
+        self.navigate_url_inner(url, method, post_body, force_dl, push_history, 0);
+    }
+
+    fn navigate_url_inner(
+        &mut self,
+        url: Url,
+        method: Method,
+        post_body: Option<String>,
+        force_dl: bool,
+        push_history: bool,
+        js_depth: u8,
+    ) {
         let referer = self.tab().current_url.as_ref().map(Url::to_string_url);
         let url_s = url.to_string_url();
         self.tab_mut().addr = url_s.clone();
@@ -1417,11 +1446,12 @@ impl Browser {
                 }
                 self.dirty = true;
 
-                if let Some(nav) = pending_nav
+                if js_depth < 5
+                    && let Some(nav) = pending_nav
                     && let Some(next_u) = final_url.resolve(&nav)
                     && next_u != final_url
                 {
-                    self.navigate_url(next_u, Method::Get, None, false, true);
+                    self.navigate_url_inner(next_u, Method::Get, None, false, true, js_depth + 1);
                 }
             }
             Ok(FetchOutcome::ImagePage { final_url, security, width, height, pixels, .. }) => {
@@ -1437,8 +1467,13 @@ impl Browser {
                 tab.scroll_y = 0;
                 tab.invalidate_layout();
                 if push_history {
-                    tab.history.push(final_str);
-                    tab.hist_idx = tab.history.len() - 1;
+                    if tab.hist_idx + 1 < tab.history.len() {
+                        tab.history.truncate(tab.hist_idx + 1);
+                    }
+                    if tab.history.last() != Some(&final_str) {
+                        tab.history.push(final_str);
+                        tab.hist_idx = tab.history.len() - 1;
+                    }
                 }
                 self.dirty = true;
             }
@@ -1755,7 +1790,11 @@ impl Browser {
             draw_text_vcenter(c, font, text_clip, text_x, 14, false, false, muted, &ph, text_max_x);
         } else {
             let addr = self.tab().addr.clone();
-            let caret_pos = self.caret.min(addr.len());
+            let mut caret_pos = self.caret.min(addr.len());
+            while caret_pos > 0 && !addr.is_char_boundary(caret_pos) {
+                caret_pos -= 1;
+            }
+            self.caret = caret_pos;
             let caret_px = font.measure(FontStyle::px(Face::Sans, 14), &addr[..caret_pos]) as i32;
             let scroll_x = if caret_px > text_box_w - 6 {
                 caret_px - (text_box_w - 6)
@@ -2093,8 +2132,20 @@ impl Browser {
                             self.omni_selected = !self.tab().addr.is_empty();
                         } else {
                             self.omni_selected = false;
-                            let rel_x = (x - (self.omni_rect.x + 26)).max(0);
-                            self.caret = font.index_at(FontStyle::px(Face::Sans, 14), &self.tab().addr, rel_x);
+                            let addr = &self.tab().addr;
+                            let mut caret_pos = self.caret.min(addr.len());
+                            while caret_pos > 0 && !addr.is_char_boundary(caret_pos) {
+                                caret_pos -= 1;
+                            }
+                            let text_box_w = (self.omni_rect.w as i32 - 38).max(40);
+                            let caret_px = font.measure(FontStyle::px(Face::Sans, 14), &addr[..caret_pos]) as i32;
+                            let scroll_x = if caret_px > text_box_w - 6 {
+                                caret_px - (text_box_w - 6)
+                            } else {
+                                0
+                            };
+                            let rel_x = (x - (self.omni_rect.x + 26) + scroll_x).max(0);
+                            self.caret = font.index_at(FontStyle::px(Face::Sans, 14), addr, rel_x);
                         }
                         self.dirty = true;
                         return;
@@ -2189,14 +2240,18 @@ impl Browser {
                     self.active_tab = i;
                     self.show_downloads = false;
                     self.focus = FocusTarget::None;
+                    self.caret = self.tab().addr.len();
                 }
             }
             ChromeAction::CloseTab(i) => {
                 if self.tabs.len() > 1 && i < self.tabs.len() {
                     self.tabs.remove(i);
-                    if self.active_tab >= self.tabs.len() {
+                    if i < self.active_tab {
+                        self.active_tab -= 1;
+                    } else if self.active_tab >= self.tabs.len() {
                         self.active_tab = self.tabs.len() - 1;
                     }
+                    self.caret = self.tab().addr.len();
                 }
             }
             ChromeAction::NewTab => {

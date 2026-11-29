@@ -108,6 +108,12 @@ struct OwnedCtx {
     ctx_id: u32,
 }
 
+struct OwnedSyncobj {
+    client_id: u32,
+    adapter_id: u32,
+    syncobj_id: u32,
+}
+
 struct Adapter {
     info: AdapterInfo,
     kms_res: KmsResourcesWire,
@@ -127,6 +133,7 @@ struct GpuSvc {
     owned_gems: Vec<OwnedGem>,
     owned_vms: Vec<OwnedVm>,
     owned_ctxs: Vec<OwnedCtx>,
+    owned_syncobjs: Vec<OwnedSyncobj>,
     revert_guard: ModeRevertGuard,
 }
 
@@ -567,6 +574,7 @@ impl GpuSvc {
             self.owned_gems.retain(|g| g.adapter_id != closed_id);
             self.owned_vms.retain(|v| v.adapter_id != closed_id);
             self.owned_ctxs.retain(|c| c.adapter_id != closed_id);
+            self.owned_syncobjs.retain(|s| s.adapter_id != closed_id);
             let _ = self.revert_guard.confirm(closed_id);
             self.broadcast_adapters_changed(closed_id);
         }
@@ -648,6 +656,25 @@ impl GpuSvc {
             {
                 let mut req = [0u8; HEADER];
                 Header { txid: 0, op: gpu::DRV_VM_DESTROY, status: 0, a: 0, b: u64::from(vm_id) }.put(&mut req);
+                let mut rep = [0u8; HEADER];
+                let _ = sys::channel_call(dch, &req, &mut rep, 2_000_000_000);
+            }
+        }
+
+        let syncobjs: Vec<(u32, u32)> = self
+            .owned_syncobjs
+            .iter()
+            .filter(|s| s.client_id == client_id)
+            .map(|s| (s.adapter_id, s.syncobj_id))
+            .collect();
+        self.owned_syncobjs.retain(|s| s.client_id != client_id);
+        for (aid, syncobj_id) in syncobjs {
+            if let Some(ad) = self.adapters.iter().find(|a| a.info.id == aid)
+                && let Backend::Pci { ch: dch, .. } = ad.backend
+                && dch != 0
+            {
+                let mut req = [0u8; HEADER];
+                Header { txid: 0, op: gpu::DRV_SYNCOBJ_DESTROY, status: 0, a: 0, b: u64::from(syncobj_id) }.put(&mut req);
                 let mut rep = [0u8; HEADER];
                 let _ = sys::channel_call(dch, &req, &mut rep, 2_000_000_000);
             }
@@ -902,6 +929,12 @@ impl GpuSvc {
         self.owned_ctxs
             .iter()
             .any(|c| c.client_id == client_id && c.adapter_id == adapter_id && c.ctx_id == ctx_id)
+    }
+
+    fn client_owns_syncobj(&self, client_id: u32, adapter_id: u32, syncobj_id: u32) -> bool {
+        self.owned_syncobjs
+            .iter()
+            .any(|s| s.client_id == client_id && s.adapter_id == adapter_id && s.syncobj_id == syncobj_id)
     }
 
     fn dispatch_client(&mut self, client_id: u32, ch: Handle, role: Role, h: Header, payload: &[u8], hnd: Handle) {
@@ -1461,6 +1494,20 @@ impl GpuSvc {
                             return;
                         }
                     }
+                    gpu::OP_SYNCOBJ_DESTROY => {
+                        let syncobj_id = h.b as u32;
+                        if !self.client_owns_syncobj(client_id, aid, syncobj_id) {
+                            Self::reply(ch, h.txid, h.op, sys::ERR_ACCESS_DENIED as i32, 0, 0, &[]);
+                            return;
+                        }
+                    }
+                    gpu::OP_SYNCOBJ_SIGNAL | gpu::OP_SYNCOBJ_WAIT => {
+                        let syncobj_id = (h.a >> 32) as u32;
+                        if !self.client_owns_syncobj(client_id, aid, syncobj_id) {
+                            Self::reply(ch, h.txid, h.op, sys::ERR_ACCESS_DENIED as i32, 0, 0, &[]);
+                            return;
+                        }
+                    }
                     gpu::OP_CTX_CREATE => {
                         let vm_id = h.b as u32;
                         if vm_id != 0 && !self.client_owns_vm(client_id, aid, vm_id) {
@@ -1532,6 +1579,15 @@ impl GpuSvc {
                                             let ctx_id = h.b as u32;
                                             self.owned_ctxs.retain(|c| !(c.adapter_id == aid && c.ctx_id == ctx_id));
                                         }
+                                        gpu::OP_SYNCOBJ_CREATE => self.owned_syncobjs.push(OwnedSyncobj {
+                                            client_id,
+                                            adapter_id: aid,
+                                            syncobj_id: dh.a as u32,
+                                        }),
+                                        gpu::OP_SYNCOBJ_DESTROY => {
+                                            let syncobj_id = h.b as u32;
+                                            self.owned_syncobjs.retain(|s| !(s.adapter_id == aid && s.syncobj_id == syncobj_id));
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1593,6 +1649,7 @@ fn main(s: *const Startup) -> i32 {
         owned_gems: Vec::new(),
         owned_vms: Vec::new(),
         owned_ctxs: Vec::new(),
+        owned_syncobjs: Vec::new(),
         revert_guard: ModeRevertGuard::new(),
     };
     svc.init_gop(disp_dev);

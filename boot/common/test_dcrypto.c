@@ -1,9 +1,8 @@
 /*
- * Host test of the boot loaders' verifier (dcrypto.c), built by build.ps1 (case crypto-host) with
- * the devbox's MinGW gcc:
+ * Host test of the boot loaders' verifier (dcrypto.c), built by dbuild (case crypto-host):
  *   test_dcrypto                          RFC 8032 / FIPS 180 vectors and rejection cases
  *   test_dcrypto <pubhex> <file> <dsig> <expect: ok|bad>
- *                                         cross-check: a .dsig made by the Rust signer (dosimg)
+ *                                         cross-check: a .dsig made by the Rust signer (dbuild img)
  */
 #include <stdio.h>
 #include <stdlib.h>

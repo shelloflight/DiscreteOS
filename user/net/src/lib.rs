@@ -4,10 +4,11 @@
 //!   `e1000e.ddrv`, `r8169.ddrv`) via zero-copy shared-memory `IoRing`s (TX + RX).
 //! - Runs the `dosnet::stack::NetStack` state machine (Ethernet II, ARP, IPv4, ICMPv4, UDP,
 //!   DHCPv4, DNS, TCP), automatically obtaining an IPv4 lease via DHCP when a NIC attaches.
-//! - Provides three capability-separated endpoints:
+//! - Provides four capability-separated endpoints:
 //!   - `net.client`:  DNS resolution, TCP streams, UDP sockets, interface status.
 //!   - `net.icmp`:    ICMP echo (`ping`), DNS resolution, interface status.
-//!   - `net.control`: interface status and DNS server configuration.
+//!   - `net.control`: interface status, IPv4/DHCP, and DNS server configuration.
+//!   - `net.status`:  read-only link and interface status.
 //!
 //!   Processes without `grants.net` receive no endpoints and cannot reach the network.
 

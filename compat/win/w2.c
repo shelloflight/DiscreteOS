@@ -1,7 +1,7 @@
 /*
  * W2 (docs/compat.md): an ordinary Windows console program built with MSVC and the static C
  * runtime (/MT): the CRT's own startup (heap, locks, TLS, FLS, command line, environment, stdio)
- * runs unchanged on D-CMPL's kernel32. Built by build.ps1 (cl /MT /EHsc /O2, Windows SDK);
+ * runs unchanged on D-CMPL's kernel32. Built by dbuild (cl /MT /EHsc /O2, Windows SDK);
  * run on D-OS with `dcmpl win w2.exe <args>` or `run w2.exe <args>` in the shell.
  *
  * Each check prints one line; the exit code is the number of failed checks (0 = all good).

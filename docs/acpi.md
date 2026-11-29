@@ -59,7 +59,7 @@ has:
    16 KiB and the interpreter recurses);
 2. loaded the DSDT (FADT `X_DSDT`/`DSDT`) and every SSDT;
 3. run `\_PIC(1)` (APIC mode) and `initialize`;
-4. evaluated `\_S5` and handed it to the power code (`power_set_s5`; a method works too);
+4. evaluated `\_S5` (`power_set_s5`) and `\_S3` (`power_set_s3`, methods work too);
 5. read the first present processor's `_CST`, `_CPC` and `_PSS`/`_PCT` (`aml::processor`) and
    configured idle states and performance control on every CPU ([power.md](power.md));
 6. set up the SCI (below).
@@ -71,8 +71,10 @@ ACPI: AML stack: deepest use 13 KiB of 128 KiB
 ACPI: SCI on IRQ 9; power button: fixed; 2 GPE(s) enabled, 0 wake-only
 ```
 
-Then it serves requests and events for ever. Before power-off, `power_off` asks it to run
-`\_TTS(5)` and `\_PTS(5)` (bounded wait; skipped in contexts that must not block, such as kdb).
+Then it serves requests and events for ever. Before power-off or S3 sleep, `power.c` asks it to run
+`\_TTS(5)`/`\_PTS(5)` or `\_TTS(3)`/`\_PTS(3)` (bounded wait; skipped in contexts that must not
+block, such as kdb), and upon S3 wake runs `\_PIC(1)`, `\_WAK(3)`, `\_TTS(0)`, and re-enables the
+SCI and GPEs.
 
 ### What firmware code may touch
 
@@ -118,8 +120,8 @@ the volumes durable, then `system_power`.
 
 - `aml-host` (host, `cargo test` in `kernel/aml`): unit tests on byte code built in the test (no
   ASL compiler needed); a mutation fuzzer (every truncation and 30 000 mutations of a built table);
-  and, on Windows, the build machine's own DSDT and SSDTs (dumped from `HKLM\HARDWARE\ACPI` into
-  `build\host\acpi`, never committed): loaded with no error, initialised, `\_S5`, the power button
+  and the build machine's own DSDT and SSDTs (dumped from `HKLM\HARDWARE\ACPI` on Windows or
+  `/sys/firmware/acpi/tables` on Linux when readable into `build/host/acpi`, never committed): loaded with no error, initialised, `\_S5`, the power button
   and TPM devices found, the TPM start `_DSM` listing and running function 1, every method run
   against simulated hardware (each one returns or fails cleanly), its processors' `_CST`, `_CPC`
   and `_PSS` read, and its SSDTs mutated on top of its DSDT. Processor objects are also read from
@@ -128,6 +130,7 @@ the volumes durable, then `system_power`.
   failure, the SCI is set up.
 - `powerbutton`: QEMU's `system_powerdown` reaches init through the SCI; clean shutdown and
   power-off.
+- `s3`: ACPI S3 suspend/resume exercising `\_TTS(3)`/`\_PTS(3)` and wake `\_PIC(1)`/`\_WAK(3)`/`\_TTS(0)` + SCI/GPE restore.
 - `poweroff`, `poweroff-uefi`: power-off with `\_PTS`.
 - `static`: clippy over `kernel/aml` and the kernel.
 
@@ -135,7 +138,7 @@ the volumes durable, then `system_power`.
 
 - No EmbeddedControl handler yet (laptops: battery, lid, many thermal zones), no SMBus, GPIO or
   GenericSerialBus regions, no dynamic table loading.
-- S3 sleep, wake events and device power states (`_PSx`, power resources) are not used yet.
+- Wake GPEs (`_PRW`) and device power states (`_PSx`, power resources) are not used yet.
 - `_OSC`/`_PDC` are not run: firmware that loads processor tables only after them (some Intel
   machines) shows no `_CST`.
 - `_PRT` interrupt routing is not used: devices use MSI/MSI-X.
