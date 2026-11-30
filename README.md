@@ -41,9 +41,9 @@ Windows x64 or Linux x64 with LLVM (Clang + LLD), NASM, Rust (rustup), and QEMU.
 
 # Linux
 
-./dbuild.sh  run  # build and boot in QEMU
+./dbuild.sh run  # build and boot in QEMU
 
-./dbuild.sh  test  # run the full test suite
+./dbuild.sh test  # run the full test suite
 
 ```
 
@@ -59,7 +59,7 @@ To try it on real hardware, see [docs/hardware.md](docs/hardware.md).
 
   
 
-[`docs/`](docs/README.md) has a page per subsystem for all D-OS documentation, start with [architecture](docs/architecture.md) and [building](docs/building.md).
+[`docs/`](docs/README.md) has a page per D-OS subsystem, start with [architecture](docs/architecture.md) and [building](docs/building.md).
 
   
 
