@@ -5,7 +5,9 @@
 A fast, secure and practical operating system for modern x86-64 machines, built from scratch.
 
 The Discrete Kernel (D-KRNL) is a capability based hybrid kernel written in C and Rust.
+
 D-OS code is all strictly in-tree; bootloaders, user space drivers, kernel, and the compatibility layer (D-CMPL).
+
 The goal of D-OS is to provide an easy to use, trustworthy, and extremely fast operating system alternative.
 
 D-OS is still quite early on in development (Nov 2025-Present) with the code only going open source recently, expect bugs.
