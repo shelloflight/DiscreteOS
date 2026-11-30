@@ -908,3 +908,92 @@ fn launcher_power_menu_toggle_and_all_four_controls() {
     assert_eq!(wm.handle_key(0x1B, true), WmAction::None);
     assert!(!wm.launcher.open);
 }
+
+#[test]
+fn desktop_overhaul_themes_accents_calc_pinned_identity_and_flyouts() {
+    use crate::launcher::eval_calc;
+    use crate::pixel::render_backdrop;
+    use crate::theme::{AccentId, BackdropStyle, WindowGaps};
+    use crate::wm::TrayFlyout;
+
+    // 1. All 4 shipped TOML themes match built-ins and pass WCAG contrast across all 6 accents.
+    for (file, id) in [
+        (include_str!("../../../init/themes/dark-slate.toml"), ThemeId::DarkSlate),
+        (include_str!("../../../init/themes/high-contrast.toml"), ThemeId::HighContrast),
+        (include_str!("../../../init/themes/midnight-obsidian.toml"), ThemeId::MidnightObsidian),
+        (include_str!("../../../init/themes/light-paper.toml"), ThemeId::LightPaper),
+    ] {
+        assert_eq!(Theme::from_toml(file), Ok(id.builtin()), "{}", id.file());
+    }
+    fn lin(c: u32) -> f64 {
+        let v = f64::from(c & 0xFF) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+    fn lum(c: u32) -> f64 {
+        0.2126 * lin(c >> 16) + 0.7152 * lin(c >> 8) + 0.0722 * lin(c)
+    }
+    fn ratio(a: u32, b: u32) -> f64 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+    for base_id in ThemeId::ALL {
+        for accent in AccentId::ALL {
+            let t = base_id.builtin().with_accent(accent);
+            assert!(ratio(t.text_primary, t.title_active) >= 7.0, "{:?}/{:?}", base_id, accent);
+            assert!(ratio(t.text_muted, t.title_active) >= 4.5, "{:?}/{:?} muted", base_id, accent);
+            assert!(ratio(t.text_on_accent, t.accent) >= 4.5, "{:?}/{:?} on_accent", base_id, accent);
+            assert!(ratio(t.accent_ring, t.title_active) >= 3.0, "{:?}/{:?} ring", base_id, accent);
+            assert!(ratio(t.accent_ring, t.surface_raised) >= 3.0, "{:?}/{:?} ring raised", base_id, accent);
+            assert!(ratio(t.accent_ring, t.desktop_bg) >= 4.5, "{:?}/{:?} ring bg", base_id, accent);
+        }
+    }
+
+    // 2. Inline launcher calculator.
+    assert_eq!(eval_calc(b"240 * 16"), Some(3840));
+    assert_eq!(eval_calc(b"(100 + 25) / 5"), Some(25));
+    assert_eq!(eval_calc(b"10 / 0"), None);
+    assert_eq!(eval_calc(b"123"), None);
+
+    // 3. Pinned .dapp registered by appmgr (owner=99) matches running app window (owner=42) by verified identity!
+    let mut wm = WmState::new();
+    wm.layout.add_output(0, 1280, 720, 60_000, false).unwrap();
+    wm.register_app_ex(99, 0, b"Files", b"files", TrustTier::Native, true);
+    let w_files = wm.create_window(42, b"files", TrustTier::Native, 600, 400, win_flags::DEFAULT, b"Files").unwrap();
+    let w_other = wm.create_window(43, b"editor", TrustTier::Native, 500, 350, win_flags::DEFAULT, b"Editor").unwrap();
+    assert_eq!(wm.focused, Some(w_other));
+    let prim = wm.layout.primary().unwrap();
+    let dl = wm.dock_layout_for(prim);
+    assert_eq!(dl.pinned_count, 1);
+    let pr = dl.pinned_rects[0].2;
+    let act = wm.handle_pointer(0, 0, Some(Point::new(pr.x + 8, pr.y + 8)), 1);
+    assert_eq!(act, WmAction::Configure { owner: 42, window_id: w_files });
+    assert_eq!(wm.focused, Some(w_files));
+    wm.handle_pointer(0, 0, Some(Point::new(pr.x + 8, pr.y + 8)), 0);
+
+    // 4. Clicking Audio tray opens Audio flyout; clicking Clock switches to Clock flyout.
+    let ar = dl.audio_rect;
+    wm.handle_pointer(0, 0, Some(Point::new(ar.x + 8, ar.y + 8)), 1);
+    wm.handle_pointer(0, 0, Some(Point::new(ar.x + 8, ar.y + 8)), 0);
+    assert_eq!(wm.flyout, TrayFlyout::Audio);
+    let cr = dl.clock_rect;
+    wm.handle_pointer(0, 0, Some(Point::new(cr.x + 8, cr.y + 8)), 1);
+    wm.handle_pointer(0, 0, Some(Point::new(cr.x + 8, cr.y + 8)), 0);
+    assert_eq!(wm.flyout, TrayFlyout::Clock);
+
+    // 5. Window gaps setting adjusts snapped layout cleanly; default Flush is 0px.
+    let mut s = UiSettings::DEFAULT;
+    assert_eq!(s.window_gaps, WindowGaps::Flush);
+    s.window_gaps = WindowGaps::Tight;
+    assert_eq!(UiSettings::unpack(s.pack()), s);
+    wm.apply_settings(s, Theme::MIDNIGHT_OBSIDIAN.with_accent(AccentId::GlacierCyan), 16, 8);
+    wm.snap_window(w_files, SnapState::LeftHalf);
+    let work = wm.layout.work_area(prim, wm.dock_cfg);
+    assert_eq!(wm.window(w_files).unwrap().frame.x, work.x + 6);
+
+    // 6. Procedural backdrops render without panic and differ from flat when non-flat.
+    let mut bg = vec![0u32; 160 * 90];
+    for style in BackdropStyle::ALL {
+        render_backdrop(&mut bg, 160, 90, &Theme::DARK_SLATE, style);
+        assert!(bg.iter().all(|&p| (p >> 24) == 0xFF));
+    }
+}

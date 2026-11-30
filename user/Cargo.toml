@@ -38,6 +38,7 @@ exclude = [
     "lib/net",
     "lib/vk",
     "lib/web",
+    "lib/pkg",
 ]
 
 [profile.dev]

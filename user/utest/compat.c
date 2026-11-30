@@ -186,6 +186,7 @@ void test_compat(void)
     EXPECT(run_dcmpl("l2", "linux l2"), 0);
     EXPECT(run_dcmpl("l3", "linux l3"), 0);
     EXPECT(run_dcmpl("l4", "linux l4"), 0);
+    EXPECT(run_dcmpl("l5", "linux l5"), 0);
 
     /* The PE parser against mutated images (EXEs and DLLs). */
     EXPECT(run_dcmpl("dcmpl", "pefuzz 20000"), 0);

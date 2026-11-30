@@ -18,6 +18,8 @@ pub enum TextRole {
     Title,
     /// The launcher's search field (larger).
     Large,
+    /// Large display typography (lock/login ambient clock).
+    Hero,
     /// A symbol from the monospace face's icon set (`icons()`), sized like an interface icon.
     Icon,
 }

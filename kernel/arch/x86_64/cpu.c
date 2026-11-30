@@ -63,6 +63,7 @@ void cpu_init(void)
     if (cpu.max_ext_leaf >= 0x80000001u) {
         cpuid(0x80000001u, 0, r);
         cpu.nx = bit(r[3], 20);
+        cpu.pdpe1gb = bit(r[3], 26);
     }
     if (cpu.max_ext_leaf >= 0x80000007u) {
         cpuid(0x80000007u, 0, r);

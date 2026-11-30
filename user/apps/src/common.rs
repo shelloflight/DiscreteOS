@@ -1,6 +1,7 @@
 //! Shared `dosui` + `awmi` application runner and `DRES` resource pack helper for native `.dapp` apps.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use dosapp::ResourcePack;
@@ -8,6 +9,7 @@ use dosawmi::{Canvas, Theme, UiSettings};
 use dosui::{FontText, Node, Ui, fonts};
 use libd::appmgr::TAG_APP_RESOURCES;
 use libd::awmi::{self as wire, Event, Window};
+use libd::proto::key as pkey;
 use libd::sys::{self, Handle};
 use libd::{Mapping, Port, Timer, println};
 
@@ -27,6 +29,10 @@ pub trait App {
         false
     }
     fn on_key(&mut self, _key: u32) -> bool {
+        false
+    }
+    /// Optional hook called after input to inspect/sync toolkit state (e.g. caret Ln/Col or programmatic focus).
+    fn sync_ui(&mut self, _ui: &mut Ui<Self::Msg>, _text: &FontText<'_>) -> bool {
         false
     }
 }
@@ -84,17 +90,38 @@ pub fn run_app<A: App>(name: &str, mut app: A, tick_ms: u64) -> i32 {
     let mut text = text_engine(ep, name);
     let mut theme = Theme::DARK_SLATE;
     let mut settings = UiSettings::DEFAULT;
-    // Drain initial EVT_SETTINGS sent on connect before creating the window.
-    while let Ok(Some(ev)) = wire::next_event(ep, 0) {
-        if let Event::Settings { settings: s, theme: th } = ev {
-            settings = UiSettings::unpack(s);
-            theme = Theme::decode(&th).unwrap_or(settings.theme.builtin());
-            text.scale = settings.text_scale;
+    let mut out_bounds: Option<(u32, u32)> = None;
+    let mut got_settings = false;
+    // Drain initial EVT_SETTINGS / EVT_SESSION sent on connect before creating the window.
+    // If AWMI hasn't delivered them yet, wait briefly so the initial window size uses the real scale.
+    let mut wait_ns = 50_000_000u64;
+    loop {
+        match wire::next_event(ep, if got_settings && out_bounds.is_some() { 0 } else { wait_ns }) {
+            Ok(Some(Event::Settings { settings: s, theme: th })) => {
+                settings = UiSettings::unpack(s);
+                theme = Theme::decode(&th).unwrap_or(settings.theme.builtin());
+                text.scale = settings.text_scale;
+                got_settings = true;
+                wait_ns = 10_000_000;
+            }
+            Ok(Some(Event::Session { active: true, width, height, .. })) if width >= 320 && height >= 240 => {
+                out_bounds = Some((width, height));
+                wait_ns = 10_000_000;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
         }
     }
     let (bw, bh) = app.size();
     let sc = u32::from(settings.text_scale);
-    let mut win = match Window::new(ep, bw * sc / 100, bh * sc / 100, wire::FLAGS_DEFAULT, app.title().as_bytes()) {
+    let (max_w, max_h) = match out_bounds {
+        Some((ow, oh)) => (ow.saturating_sub(48).max(320), oh.saturating_sub(110).max(240)),
+        None => (1440, 880),
+    };
+    let init_w = (bw * sc / 100).clamp(320, max_w);
+    let init_h = (bh * sc / 100).clamp(240, max_h);
+    let mut last_title = String::from(app.title());
+    let mut win = match Window::new(ep, init_w, init_h, wire::FLAGS_DEFAULT, last_title.as_bytes()) {
         Ok(w) => w,
         Err(e) => {
             println!("{}: cannot open window ({})", name, sys::status(e));
@@ -110,6 +137,15 @@ pub fn run_app<A: App>(name: &str, mut app: A, tick_ms: u64) -> i32 {
     let mut back: Vec<u32> = alloc::vec![theme.client_bg; (win.width as usize) * (win.height as usize)];
     let mut in_flight = false;
     let mut dirty = true;
+
+    let sync_title = |win: &mut Window, app: &A, last: &mut String| {
+        let cur = app.title();
+        if cur != last.as_str() {
+            last.clear();
+            last.push_str(cur);
+            let _ = win.set_title(last.as_bytes());
+        }
+    };
 
     let paint = |win: &mut Window, back: &mut Vec<u32>, ui: &mut Ui<A::Msg>, text: &mut FontText<'_>, in_flight: &mut bool, dirty: &mut bool| {
         if !*dirty || *in_flight {
@@ -166,11 +202,19 @@ pub fn run_app<A: App>(name: &str, mut app: A, tick_ms: u64) -> i32 {
     loop {
         let Some((k, _)) = port.wait(sys::WAIT_FOREVER) else { continue };
         if k == KEY_TICK {
+            ui.set_time(sys::clock_ns());
             if app.tick() {
+                if app.should_exit() {
+                    return 0;
+                }
+                sync_title(&mut win, &app, &mut last_title);
                 ui.set_view(app.view(), &text);
                 dirty = true;
-                paint(&mut win, &mut back, &mut ui, &mut text, &mut in_flight, &mut dirty);
             }
+            if ui.has_damage() || ui.animating() {
+                dirty = true;
+            }
+            paint(&mut win, &mut back, &mut ui, &mut text, &mut in_flight, &mut dirty);
             if let Some(t) = timer.as_ref() {
                 t.set(tick_ms * 1_000_000);
                 port.arm(t.0.raw(), sys::SIGNALED, KEY_TICK);
@@ -189,7 +233,12 @@ pub fn run_app<A: App>(name: &str, mut app: A, tick_ms: u64) -> i32 {
                     }
                     *view_dirty = true;
                 }
-                *dirty = true;
+                if app.sync_ui(ui, text) {
+                    *view_dirty = true;
+                }
+                if *view_dirty || ui.has_damage() || ui.animating() {
+                    *dirty = true;
+                }
             }
             false
         };
@@ -201,7 +250,13 @@ pub fn run_app<A: App>(name: &str, mut app: A, tick_ms: u64) -> i32 {
                         return 0;
                     }
                     if view_dirty {
+                        sync_title(&mut win, &app, &mut last_title);
                         ui.set_view(app.view(), &text);
+                        if app.sync_ui(&mut ui, &text) {
+                            sync_title(&mut win, &app, &mut last_title);
+                            ui.set_view(app.view(), &text);
+                        }
+                        dirty = true;
                     }
                     paint(&mut win, &mut back, &mut ui, &mut text, &mut in_flight, &mut dirty);
                     port.arm(ep, sys::READABLE | sys::PEER_CLOSED, KEY_WIN);
@@ -241,29 +296,50 @@ pub fn run_app<A: App>(name: &str, mut app: A, tick_ms: u64) -> i32 {
                         return 0;
                     }
                     ui.set_window_focus(focused);
-                    dirty = true;
+                    if ui.has_damage() {
+                        dirty = true;
+                    }
                 }
                 Event::Key { window, key } if window == win.id => {
                     if flush_move(&mut app, &mut ui, &text, &mut pending_move, &mut view_dirty, &mut dirty) {
                         return 0;
                     }
+                    if key & pkey::RELEASE != 0 {
+                        continue;
+                    }
                     if app.on_key(key) {
                         if app.should_exit() {
                             return 0;
                         }
+                        let _ = app.sync_ui(&mut ui, &text);
                         view_dirty = true;
                         dirty = true;
                         continue;
                     }
+                    let base = key & 0xFFFF;
+                    let is_paste = base == 0x16 || ((key & pkey::CTRL) != 0 && (base == u32::from(b'v') || base == u32::from(b'V')));
+                    if is_paste && let Ok(bytes) = wire::clipboard_get(ep)
+                        && let Ok(s) = core::str::from_utf8(&bytes)
+                    {
+                        ui.set_clipboard(String::from(s));
+                    }
                     let msgs = ui.key(key, &text);
+                    if let Some(copied) = ui.take_clipboard_out() {
+                        let _ = wire::clipboard_set(ep, copied.as_bytes());
+                    }
                     for m in msgs {
                         app.update(m);
                         if app.should_exit() {
                             return 0;
                         }
+                        view_dirty = true;
                     }
-                    view_dirty = true;
-                    dirty = true;
+                    if app.sync_ui(&mut ui, &text) {
+                        view_dirty = true;
+                    }
+                    if view_dirty || ui.has_damage() || ui.animating() {
+                        dirty = true;
+                    }
                 }
                 Event::Pointer { window, kind, x, y, buttons, wheel } if window == win.id => {
                     if kind == wire::PTR_MOVE && wheel == 0 {
@@ -279,9 +355,14 @@ pub fn run_app<A: App>(name: &str, mut app: A, tick_ms: u64) -> i32 {
                             if app.should_exit() {
                                 return 0;
                             }
+                            view_dirty = true;
                         }
-                        view_dirty = true;
-                        dirty = true;
+                        if app.sync_ui(&mut ui, &text) {
+                            view_dirty = true;
+                        }
+                        if view_dirty || ui.has_damage() || ui.animating() {
+                            dirty = true;
+                        }
                     }
                 }
                 Event::FrameDone { window, .. } if window == win.id => {

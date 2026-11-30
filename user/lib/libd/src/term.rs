@@ -63,6 +63,9 @@ pub const VIEW_KEY: u32 = 513;
 pub const VIEW_DAMAGE: u32 = 514;
 /// Viewer -> terminal (call): stop (the window closed); the terminal returns to its own screen size.
 pub const VIEW_DETACH: u32 = 515;
+/// Viewer -> terminal: scroll scrollback by `a as i64` lines (positive = older/up, negative = newer/down).
+/// Ignored while `RAW_MODE` is active so wheel scrolling never leaks keys into TUI apps.
+pub const VIEW_SCROLL: u32 = 518;
 
 /// Grid VMO layout: a header of `VIEW_HEADER` bytes (u32 little-endian: magic `DTVW`, columns,
 /// rows, cursor column, cursor row (`u32::MAX`: hidden), the attribute of the default colours),

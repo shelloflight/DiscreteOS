@@ -7,7 +7,7 @@ kernel thread.
 
 **Code:** `kernel/aml/` (the interpreter, `no_std` + `alloc`, no `unsafe`, host-testable),
 `kernel/rust/src/dev/acpi.rs` (the kernel side: tables, hardware access, the SCI, the power button),
-`kernel/arch/x86_64/acpi.c` (table discovery), `kernel/arch/x86_64/power.c` (S5, `acpi_mmio_map`).
+`kernel/arch/x86_64/acpi.c` (table discovery: RSDP/RSDT/XSDT, MADT, SRAT NUMA affinity), `kernel/arch/x86_64/tsc.c` (HPET and FADT PM-timer TSC calibration), `kernel/arch/x86_64/power.c` (S5/S3, `acpi_mmio_map`).
 
 ## The interpreter (`kernel/aml`)
 
@@ -131,6 +131,7 @@ the volumes durable, then `system_power`.
 - `powerbutton`: QEMU's `system_powerdown` reaches init through the SCI; clean shutdown and
   power-off.
 - `s3`: ACPI S3 suspend/resume exercising `\_TTS(3)`/`\_PTS(3)` and wake `\_PIC(1)`/`\_WAK(3)`/`\_TTS(0)` + SCI/GPE restore.
+- `smp-numa`: multi-node QEMU SRAT discovery, NUMA-aware PMM allocation, 1 GiB direct-map pages, and SMP scheduling across nodes; `fuzz`/`kasan-fuzz` fuzz the MADT and SRAT parsers alongside MCFG/DMAR/IVRS/TPM2/`\_S5`.
 - `poweroff`, `poweroff-uefi`: power-off with `\_PTS`.
 - `static`: clippy over `kernel/aml` and the kernel.
 

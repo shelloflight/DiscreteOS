@@ -61,6 +61,8 @@ struct percpu {
     struct thread  *post_list;       /* switched-out threads with work left (exit, migration) */
     struct ktimer   slice_timer;     /* round-robin preemption; armed only when needed */
     uint64_t        slice_end_ns;    /* when the current thread's slice ends */
+    struct ktimer   balance_timer;   /* periodic busy-CPU load balancing (armed only while non-idle) */
+    uint32_t        numa_node;       /* SRAT proximity node index (0 when absent) */
     struct timer_base timers;        /* this CPU's timers (ktime.c) */
     struct interrupt_frame *irq_frame;   /* innermost interrupt frame (watchdog backtraces) */
 
@@ -87,7 +89,7 @@ struct percpu {
     uint64_t        idle_count[CPUPM_MAX_CSTATES], idle_ns[CPUPM_MAX_CSTATES];
 
     /* stats */
-    uint64_t        switches, preemptions, irqs, timer_irqs, ipis, steals, tlb_flushes;
+    uint64_t        switches, preemptions, irqs, timer_irqs, ipis, steals, balances, tlb_flushes;
 };
 
 _Static_assert(offsetof(struct percpu, self) == 0, "percpu layout (GS:0)");

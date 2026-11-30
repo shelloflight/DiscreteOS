@@ -87,6 +87,8 @@ impl Laid {
 const TAG_COLUMN: u8 = 1;
 const TAG_ROW: u8 = 2;
 const TAG_SCROLL: u8 = 4;
+const TAG_TEXTAREA: u8 = 15;
+const MAX_TEXTAREA_BYTES: usize = 262_144;
 
 pub struct Ui<M> {
     root: Option<Node<M>>,
@@ -105,11 +107,16 @@ pub struct Ui<M> {
     pressed: Option<Key>,
     buttons: u8,
     carets: Vec<(Key, usize)>,
+    anchors: Vec<(Key, usize)>,
     scrolls: Vec<(Key, i32)>,
     content_h: Vec<(Key, u32)>,
     trans: Vec<(Key, u64)>,
     slider_drag: Option<Key>,
+    text_drag: Option<Key>,
     last_click: Option<(Key, u64)>,
+    clipboard_in: String,
+    clipboard_out: Option<String>,
+    active_cursor_lc: Option<(usize, usize)>,
 }
 
 fn find<T: Copy>(v: &[(Key, T)], key: Key) -> Option<T> {
@@ -300,7 +307,10 @@ impl Cx<'_> {
                     (self.text.width(*style, text) + p * 2, lh + p * 2)
                 }
             }
-            Kind::Button { label, .. } => (self.text.width(TextStyle::Label, label) + self.s(32), (self.lh(TextStyle::Label) + self.s(14)).max(self.s(32))),
+            Kind::Button { label, kind, .. } => match kind {
+                ButtonKind::Ghost => (self.text.width(TextStyle::Label, label) + self.s(18), (self.lh(TextStyle::Label) + self.s(10)).max(self.s(28))),
+                _ => (self.text.width(TextStyle::Label, label) + self.s(24), (self.lh(TextStyle::Label) + self.s(12)).max(self.s(30))),
+            },
             Kind::Checkbox { label, .. } => (self.s(24) + self.text.width(TextStyle::Body, label), self.lh(TextStyle::Body).max(self.s(16)) + self.s(10)),
             Kind::Toggle { label, .. } => (self.s(44) + self.text.width(TextStyle::Body, label), self.lh(TextStyle::Body).max(self.s(18)) + self.s(10)),
             Kind::Slider { .. } => (self.s(220), self.s(28)),
@@ -328,6 +338,9 @@ impl Cx<'_> {
                 let lh = self.lh(TextStyle::Body) + self.s(2);
                 (mw + (p + box_pad) * 2, lh * (lines as u32) + (p + box_pad) * 2)
             }
+            Kind::Badge { text, .. } => {
+                (self.text.width(TextStyle::Small, text) + self.s(16), (self.lh(TextStyle::Small) + self.s(8)).max(self.s(22)))
+            }
         };
         (self.length(n.width, w, 0), self.length(n.height, h, 0))
     }
@@ -342,6 +355,13 @@ impl Cx<'_> {
         let inner = rect.inset(p);
         match &n.kind {
             Kind::Column | Kind::Panel => {
+                // Keep children clipped inside their container so overflow never paints over sibling
+                // panels or status bars; leave a small margin inside Panel padding for focus rings.
+                let child_clip = if matches!(n.kind, Kind::Panel) {
+                    clip.intersect(rect.inset(p.saturating_sub(self.s(3).max(2))))
+                } else {
+                    clip.intersect(rect)
+                };
                 let sizes: Vec<(u32, u32)> = n.children.iter().map(|c| self.measure(c, inner.w)).collect();
                 let fills = n.children.iter().filter(|c| c.height == Length::Fill).count() as u32;
                 let fixed: u32 = n.children.iter().zip(&sizes).filter(|(c, _)| c.height != Length::Fill).map(|(_, s)| s.1).sum::<u32>()
@@ -369,39 +389,60 @@ impl Cx<'_> {
                         Align::End => inner.x + inner.w.saturating_sub(cw) as i32,
                         _ => inner.x,
                     };
-                    self.arrange(c, Rect::new(x, y, cw, ch), clip, me, key, i);
+                    self.arrange(c, Rect::new(x, y, cw, ch), child_clip, me, key, i);
                     y += ch as i32 + g;
                 }
             }
             Kind::Row => {
+                let child_clip = clip.intersect(rect);
                 let sizes: Vec<(u32, u32)> = n.children.iter().map(|c| self.measure(c, inner.w)).collect();
                 let fills = n.children.iter().filter(|c| c.width == Length::Fill).count() as u32;
-                let fixed: u32 = n.children.iter().zip(&sizes).filter(|(c, _)| c.width != Length::Fill).map(|(_, s)| s.0).sum::<u32>()
-                    + g.max(0) as u32 * n.children.len().saturating_sub(1) as u32;
-                let extra = inner.w.saturating_sub(fixed);
+                let total_gaps = g.max(0) as u32 * n.children.len().saturating_sub(1) as u32;
+                let avail_w = inner.w.saturating_sub(total_gaps);
+                let fixed_sum: u32 = n.children.iter().zip(&sizes).filter(|(c, _)| c.width != Length::Fill).map(|(_, s)| s.0).sum();
+                let has_content_fill = n.children.iter().any(|c| c.width == Length::Fill && !matches!(c.kind, Kind::Spacer));
+                let reserve_fill = if has_content_fill { (avail_w / 3).min(self.s(220)) } else { 0 };
+                let max_fixed = avail_w.saturating_sub(reserve_fill);
+                let shrink = fixed_sum > max_fixed && fixed_sum > 0;
+                let mut fixed_widths: Vec<u32> = Vec::with_capacity(n.children.len());
+                let mut actual_fixed = 0u32;
+                for (c, &(mw, _)) in n.children.iter().zip(&sizes) {
+                    if c.width == Length::Fill {
+                        fixed_widths.push(0);
+                    } else {
+                        let w = if shrink {
+                            ((u64::from(mw) * u64::from(max_fixed)) / u64::from(fixed_sum)) as u32
+                        } else {
+                            mw.min(avail_w)
+                        };
+                        fixed_widths.push(w);
+                        actual_fixed = actual_fixed.saturating_add(w);
+                    }
+                }
+                let extra = avail_w.saturating_sub(actual_fixed);
                 let mut x = inner.x;
                 let mut left = fills;
                 let mut pool = extra;
-                for (i, (c, &(mw, mh))) in n.children.iter().zip(&sizes).enumerate() {
+                for (i, (c, &(_, mh))) in n.children.iter().zip(&sizes).enumerate() {
                     let cw = if c.width == Length::Fill {
                         let share = if left <= 1 { pool } else { extra / fills };
                         left = left.saturating_sub(1);
                         pool = pool.saturating_sub(share);
                         share
                     } else {
-                        mw.min(inner.w)
+                        fixed_widths[i]
                     };
                     let ch = match c.height {
                         Length::Fill => inner.h,
-                        Length::Px(_) => mh.min(inner.h.max(mh)),
-                        Length::Auto => if n.align == Align::Stretch { inner.h } else { mh },
+                        Length::Px(_) => mh.min(inner.h),
+                        Length::Auto => if n.align == Align::Stretch { inner.h } else { mh.min(inner.h) },
                     };
                     let y = match n.align {
                         Align::Center => inner.y + (inner.h as i32 - ch as i32) / 2,
                         Align::End => inner.y + inner.h as i32 - ch as i32,
                         _ => inner.y,
                     };
-                    self.arrange(c, Rect::new(x, y, cw, ch), clip, me, key, i);
+                    self.arrange(c, Rect::new(x, y, cw, ch), child_clip, me, key, i);
                     x += cw as i32 + g;
                 }
             }
@@ -428,7 +469,12 @@ fn visual_hash<M>(n: &Node<M>) -> u64 {
         Kind::Checkbox { label, checked, .. } | Kind::Toggle { label, on: checked, .. } => h.bytes(label.as_bytes()).u64(u64::from(*checked)),
         Kind::Slider { value, min, max, .. } => h.u64(*value as u64).u64(*min as u64).u64(*max as u64),
         Kind::Input { value, placeholder, secret, .. } => h.bytes(value.as_bytes()).bytes(b"\0").bytes(placeholder.as_bytes()).u64(u64::from(*secret)),
-        Kind::TextArea { value, placeholder, .. } => h.bytes(value.as_bytes()).bytes(b"\0").bytes(placeholder.as_bytes()),
+        Kind::TextArea { value, placeholder, line_numbers, read_only, .. } => {
+            h.bytes(value.as_bytes())
+                .bytes(b"\0")
+                .bytes(placeholder.as_bytes())
+                .u64(u64::from(*line_numbers) | (u64::from(*read_only) << 1))
+        }
         Kind::Item { label, detail, selected, .. } => h.bytes(label.as_bytes()).bytes(b"\0").bytes(detail.as_bytes()).u64(u64::from(*selected)),
         Kind::Progress { permille } => h.u64(u64::from(*permille)),
         Kind::Image { width, height, pixels } => h.u64(u64::from(*width) | (u64::from(*height) << 32)).u64(Arc::as_ptr(pixels) as usize as u64),
@@ -442,6 +488,7 @@ fn visual_hash<M>(n: &Node<M>) -> u64 {
             }
             acc
         }
+        Kind::Badge { text, tone } => h.bytes(text.as_bytes()).u64(*tone as u64),
         _ => h,
     }
     .0
@@ -465,12 +512,57 @@ impl<M: Clone> Ui<M> {
             pressed: None,
             buttons: 0,
             carets: Vec::new(),
+            anchors: Vec::new(),
             scrolls: Vec::new(),
             content_h: Vec::new(),
             trans: Vec::new(),
             slider_drag: None,
+            text_drag: None,
             last_click: None,
+            clipboard_in: String::new(),
+            clipboard_out: None,
+            active_cursor_lc: None,
         }
+    }
+
+    /// Provide the latest system clipboard contents before dispatching a paste (`Ctrl+V`).
+    pub fn set_clipboard(&mut self, text: String) {
+        self.clipboard_in = text;
+    }
+
+    /// Take text copied/cut (`Ctrl+C`/`Ctrl+X`) by an `Input` or `TextArea` to push to the compositor clipboard.
+    pub fn take_clipboard_out(&mut self) -> Option<String> {
+        self.clipboard_out.take()
+    }
+
+    /// Programmatically move keyboard focus to a keyed control (e.g. `Ctrl+F` search input).
+    pub fn set_focus_key(&mut self, key: Key, text: &FontText<'_>) {
+        if let Some(idx) = self.index_of(key) {
+            self.focus = Some(key);
+            self.focus_visible = true;
+            self.scroll_into_view(idx, text);
+            self.restyle();
+        }
+    }
+
+    /// 1-based `(line, column)` of the active `TextArea` caret, if any.
+    pub fn active_line_col(&self) -> Option<(usize, usize)> {
+        self.active_cursor_lc
+    }
+
+    /// Move caret (and optional selection anchor) inside a keyed `TextArea` and scroll it into view.
+    pub fn set_textarea_caret(&mut self, key: Key, caret: usize, anchor: Option<usize>, value: &str, text: &FontText<'_>) {
+        let c = caret.min(value.len());
+        let c = (0..=c).rev().find(|&i| value.is_char_boundary(i)).unwrap_or(0);
+        let a = anchor.unwrap_or(c).min(value.len());
+        let a = (0..=a).rev().find(|&i| value.is_char_boundary(i)).unwrap_or(0);
+        set(&mut self.carets, key, c);
+        set(&mut self.anchors, key, a);
+        if let Some(idx) = self.index_of(key) {
+            let rect = self.laid[idx].rect;
+            self.ensure_textarea_visible(key, value, c, rect, text);
+        }
+        self.restyle();
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -553,6 +645,7 @@ impl<M: Clone> Ui<M> {
         }
         let laid = &self.laid;
         self.carets.retain(|e| alive(e.0, laid));
+        self.anchors.retain(|e| alive(e.0, laid));
         self.scrolls.retain(|e| alive(e.0, laid));
         self.compare(&old);
     }
@@ -593,12 +686,23 @@ impl<M: Clone> Ui<M> {
     /// State flags in a node's signature.
     fn state_of(&self, key: Key) -> u64 {
         let focused = self.focus == Some(key) && self.window_focused;
-        let mut s = u64::from(focused) | u64::from(focused && self.focus_visible) << 1 | u64::from(self.hover == Some(key)) << 2 | u64::from(self.pressed == Some(key)) << 3;
-        s |= u64::from(self.hover_amount(key) / 16) << 8;
+        let mut h = H::new().u64(
+            u64::from(focused)
+                | u64::from(focused && self.focus_visible) << 1
+                | u64::from(self.hover == Some(key)) << 2
+                | u64::from(self.pressed == Some(key)) << 3
+                | u64::from(self.hover_amount(key) / 16) << 8,
+        );
         if let Some(c) = find(&self.carets, key) {
-            s |= (c as u64) << 16;
+            h = h.u64(c as u64);
         }
-        s
+        if let Some(a) = find(&self.anchors, key) {
+            h = h.u64(a as u64 ^ 0xA5A5_5A5A);
+        }
+        if let Some(sc) = find(&self.scrolls, key) {
+            h = h.u64(sc as u64 ^ 0x55AA_55AA);
+        }
+        h.0
     }
 
     /// Recompute signatures after a state change (no relayout).
@@ -688,6 +792,32 @@ impl<M: Clone> Ui<M> {
 
     fn scroll_by(&mut self, scroll_idx: usize, dy: i32, text: &FontText<'_>) {
         let key = self.laid[scroll_idx].key;
+        if self.laid[scroll_idx].tag == TAG_TEXTAREA {
+            let rect = self.laid[scroll_idx].rect;
+            let lh = text.line_height(TextStyle::Mono).max(12) as i32;
+            let pad = (8 * u32::from(self.settings.text_scale) / 100) as i32;
+            let vis_h = (rect.h as i32 - pad * 2).max(lh);
+            let lines = self
+                .root
+                .as_ref()
+                .and_then(|r| {
+                    let mut nodes = Vec::new();
+                    flatten(r, &mut nodes);
+                    nodes.get(scroll_idx).and_then(|n| match &n.kind {
+                        Kind::TextArea { value, .. } => Some(value.bytes().filter(|&b| b == b'\n').count() as i32 + 1),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(1);
+            let max = (lines * lh - vis_h).max(0);
+            let off = find(&self.scrolls, key).unwrap_or(0);
+            let n = (off + dy).clamp(0, max);
+            if n != off {
+                set(&mut self.scrolls, key, n);
+                self.restyle();
+            }
+            return;
+        }
         let view_h = self.laid[scroll_idx].rect.h;
         let max = find(&self.content_h, key).unwrap_or(0).saturating_sub(view_h) as i32;
         let off = find(&self.scrolls, key).unwrap_or(0);
@@ -695,6 +825,81 @@ impl<M: Clone> Ui<M> {
         if n != off {
             set(&mut self.scrolls, key, n);
             self.relayout(text);
+        }
+    }
+
+    fn ensure_textarea_visible(&mut self, key: Key, value: &str, caret: usize, rect: Rect, text: &FontText<'_>) {
+        let lh = text.line_height(TextStyle::Mono).max(12) as i32;
+        let pad = (8 * u32::from(self.settings.text_scale) / 100) as i32;
+        let vis_h = (rect.h as i32 - pad * 2).max(lh);
+        let c = caret.min(value.len());
+        let caret_line = value[..c].bytes().filter(|&b| b == b'\n').count() as i32;
+        let total_lines = value.bytes().filter(|&b| b == b'\n').count() as i32 + 1;
+        let max_off = (total_lines * lh - vis_h).max(0);
+        let mut off = find(&self.scrolls, key).unwrap_or(0).clamp(0, max_off);
+        let cy_top = caret_line * lh;
+        let cy_bot = cy_top + lh;
+        if cy_top < off {
+            off = cy_top;
+        } else if cy_bot > off + vis_h {
+            off = cy_bot - vis_h;
+        }
+        set(&mut self.scrolls, key, off.clamp(0, max_off));
+    }
+
+    fn textarea_gutter_w(&self, value: &str, line_numbers: bool, text: &FontText<'_>) -> i32 {
+        if !line_numbers {
+            return 0;
+        }
+        let lines = value.bytes().filter(|&b| b == b'\n').count() + 1;
+        let digits = if lines >= 10000 { 5 } else if lines >= 1000 { 4 } else { 3 };
+        let cw = text.width(TextStyle::Mono, "0").max(7);
+        let pad = 12 * u32::from(self.settings.text_scale) / 100;
+        (cw * digits + pad) as i32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn textarea_hit(&self, value: &str, line_numbers: bool, rect: Rect, key: Key, x: i32, y: i32, text: &FontText<'_>) -> usize {
+        let st = text.style(TextStyle::Mono);
+        let pad = (8 * u32::from(self.settings.text_scale) / 100) as i32;
+        let gutter = self.textarea_gutter_w(value, line_numbers, text);
+        let lh = text.line_height(TextStyle::Mono).max(12) as i32;
+        let scroll_y = find(&self.scrolls, key).unwrap_or(0);
+        let target_line = ((y - rect.y - pad + scroll_y).max(0) / lh) as usize;
+        let mut off = 0usize;
+        let mut chosen = value.len();
+        for (cur_line, line) in value.split('\n').enumerate() {
+            if cur_line == target_line {
+                let col_b = text.engine.index_at(st, line, x - rect.x - pad - gutter);
+                chosen = (off + col_b).min(value.len());
+                break;
+            }
+            off += line.len() + 1;
+        }
+        chosen
+    }
+
+    fn input_hit(&self, value: &str, secret: bool, rect: Rect, key: Key, x: i32, text: &FontText<'_>) -> usize {
+        let st = text.style(TextStyle::Body);
+        let pad = (8 * u32::from(self.settings.text_scale) / 100) as i32;
+        let inner_w = rect.w.saturating_sub(pad as u32 * 2);
+        let caret = find(&self.carets, key).unwrap_or(value.len()).min(value.len());
+        let masked;
+        let (shown, shown_caret) = if secret {
+            masked = "*".repeat(value.chars().count());
+            (masked.as_str(), value[..caret].chars().count())
+        } else {
+            (value, caret)
+        };
+        let mut carets = Vec::new();
+        text.engine.caret_positions(st, shown, &mut carets);
+        let cx = (carets.iter().find(|e| e.0 >= shown_caret).map_or(0, |e| e.1) / 64) as i32;
+        let shift = (cx - inner_w as i32 + 4).max(0);
+        let i = text.engine.index_at(st, shown, x - rect.x - pad + shift);
+        if secret {
+            value.char_indices().nth(i).map_or(value.len(), |(b, _)| b)
+        } else {
+            i
         }
     }
 
@@ -706,12 +911,32 @@ impl<M: Clone> Ui<M> {
         }
         let base = key & 0xFFFF;
         let shift = key & k::SHIFT != 0;
+        let ctrl = key & k::CTRL != 0;
         let mods = key & (k::CTRL | k::ALT | k::SUPER);
-        if base == 0x09 && mods == 0 {
+        // Tab moves focus except when inside an editable TextArea without Shift (inserts 4 spaces).
+        let focused_is_editable_textarea = self.focus.and_then(|f| self.index_of(f)).is_some_and(|fi| {
+            self.laid[fi].tag == TAG_TEXTAREA
+                && self.root.as_ref().is_some_and(|r| {
+                    let mut nodes = Vec::new();
+                    flatten(r, &mut nodes);
+                    matches!(nodes.get(fi).map(|n| &n.kind), Some(Kind::TextArea { read_only: false, on_change: Some(_), .. }))
+                })
+        });
+        if base == 0x09 && mods == 0 && !(focused_is_editable_textarea && !shift) {
             self.focus_next(if shift { -1 } else { 1 }, text);
             return out;
         }
+        let is_ctrl = |ch: u8, ctl: u32| -> bool {
+            base == ctl || (ctrl && (base == u32::from(ch) || base == u32::from(ch.to_ascii_uppercase())))
+        };
         if (base == k::PAGE_UP || base == k::PAGE_DOWN) && mods == 0 {
+            if let Some(fi) = self.focus.and_then(|f| self.index_of(f))
+                && self.laid[fi].tag == TAG_TEXTAREA
+            {
+                let page = (self.laid[fi].rect.h as i32 * 8 / 10).max(24);
+                self.scroll_by(fi, if base == k::PAGE_UP { -page } else { page }, text);
+                return out;
+            }
             let sc = self.focus.and_then(|f| self.index_of(f)).and_then(|mut j| {
                 while j != 0 {
                     j = self.laid[j].parent;
@@ -734,8 +959,10 @@ impl<M: Clone> Ui<M> {
             return out;
         };
         let fkey = self.laid[fi].key;
+        let frect = self.laid[fi].rect;
         let root = self.root.take();
         let mut move_focus: Option<i32> = None;
+        let mut ensure_ta: Option<(String, usize)> = None;
         if let Some(root) = root.as_ref() {
             let mut nodes = Vec::new();
             flatten(root, &mut nodes);
@@ -761,100 +988,278 @@ impl<M: Clone> Ui<M> {
                             out.push(f(v));
                         }
                     }
-                    Kind::Input { value, on_change: Some(f), on_submit, .. } => {
+                    Kind::Input { value, secret, on_change: Some(f), on_submit, .. } => {
                         let caret = find(&self.carets, fkey).unwrap_or(value.len()).min(value.len());
                         let caret = (0..=caret).rev().find(|&i| value.is_char_boundary(i)).unwrap_or(0);
+                        let anchor = find(&self.anchors, fkey).unwrap_or(caret).min(value.len());
+                        let anchor = (0..=anchor).rev().find(|&i| value.is_char_boundary(i)).unwrap_or(caret);
+                        let (sel_lo, sel_hi) = if anchor < caret { (anchor, caret) } else { (caret, anchor) };
+                        let has_sel = sel_lo != sel_hi;
                         let prev = value[..caret].char_indices().last().map_or(0, |(i, _)| i);
                         let next = value[caret..].chars().next().map_or(caret, |c| caret + c.len_utf8());
-                        let (new_val, new_caret): (Option<String>, usize) = match base {
-                            0x0A | 0x0D => {
-                                if let Some(m) = on_submit {
-                                    out.push(m.clone());
-                                }
+                        let mut new_anchor = anchor;
+                        let (new_val, new_caret): (Option<String>, usize) = if is_ctrl(b'a', 0x01) {
+                            new_anchor = 0;
+                            (None, value.len())
+                        } else if is_ctrl(b'c', 0x03) {
+                            if !*secret && has_sel {
+                                self.clipboard_out = Some(String::from(&value[sel_lo..sel_hi]));
+                            }
+                            (None, caret)
+                        } else if is_ctrl(b'x', 0x18) {
+                            if !*secret && has_sel {
+                                self.clipboard_out = Some(String::from(&value[sel_lo..sel_hi]));
+                                new_anchor = sel_lo;
+                                (Some([&value[..sel_lo], &value[sel_hi..]].concat()), sel_lo)
+                            } else {
                                 (None, caret)
                             }
-                            0x08 if caret > 0 => (Some([&value[..prev], &value[caret..]].concat()), prev),
-                            k::DELETE if caret < value.len() => (Some([&value[..caret], &value[next..]].concat()), caret),
-                            k::LEFT => (None, prev),
-                            k::RIGHT => (None, next),
-                            k::HOME | 0x01 => (None, 0),
-                            k::END | 0x05 => (None, value.len()),
-                            0x15 => (Some(String::from(&value[caret..])), 0), // Ctrl+U: clear to the start
-                            0x20..=0x7E | 0xA0..=0xFF if mods == 0 && value.len() < 1024 => {
-                                let ch = char::from_u32(base).unwrap_or('?');
-                                let mut s = String::with_capacity(value.len() + ch.len_utf8());
-                                s.push_str(&value[..caret]);
-                                s.push(ch);
-                                s.push_str(&value[caret..]);
-                                (Some(s), caret + ch.len_utf8())
+                        } else if is_ctrl(b'v', 0x16) {
+                            if !self.clipboard_in.is_empty() {
+                                let clean: String = self.clipboard_in.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).take(1024).collect();
+                                let mut s = String::with_capacity((value.len() - (sel_hi - sel_lo) + clean.len()).min(1024));
+                                s.push_str(&value[..sel_lo]);
+                                let rem = 1024usize.saturating_sub(value.len() - (sel_hi - sel_lo));
+                                let take_end = (0..=clean.len().min(rem)).rev().find(|&i| clean.is_char_boundary(i)).unwrap_or(0);
+                                s.push_str(&clean[..take_end]);
+                                let nc = s.len();
+                                s.push_str(&value[sel_hi..]);
+                                new_anchor = nc;
+                                (Some(s), nc)
+                            } else {
+                                (None, caret)
                             }
-                            _ => (None, caret),
+                        } else {
+                            match base {
+                                0x0A | 0x0D => {
+                                    if let Some(m) = on_submit {
+                                        out.push(m.clone());
+                                    }
+                                    (None, caret)
+                                }
+                                0x08 => {
+                                    if has_sel {
+                                        new_anchor = sel_lo;
+                                        (Some([&value[..sel_lo], &value[sel_hi..]].concat()), sel_lo)
+                                    } else if caret > 0 {
+                                        new_anchor = prev;
+                                        (Some([&value[..prev], &value[caret..]].concat()), prev)
+                                    } else {
+                                        (None, caret)
+                                    }
+                                }
+                                k::DELETE => {
+                                    if has_sel {
+                                        new_anchor = sel_lo;
+                                        (Some([&value[..sel_lo], &value[sel_hi..]].concat()), sel_lo)
+                                    } else if caret < value.len() {
+                                        new_anchor = caret;
+                                        (Some([&value[..caret], &value[next..]].concat()), caret)
+                                    } else {
+                                        (None, caret)
+                                    }
+                                }
+                                k::LEFT => {
+                                    let nc = if !shift && has_sel { sel_lo } else { prev };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                k::RIGHT => {
+                                    let nc = if !shift && has_sel { sel_hi } else { next };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                k::HOME => {
+                                    if !shift { new_anchor = 0; }
+                                    (None, 0)
+                                }
+                                k::END | 0x05 => {
+                                    if !shift { new_anchor = value.len(); }
+                                    (None, value.len())
+                                }
+                                0x15 => {
+                                    new_anchor = 0;
+                                    (Some(String::from(&value[caret..])), 0)
+                                }
+                                0x20..=0x7E | 0xA0..=0xFF if mods == 0 && (value.len() - (sel_hi - sel_lo)) < 1024 => {
+                                    let ch = char::from_u32(base).unwrap_or('?');
+                                    let mut s = String::with_capacity(value.len() + ch.len_utf8());
+                                    s.push_str(&value[..sel_lo]);
+                                    s.push(ch);
+                                    let nc = s.len();
+                                    s.push_str(&value[sel_hi..]);
+                                    new_anchor = nc;
+                                    (Some(s), nc)
+                                }
+                                _ => (None, caret),
+                            }
                         };
                         set(&mut self.carets, fkey, new_caret);
+                        set(&mut self.anchors, fkey, new_anchor);
                         if let Some(v) = new_val {
                             out.push(f(v));
                         }
                     }
-                    Kind::TextArea { value, on_change: Some(f), .. } => {
+                    Kind::TextArea { value, read_only, on_change, .. } => {
+                        let editable = !*read_only && on_change.is_some();
                         let caret = find(&self.carets, fkey).unwrap_or(value.len()).min(value.len());
                         let caret = (0..=caret).rev().find(|&i| value.is_char_boundary(i)).unwrap_or(0);
+                        let anchor = find(&self.anchors, fkey).unwrap_or(caret).min(value.len());
+                        let anchor = (0..=anchor).rev().find(|&i| value.is_char_boundary(i)).unwrap_or(caret);
+                        let (sel_lo, sel_hi) = if anchor < caret { (anchor, caret) } else { (caret, anchor) };
+                        let has_sel = sel_lo != sel_hi;
                         let prev = value[..caret].char_indices().last().map_or(0, |(i, _)| i);
                         let next = value[caret..].chars().next().map_or(caret, |c| caret + c.len_utf8());
                         let line_start = value[..caret].rfind('\n').map_or(0, |i| i + 1);
                         let line_end = value[caret..].find('\n').map_or(value.len(), |i| caret + i);
                         let col = value[line_start..caret].chars().count();
-                        let (new_val, new_caret): (Option<String>, usize) = match base {
-                            0x0A | 0x0D if mods == 0 && value.len() < 65536 => {
-                                let mut s = String::with_capacity(value.len() + 1);
-                                s.push_str(&value[..caret]);
-                                s.push('\n');
-                                s.push_str(&value[caret..]);
-                                (Some(s), caret + 1)
+                        let mut new_anchor = anchor;
+                        let (new_val, new_caret): (Option<String>, usize) = if is_ctrl(b'a', 0x01) {
+                            new_anchor = 0;
+                            (None, value.len())
+                        } else if is_ctrl(b'c', 0x03) {
+                            if has_sel {
+                                self.clipboard_out = Some(String::from(&value[sel_lo..sel_hi]));
                             }
-                            0x08 if caret > 0 => (Some([&value[..prev], &value[caret..]].concat()), prev),
-                            k::DELETE if caret < value.len() => (Some([&value[..caret], &value[next..]].concat()), caret),
-                            k::LEFT => (None, prev),
-                            k::RIGHT => (None, next),
-                            k::HOME => (None, line_start),
-                            k::END => (None, line_end),
-                            k::UP => {
-                                if line_start == 0 {
-                                    (None, 0)
-                                } else {
-                                    let prev_end = line_start - 1;
-                                    let prev_start = value[..prev_end].rfind('\n').map_or(0, |i| i + 1);
-                                    let target = value[prev_start..prev_end]
-                                        .char_indices()
-                                        .nth(col)
-                                        .map_or(prev_end, |(i, _)| prev_start + i);
-                                    (None, target)
+                            (None, caret)
+                        } else if is_ctrl(b'x', 0x18) && editable {
+                            if has_sel {
+                                self.clipboard_out = Some(String::from(&value[sel_lo..sel_hi]));
+                                new_anchor = sel_lo;
+                                (Some([&value[..sel_lo], &value[sel_hi..]].concat()), sel_lo)
+                            } else {
+                                (None, caret)
+                            }
+                        } else if is_ctrl(b'v', 0x16) && editable {
+                            if !self.clipboard_in.is_empty() {
+                                let rem = MAX_TEXTAREA_BYTES.saturating_sub(value.len() - (sel_hi - sel_lo));
+                                let take_end = (0..=self.clipboard_in.len().min(rem))
+                                    .rev()
+                                    .find(|&i| self.clipboard_in.is_char_boundary(i))
+                                    .unwrap_or(0);
+                                let mut s = String::with_capacity(value.len() - (sel_hi - sel_lo) + take_end);
+                                s.push_str(&value[..sel_lo]);
+                                s.push_str(&self.clipboard_in[..take_end]);
+                                let nc = s.len();
+                                s.push_str(&value[sel_hi..]);
+                                new_anchor = nc;
+                                (Some(s), nc)
+                            } else {
+                                (None, caret)
+                            }
+                        } else {
+                            match base {
+                                0x09 if mods == 0 && !shift && editable && (value.len() - (sel_hi - sel_lo) + 4) <= MAX_TEXTAREA_BYTES => {
+                                    let mut s = String::with_capacity(value.len() + 4);
+                                    s.push_str(&value[..sel_lo]);
+                                    s.push_str("    ");
+                                    let nc = s.len();
+                                    s.push_str(&value[sel_hi..]);
+                                    new_anchor = nc;
+                                    (Some(s), nc)
                                 }
-                            }
-                            k::DOWN => {
-                                if line_end >= value.len() {
-                                    (None, value.len())
-                                } else {
-                                    let next_start = line_end + 1;
-                                    let next_end = value[next_start..].find('\n').map_or(value.len(), |i| next_start + i);
-                                    let target = value[next_start..next_end]
-                                        .char_indices()
-                                        .nth(col)
-                                        .map_or(next_end, |(i, _)| next_start + i);
-                                    (None, target)
+                                0x0A | 0x0D if mods == 0 && editable && (value.len() - (sel_hi - sel_lo)) < MAX_TEXTAREA_BYTES => {
+                                    let mut s = String::with_capacity(value.len() + 1);
+                                    s.push_str(&value[..sel_lo]);
+                                    s.push('\n');
+                                    let nc = s.len();
+                                    s.push_str(&value[sel_hi..]);
+                                    new_anchor = nc;
+                                    (Some(s), nc)
                                 }
+                                0x08 if editable => {
+                                    if has_sel {
+                                        new_anchor = sel_lo;
+                                        (Some([&value[..sel_lo], &value[sel_hi..]].concat()), sel_lo)
+                                    } else if caret > 0 {
+                                        new_anchor = prev;
+                                        (Some([&value[..prev], &value[caret..]].concat()), prev)
+                                    } else {
+                                        (None, caret)
+                                    }
+                                }
+                                k::DELETE if editable => {
+                                    if has_sel {
+                                        new_anchor = sel_lo;
+                                        (Some([&value[..sel_lo], &value[sel_hi..]].concat()), sel_lo)
+                                    } else if caret < value.len() {
+                                        new_anchor = caret;
+                                        (Some([&value[..caret], &value[next..]].concat()), caret)
+                                    } else {
+                                        (None, caret)
+                                    }
+                                }
+                                k::LEFT => {
+                                    let nc = if !shift && has_sel { sel_lo } else { prev };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                k::RIGHT => {
+                                    let nc = if !shift && has_sel { sel_hi } else { next };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                k::HOME => {
+                                    let nc = if ctrl { 0 } else { line_start };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                k::END => {
+                                    let nc = if ctrl { value.len() } else { line_end };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                k::UP => {
+                                    let nc = if line_start == 0 {
+                                        0
+                                    } else {
+                                        let prev_end = line_start - 1;
+                                        let prev_start = value[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+                                        value[prev_start..prev_end]
+                                            .char_indices()
+                                            .nth(col)
+                                            .map_or(prev_end, |(i, _)| prev_start + i)
+                                    };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                k::DOWN => {
+                                    let nc = if line_end >= value.len() {
+                                        value.len()
+                                    } else {
+                                        let next_start = line_end + 1;
+                                        let next_end = value[next_start..].find('\n').map_or(value.len(), |i| next_start + i);
+                                        value[next_start..next_end]
+                                            .char_indices()
+                                            .nth(col)
+                                            .map_or(next_end, |(i, _)| next_start + i)
+                                    };
+                                    if !shift { new_anchor = nc; }
+                                    (None, nc)
+                                }
+                                0x20..=0x7E | 0xA0..=0xFF if mods == 0 && editable && (value.len() - (sel_hi - sel_lo)) < MAX_TEXTAREA_BYTES => {
+                                    let ch = char::from_u32(base).unwrap_or('?');
+                                    let mut s = String::with_capacity(value.len() + ch.len_utf8());
+                                    s.push_str(&value[..sel_lo]);
+                                    s.push(ch);
+                                    let nc = s.len();
+                                    s.push_str(&value[sel_hi..]);
+                                    new_anchor = nc;
+                                    (Some(s), nc)
+                                }
+                                _ => (None, caret),
                             }
-                            0x20..=0x7E | 0xA0..=0xFF if mods == 0 && value.len() < 65536 => {
-                                let ch = char::from_u32(base).unwrap_or('?');
-                                let mut s = String::with_capacity(value.len() + ch.len_utf8());
-                                s.push_str(&value[..caret]);
-                                s.push(ch);
-                                s.push_str(&value[caret..]);
-                                (Some(s), caret + ch.len_utf8())
-                            }
-                            _ => (None, caret),
                         };
                         set(&mut self.carets, fkey, new_caret);
-                        if let Some(v) = new_val {
+                        set(&mut self.anchors, fkey, new_anchor);
+                        let active_text = new_val.as_deref().unwrap_or(value.as_str());
+                        let c_clamped = new_caret.min(active_text.len());
+                        let ls = active_text[..c_clamped].rfind('\n').map_or(0, |i| i + 1);
+                        let ln = active_text[..c_clamped].bytes().filter(|&b| b == b'\n').count() + 1;
+                        let cl = active_text[ls..c_clamped].chars().count() + 1;
+                        self.active_cursor_lc = Some((ln, cl));
+                        ensure_ta = Some((String::from(active_text), new_caret));
+                        if let (Some(v), Some(f)) = (new_val, on_change) {
                             out.push(f(v));
                         }
                     }
@@ -868,6 +1273,9 @@ impl<M: Clone> Ui<M> {
             }
         }
         self.root = root;
+        if let Some((txt, nc)) = ensure_ta {
+            self.ensure_textarea_visible(fkey, &txt, nc, frect, text);
+        }
         match move_focus {
             Some(dir) => self.focus_next(dir, text),
             None => self.restyle(),
@@ -883,10 +1291,11 @@ impl<M: Clone> Ui<M> {
         self.buttons = buttons;
         let down = buttons & 1 != 0 && prev & 1 == 0;
         let up = buttons & 1 == 0 && prev & 1 != 0;
+        let right_down = buttons & 2 != 0 && prev & 2 == 0;
         let visible = |l: &Laid| l.rect.intersect(l.clip).contains_point(p);
         let target = self.laid.iter().rposition(|l| l.focusable && visible(l));
         if wheel != 0 {
-            if let Some(s) = self.laid.iter().rposition(|l| l.tag == TAG_SCROLL && visible(l)) {
+            if let Some(s) = self.laid.iter().rposition(|l| (l.tag == TAG_SCROLL || l.tag == TAG_TEXTAREA) && visible(l)) {
                 let step = (self.text_line(text) * 3) as i32;
                 self.scroll_by(s, -i32::from(wheel) * step, text);
             }
@@ -897,8 +1306,17 @@ impl<M: Clone> Ui<M> {
         if let Some(root) = root.as_ref() {
             let mut nodes = Vec::new();
             flatten(root, &mut nodes);
-            // Dragging a slider follows the pointer.
-            let drag = self.slider_drag.and_then(|kk| self.index_of(kk));
+            if right_down
+                && let Some(ti) = target
+                && let Some(n) = nodes.get(ti)
+                && let Kind::Item { on_secondary: Some(m), .. } = &n.kind
+            {
+                self.focus = Some(self.laid[ti].key);
+                self.focus_visible = false;
+                out.push(m.clone());
+            }
+            // Dragging a slider or text selection follows the pointer.
+            let drag = self.slider_drag.or(self.text_drag).and_then(|kk| self.index_of(kk));
             let act = if down { target } else { drag };
             if let Some(i) = act
                 && let Some(n) = nodes.get(i)
@@ -922,47 +1340,32 @@ impl<M: Clone> Ui<M> {
                             out.push(f(v));
                         }
                     }
-                    Kind::Input { value, secret, .. } if down => {
-                        let st = text.style(TextStyle::Body);
-                        let pad = (8 * u32::from(self.settings.text_scale) / 100) as i32;
-                        let masked;
-                        let shown = if *secret {
-                            masked = "*".repeat(value.chars().count());
-                            masked.as_str()
-                        } else {
-                            value.as_str()
-                        };
-                        let i = text.engine.index_at(st, shown, x - l.rect.x - pad);
-                        let idx = if *secret {
-                            value.char_indices().nth(i).map_or(value.len(), |(b, _)| b)
-                        } else {
-                            i
-                        };
+                    Kind::Input { value, secret, .. } if buttons & 1 != 0 => {
+                        let idx = self.input_hit(value, *secret, l.rect, l.key, x, text);
                         set(&mut self.carets, l.key, idx);
-                    }
-                    Kind::TextArea { value, .. } if down => {
-                        let st = text.style(TextStyle::Mono);
-                        let pad = (8 * u32::from(self.settings.text_scale) / 100) as i32;
-                        let lh = text.line_height(TextStyle::Mono).max(12) as i32;
-                        let scroll_y = find(&self.scrolls, l.key).unwrap_or(0);
-                        let target_line = ((y - l.rect.y - pad + scroll_y).max(0) / lh) as usize;
-                        let mut off = 0usize;
-                        let mut chosen = value.len();
-                        for (cur_line, line) in value.split('\n').enumerate() {
-                            if cur_line == target_line {
-                                let col_b = text.engine.index_at(st, line, x - l.rect.x - pad);
-                                chosen = (off + col_b).min(value.len());
-                                break;
-                            }
-                            off += line.len() + 1;
+                        if down {
+                            set(&mut self.anchors, l.key, idx);
+                            self.text_drag = Some(l.key);
                         }
+                    }
+                    Kind::TextArea { value, line_numbers, .. } if buttons & 1 != 0 => {
+                        let chosen = self.textarea_hit(value, *line_numbers, l.rect, l.key, x, y, text);
                         set(&mut self.carets, l.key, chosen);
+                        if down {
+                            set(&mut self.anchors, l.key, chosen);
+                            self.text_drag = Some(l.key);
+                        }
+                        let ls = value[..chosen].rfind('\n').map_or(0, |k| k + 1);
+                        let ln = value[..chosen].bytes().filter(|&b| b == b'\n').count() + 1;
+                        let cl = value[ls..chosen].chars().count() + 1;
+                        self.active_cursor_lc = Some((ln, cl));
                     }
                     _ => {}
                 }
             }
             if up {
                 self.slider_drag = None;
+                self.text_drag = None;
                 if let (Some(pk), Some(t)) = (self.pressed.take(), target)
                     && self.laid[t].key == pk
                     && let Some(n) = nodes.get(t)
@@ -1053,6 +1456,28 @@ impl<M: Clone> Ui<M> {
                     self.paint_node(canvas, text, n, l, clip);
                 }
             }
+            // Paint slim scrollbars over scrolled children.
+            for l in &self.laid {
+                if l.tag != TAG_SCROLL {
+                    continue;
+                }
+                let clip = r.intersect(l.clip);
+                if clip.intersect(l.rect).is_empty() {
+                    continue;
+                }
+                let ch = find(&self.content_h, l.key).unwrap_or(0);
+                if ch > l.rect.h && l.rect.h > 24 && l.rect.w > 12 {
+                    let max_off = ch.saturating_sub(l.rect.h);
+                    let off = find(&self.scrolls, l.key).unwrap_or(0).max(0) as u32;
+                    let track_h = l.rect.h.saturating_sub(8);
+                    let min_thumb = u64::from(track_h).min(18);
+                    let thumb_h = ((u64::from(track_h) * u64::from(l.rect.h)) / u64::from(ch)).clamp(min_thumb, u64::from(track_h)) as u32;
+                    let travel = track_h.saturating_sub(thumb_h);
+                    let ty = l.rect.y + 4 + ((u64::from(travel) * u64::from(off.min(max_off))) / u64::from(max_off.max(1))) as i32;
+                    let col = (0x78 << 24) | (self.theme.text_muted & 0x00FF_FFFF);
+                    canvas.fill_rounded_rect(clip, Rect::new(l.rect.x + l.rect.w as i32 - 5, ty, 4, thumb_h), 2, col, 0);
+                }
+            }
         }
         damage
     }
@@ -1096,18 +1521,38 @@ impl<M: Clone> Ui<M> {
             }
             Kind::Button { label, kind, on_press } => {
                 let enabled = on_press.is_some();
-                let (fill, border, fg) = match kind {
-                    ButtonKind::Primary => {
-                        let base = if pressed { t.accent_pressed } else { mix(t.accent, t.accent_hover, hov) };
-                        (base, 0, t.text_on_accent)
+                let (fill, border, fg) = if !enabled {
+                    match kind {
+                        ButtonKind::Ghost => (0, 0, t.text_muted),
+                        _ => (t.surface_raised, t.border_inactive, t.text_muted),
                     }
-                    ButtonKind::Secondary => (fade_alpha(t.btn_hover, hov), t.border_active, t.text_primary),
-                    ButtonKind::Danger => (fade_alpha(t.btn_hover, hov), t.ind_alert_red, t.ind_alert_red),
+                } else {
+                    match kind {
+                        ButtonKind::Primary => {
+                            let base = if pressed { t.accent_pressed } else { mix(t.accent, t.accent_hover, hov) };
+                            (base, 0, t.text_on_accent)
+                        }
+                        ButtonKind::Secondary => (fade_alpha(t.btn_hover, hov), t.border_active, t.text_primary),
+                        ButtonKind::Danger => (fade_alpha(t.btn_hover, hov), t.ind_alert_red, t.ind_alert_red),
+                        ButtonKind::Ghost => (fade_alpha(t.btn_hover, hov), 0, t.text_primary),
+                    }
                 };
-                let fg = if enabled { fg } else { t.text_muted };
                 c.fill_rounded_rect(clip, r, t.radius, fill, border);
                 let tw = text.width(TextStyle::Label, label).min(r.w.saturating_sub(s(16)));
                 text.draw_str(c, clip, r.x + (r.w.saturating_sub(tw) / 2) as i32, mid, label, TextStyle::Label, fg, r.w.saturating_sub(s(16)));
+            }
+            Kind::Badge { text: label, tone } => {
+                let (fg, border) = match tone {
+                    Tone::Primary => (t.text_primary, t.border_active),
+                    Tone::Muted => (t.text_muted, t.border_inactive),
+                    Tone::Accent => (t.accent_ring, t.accent_ring),
+                    Tone::Danger => (t.ind_alert_red, t.ind_alert_red),
+                    Tone::Ok => (t.status_ok, t.status_ok),
+                };
+                let fill = (0x24 << 24) | (border & 0x00FF_FFFF);
+                c.fill_rounded_rect(clip, r, r.h / 2, fill, (0x80 << 24) | (border & 0x00FF_FFFF));
+                let tw = text.width(TextStyle::Small, label).min(r.w.saturating_sub(s(10)));
+                text.draw_str(c, clip, r.x + (r.w.saturating_sub(tw) / 2) as i32, mid, label, TextStyle::Small, fg, r.w.saturating_sub(s(10)));
             }
             Kind::Checkbox { label, checked, .. } => {
                 let b = s(16);
@@ -1161,18 +1606,25 @@ impl<M: Clone> Ui<M> {
                 let inner = Rect::new(r.x + pad, r.y, r.w.saturating_sub(pad as u32 * 2), r.h).intersect(clip);
                 let st = text.style(TextStyle::Body);
                 let caret = find(&self.carets, l.key).unwrap_or(value.len()).min(value.len());
+                let anchor = find(&self.anchors, l.key).unwrap_or(caret).min(value.len());
                 let masked;
-                let (shown, shown_caret) = if *secret {
+                let (shown, shown_caret, shown_anchor) = if *secret {
                     masked = "*".repeat(value.chars().count());
-                    let cc = value[..caret].chars().count();
-                    (masked.as_str(), cc)
+                    (masked.as_str(), value[..caret].chars().count(), value[..anchor].chars().count())
                 } else {
-                    (value.as_str(), caret)
+                    (value.as_str(), caret, anchor)
                 };
                 let mut carets = Vec::new();
                 text.engine.caret_positions(st, shown, &mut carets);
                 let cx = (carets.iter().find(|e| e.0 >= shown_caret).map_or(0, |e| e.1) / 64) as i32;
+                let ax = (carets.iter().find(|e| e.0 >= shown_anchor).map_or(0, |e| e.1) / 64) as i32;
                 let shift = (cx - inner.w as i32 + 4).max(0);
+                let lh = text.line_height(TextStyle::Body) as i32;
+                if focused && ax != cx {
+                    let (lo, hi) = (ax.min(cx), ax.max(cx));
+                    let sel_col = (0x66 << 24) | (t.accent & 0x00FF_FFFF);
+                    c.fill_rect(inner, Rect::new(r.x + pad + lo - shift, mid - lh / 2 + 1, (hi - lo).max(1) as u32, (lh - 2).max(2) as u32), sel_col);
+                }
                 if shown.is_empty() {
                     text.draw_str(c, inner, r.x + pad, mid, placeholder, TextStyle::Body, t.text_muted, inner.w);
                 } else {
@@ -1189,44 +1641,89 @@ impl<M: Clone> Ui<M> {
                     );
                 }
                 if focused {
-                    let lh = text.line_height(TextStyle::Body) as i32;
                     c.fill_rect(inner, Rect::new(r.x + pad + cx - shift, mid - lh / 2 + 1, 2, (lh - 2).max(2) as u32), t.accent_ring);
                 }
             }
-            Kind::TextArea { value, placeholder, .. } => {
+            Kind::TextArea { value, placeholder, line_numbers, read_only, .. } => {
                 let border = if focused { t.accent_ring } else { mix(t.border_inactive, t.border_active, hov) };
                 c.fill_rounded_rect(clip, r, t.radius, t.input_bg, border);
                 if focused && t.focus_ring > 1 {
                     c.fill_rounded_rect(clip, r.inset(1), t.radius.saturating_sub(1), 0, border);
                 }
                 let pad = s(8) as i32;
+                let gutter = self.textarea_gutter_w(value, *line_numbers, text);
                 let inner = Rect::new(r.x + pad, r.y + pad, r.w.saturating_sub(pad as u32 * 2), r.h.saturating_sub(pad as u32 * 2)).intersect(clip);
+                let text_inner = Rect::new(r.x + pad + gutter, r.y + pad, r.w.saturating_sub((pad * 2 + gutter + 8).max(0) as u32), r.h.saturating_sub(pad as u32 * 2)).intersect(clip);
                 let st = text.style(TextStyle::Mono);
                 let lh = text.line_height(TextStyle::Mono).max(12) as i32;
                 let asc = text.metrics(TextStyle::Mono).ascent;
                 let caret = find(&self.carets, l.key).unwrap_or(value.len()).min(value.len());
-                let caret_line = value[..caret].bytes().filter(|&b| b == b'\n').count() as i32;
-                let vis_lines = (inner.h as i32 / lh).max(1);
-                let first_line = (caret_line - vis_lines + 1).max(0);
+                let anchor = find(&self.anchors, l.key).unwrap_or(caret).min(value.len());
+                let (sel_lo, sel_hi) = if anchor < caret { (anchor, caret) } else { (caret, anchor) };
+                let total_lines = value.bytes().filter(|&b| b == b'\n').count() as i32 + 1;
+                let vis_h = (r.h as i32 - pad * 2).max(lh);
+                let max_scroll = (total_lines * lh - vis_h).max(0);
+                let scroll_y = find(&self.scrolls, l.key).unwrap_or(0).clamp(0, max_scroll);
+                let first_line = (scroll_y / lh).max(0);
+                let sub_y = scroll_y % lh;
+                let vis_lines = (vis_h / lh) + 2;
+                if *line_numbers && gutter > 4 {
+                    let gx = r.x + pad + gutter - 5;
+                    c.fill_rect(inner, Rect::new(gx, r.y + pad, 1, r.h.saturating_sub(pad as u32 * 2)), t.border_inactive);
+                }
                 if value.is_empty() && !placeholder.is_empty() {
-                    text.draw_at(c, inner, r.x + pad, r.y + pad + asc, placeholder, st, t.text_muted, inner.w);
+                    text.draw_at(c, text_inner, r.x + pad + gutter, r.y + pad + asc, placeholder, st, t.text_muted, text_inner.w);
                 } else {
+                    let sel_col = (0x66 << 24) | (t.accent & 0x00FF_FFFF);
                     let mut off = 0usize;
+                    let mut num_buf = [0u8; 12];
                     for (idx, line) in value.split('\n').enumerate() {
                         let li = idx as i32;
-                        if li >= first_line && li < first_line + vis_lines + 1 {
-                            let y_top = r.y + pad + (li - first_line) * lh;
-                            text.draw_at(c, inner, r.x + pad, y_top + asc, line, st, t.text_primary, inner.w);
-                            if focused && caret >= off && caret <= off + line.len() {
-                                let local_c = caret - off;
-                                let mut carets = Vec::new();
+                        if li >= first_line && li <= first_line + vis_lines {
+                            let y_top = r.y + pad + (li - first_line) * lh - sub_y;
+                            if *line_numbers && gutter > 8 {
+                                let num_s = fmt_u32_buf((idx + 1) as u32, &mut num_buf);
+                                let nw = text.width(TextStyle::Mono, num_s);
+                                let nx = r.x + pad + gutter - 9 - nw as i32;
+                                text.draw_at(c, inner, nx, y_top + asc, num_s, st, t.text_muted, gutter as u32);
+                            }
+                            let line_end = off + line.len();
+                            let need_carets = (focused && caret >= off && caret <= line_end)
+                                || (focused && sel_lo != sel_hi && sel_hi > off && sel_lo <= line_end);
+                            let mut carets = Vec::new();
+                            if need_carets {
                                 text.engine.caret_positions(st, line, &mut carets);
+                            }
+                            if focused && sel_lo != sel_hi && sel_hi > off && sel_lo <= line_end {
+                                let a = sel_lo.saturating_sub(off).min(line.len());
+                                let b = sel_hi.saturating_sub(off).min(line.len());
+                                let x0 = (carets.iter().find(|e| e.0 >= a).map_or(0, |e| e.1) / 64) as i32;
+                                let mut x1 = (carets.iter().find(|e| e.0 >= b).map_or(0, |e| e.1) / 64) as i32;
+                                if sel_hi > line_end {
+                                    x1 += 8;
+                                }
+                                if x1 > x0 {
+                                    c.fill_rect(text_inner, Rect::new(r.x + pad + gutter + x0, y_top + 1, (x1 - x0) as u32, (lh - 1).max(2) as u32), sel_col);
+                                }
+                            }
+                            text.draw_at(c, text_inner, r.x + pad + gutter, y_top + asc, line, st, t.text_primary, text_inner.w);
+                            if focused && !*read_only && caret >= off && caret <= line_end {
+                                let local_c = caret - off;
                                 let cx = (carets.iter().find(|e| e.0 >= local_c).map_or(0, |e| e.1) / 64) as i32;
-                                c.fill_rect(inner, Rect::new(r.x + pad + cx, y_top + 1, 2, (lh - 2).max(2) as u32), t.accent_ring);
+                                c.fill_rect(text_inner, Rect::new(r.x + pad + gutter + cx, y_top + 1, 2, (lh - 2).max(2) as u32), t.accent_ring);
                             }
                         }
                         off += line.len() + 1;
                     }
+                }
+                if max_scroll > 0 && r.h > 20 {
+                    let track_h = r.h.saturating_sub(12);
+                    let total_h = (total_lines * lh).max(1) as u32;
+                    let min_thumb = u64::from(track_h).min(18);
+                    let thumb_h = ((u64::from(track_h) * u64::from(vis_h as u32)) / u64::from(total_h)).clamp(min_thumb, u64::from(track_h)) as u32;
+                    let travel = track_h.saturating_sub(thumb_h);
+                    let ty = r.y + 6 + ((u64::from(travel) * scroll_y as u64) / (max_scroll as u64).max(1)) as i32;
+                    c.fill_rounded_rect(clip, Rect::new(r.x + r.w as i32 - 7, ty, 4, thumb_h), 2, (0x88 << 24) | (t.text_muted & 0x00FF_FFFF), 0);
                 }
             }
             Kind::Item { label, detail, selected, .. } => {
@@ -1338,4 +1835,18 @@ impl<M: Clone> Ui<M> {
             }
         }
     }
+}
+
+fn fmt_u32_buf(mut v: u32, buf: &mut [u8; 12]) -> &str {
+    if v == 0 {
+        buf[11] = b'0';
+        return core::str::from_utf8(&buf[11..]).unwrap_or("0");
+    }
+    let mut i = 12usize;
+    while v > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("")
 }

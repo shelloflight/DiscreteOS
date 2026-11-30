@@ -1,5 +1,5 @@
 /*
- * D-OS user ABI, version 16 (C binding). Reference: docs/abi.md. A program built for version N runs
+ * D-OS user ABI, version 17 (C binding). Reference: docs/abi.md. A program built for version N runs
  * on any kernel whose version is at least N (syscall numbers and structures never change meaning).
  *
  * Every syscall: `syscall` with the number in RAX, arguments in RDI, RSI, RDX, R10, R8, R9.
@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DOS_ABI_VERSION 16
+#define DOS_ABI_VERSION 17
 
 typedef uint32_t dos_handle_t;
 #define DOS_HANDLE_INVALID 0u
@@ -126,6 +126,8 @@ enum {
     DOS_SYS_DEVICE_BAR_ADDR,
     /* ABI v16: TPM 2.0 credential sealing */
     DOS_SYS_TPM_SEAL, DOS_SYS_TPM_UNSEAL,
+    /* ABI v17: a copy of a VMO's committed pages */
+    DOS_SYS_VMO_CLONE,
     DOS_SYS_COUNT,
     DOS_SYS_KTEST_SMAP = 0xF000,     /* test kernels only */
     DOS_SYS_KTEST_SMEP = 0xF001,
@@ -301,6 +303,7 @@ static inline int64_t dos_vmo_create(uint64_t size) { return DOS_SC(DOS_SYS_VMO_
 static inline int64_t dos_vmo_read(dos_handle_t h, uint64_t off, void *buf, uint64_t n) { return DOS_SC(DOS_SYS_VMO_READ, h, off, buf, n, 0, 0); }
 static inline int64_t dos_vmo_write(dos_handle_t h, uint64_t off, const void *buf, uint64_t n) { return DOS_SC(DOS_SYS_VMO_WRITE, h, off, buf, n, 0, 0); }
 static inline int64_t dos_vmo_size(dos_handle_t h) { return DOS_SC(DOS_SYS_VMO_SIZE, h, 0, 0, 0, 0, 0); }
+static inline int64_t dos_vmo_clone(dos_handle_t h, uint64_t off, uint64_t len) { return DOS_SC(DOS_SYS_VMO_CLONE, h, off, len, 0, 0, 0); }
 static inline int64_t dos_vmar_map(dos_handle_t vmar, uint64_t offset, dos_handle_t vmo, uint64_t vmo_off, uint64_t len, uint32_t perms)
 { return DOS_SC(DOS_SYS_VMAR_MAP, vmar, offset, vmo, vmo_off, len, perms); }
 static inline int64_t dos_vmar_unmap(dos_handle_t vmar, uint64_t addr, uint64_t len) { return DOS_SC(DOS_SYS_VMAR_UNMAP, vmar, addr, len, 0, 0, 0); }

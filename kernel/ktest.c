@@ -151,6 +151,7 @@ const char *ktest_init_args(void)
 #if defined(KTEST_SELFTEST)
 
 #include "apic.h"
+#include "console.h"
 #include "cpu.h"
 #include "klog.h"
 #include "ktime.h"
@@ -258,9 +259,9 @@ static void test_string(void)
     CHECK(strcmp("a", "a") == 0 && strcmp("a", "b") < 0);
 }
 
-static void test_memory(void)
+static NOINLINE void test_memory(void)
 {
-    /* PMM: allocations are distinct, aligned, and freeing restores the count. */
+    /* PMM: allocations are distinct, aligned, and freeing restores the count (including per-CPU cache refill/drain). */
     uint64_t before = pmm_free_frames();
     uint64_t f1 = pmm_alloc(), f2 = pmm_alloc();
     CHECK(f1 && f2 && f1 != f2 && !(f1 & 0xFFF) && !(f2 & 0xFFF));
@@ -269,11 +270,22 @@ static void test_memory(void)
     pmm_free(f2);
     CHECK(pmm_free_frames() == before);
 
+    static uint64_t burst[80];
+    for (int i = 0; i < 80; i++) {
+        burst[i] = pmm_alloc();
+        CHECK(burst[i] != 0 && !(burst[i] & 0xFFF));
+    }
+    for (int i = 0; i < 80; i++)
+        pmm_free(burst[i]);
+    CHECK(pmm_free_frames() == before);
+
     /* VMM: kernel image is mapped at the expected physical address; NULL and the identity map are gone. */
     extern char __kernel_start[];
     CHECK(vmm_translate((uint64_t)(uintptr_t)__kernel_start) == KERNEL_PHYS(__kernel_start));
     CHECK(vmm_translate(0) == VMM_NOT_MAPPED);
     CHECK(vmm_translate(0x100000) == VMM_NOT_MAPPED);
+    if (cpu.pdpe1gb && pmm_total_frames() * PAGE_SIZE > HUGE_PAGE_SIZE)
+        CHECK(vmm_huge_pages() > 0);
     {   /* the direct map covers free memory (not the kernel image: a fixed address would move into it) */
         uint64_t f = pmm_alloc();
         CHECK(f && vmm_translate(PHYSMAP_BASE + f) == f);
@@ -313,12 +325,31 @@ static void test_memory(void)
     CHECK(a == b && b[0] == 0 && b[31] == 0);
     kfree(b);
 
-    /* Many allocations in one class span several slab pages. */
-    void *many[300];
+    /* Many allocations in one class span several slab pages; freeing returns empty slabs to PMM. */
+    static void *many[300];
     for (int i = 0; i < 300; i++)
         CHECK((many[i] = kmalloc(16)) != NULL);
     for (int i = 0; i < 300; i++)
         kfree(many[i]);
+
+    heap_drain_cpu(0);
+    uint64_t slabs_before = heap_slab_pages();
+    uint64_t frames_before = pmm_free_frames();
+    static void *reclaim[120];
+    for (int i = 0; i < 120; i++)
+        CHECK((reclaim[i] = kmalloc(1024)) != NULL);
+    uint64_t slabs_peak = heap_slab_pages();
+    CHECK(slabs_peak >= slabs_before + 30);           /* 120 x 1 KiB spans 40 slab pages */
+    for (int i = 0; i < 120; i++)
+        kfree(reclaim[i]);
+    uint64_t slabs_after_free = heap_slab_pages();
+    CHECK(slabs_after_free < slabs_peak);             /* empty slabs returned without manual drain */
+    heap_drain_cpu(0);
+    CHECK(heap_slab_pages() <= slabs_before);         /* every empty slab returned to PMM */
+    CHECK(pmm_free_frames() >= frames_before);
+    kprintf("  slab reclaim: %llu -> %llu peak -> %llu after free -> %llu after drain\n",
+            (unsigned long long)slabs_before, (unsigned long long)slabs_peak,
+            (unsigned long long)slabs_after_free, (unsigned long long)heap_slab_pages());
 }
 
 static uint64_t read_rflags(void)
@@ -362,6 +393,23 @@ static void test_time(void)
     uint64_t dt = time_ns() - t0;
     CHECK(dt >= 2 * NS_PER_MS && dt < 100 * NS_PER_MS);
     CHECK(time_cycles_to_ns(tsc_hz) > NS_PER_S - NS_PER_MS && time_cycles_to_ns(tsc_hz) < NS_PER_S + NS_PER_MS);
+
+    /* Verify TSC calibration fallbacks (HPET, ACPI PM timer, legacy PIT) and buffered COM1 TX. */
+    uint64_t hpet_hz = tsc_calibrate_hpet();
+    uint64_t pm_hz = tsc_calibrate_pmtimer();
+    uint64_t pit_hz = tsc_calibrate_pit();
+    CHECK(hpet_hz > 0 || pm_hz > 0 || pit_hz > 0);
+    kprintf("  tsc calibration: HPET %llu MHz, PM-timer %llu MHz, PIT %llu MHz (active %llu MHz)\n",
+            (unsigned long long)(hpet_hz / 1000000), (unsigned long long)(pm_hz / 1000000),
+            (unsigned long long)(pit_hz / 1000000), (unsigned long long)(tsc_hz / 1000000));
+    if (serial_present()) {
+        CHECK(serial_tx_buffered());
+        kprintf("  serial buffered TX check: emitting >16 bytes to exercise COM1 THRE refill interrupts\n");
+        thread_sleep_ns(5 * NS_PER_MS);
+        CHECK(serial_tx_irqs() > 0);
+        kprintf("  serial TX: buffered on, %llu THRE interrupts handled\n",
+                (unsigned long long)serial_tx_irqs());
+    }
 }
 
 static volatile int oneshot_hits, periodic_hits, selfcancel_hits;
@@ -1777,6 +1825,79 @@ static void test_balance(void)
             (unsigned long long)(speedup10 / 10), (unsigned long long)(speedup10 % 10));
 }
 
+/* --- periodic busy-CPU load balancing: even when every CPU is busy (none idle), overloaded
+ * run queues shed threads to less-loaded busy CPUs --- */
+static volatile int busy_bal_stop;
+
+static int busy_occupier(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&busy_bal_stop, __ATOMIC_RELAXED))
+        cpu_pause();
+    return 0;
+}
+
+static int busy_mover(void *arg)
+{
+    struct busy_job *j = arg;
+    kevent_wait(&go, WAIT_FOREVER);
+    thread_set_affinity(THREAD_AFFINITY_ALL);         /* starts on CPU 0 while every AP is busy */
+    uint64_t end = time_ns() + 120 * NS_PER_MS;
+    uint64_t seen = 0, x = 1;
+    while (time_ns() < end) {
+        for (int k = 0; k < 256; k++)
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+        seen |= THREAD_CPU(thread_cpu());
+    }
+    j->cpus_seen = seen;
+    j->sink = x;
+    return 0;
+}
+
+static void test_busy_balance(void)
+{
+    enum { M = 4 };
+    static struct busy_job movers[M];
+    struct thread *occ[MAX_CPUS] = { 0 };
+    struct thread *mt[M];
+
+    uint64_t bal0 = 0;
+    for (uint32_t c = 0; c < ncpu; c++)
+        bal0 += cpus[c]->balances;
+
+    /* Keep every AP non-idle so idle stealing cannot trigger. */
+    __atomic_store_n(&busy_bal_stop, 0, __ATOMIC_RELEASE);
+    for (uint32_t c = 1; c < ncpu; c++)
+        occ[c] = thread_create_on("smp.occ", busy_occupier, NULL, THREAD_PRIO_NORMAL, THREAD_CPU(c));
+
+    /* Queue M threads pinned to CPU 0 first; they widen affinity only after waking on CPU 0. */
+    kevent_reset(&go);
+    for (int i = 0; i < M; i++) {
+        movers[i] = (struct busy_job){ 0 };
+        mt[i] = thread_create_on("smp.move", busy_mover, &movers[i], THREAD_PRIO_NORMAL, THREAD_CPU(0));
+    }
+    thread_sleep_ns(5 * NS_PER_MS);
+    kevent_signal(&go);
+
+    uint64_t seen_all = 0;
+    for (int i = 0; i < M; i++) {
+        thread_join(mt[i]);
+        seen_all |= movers[i].cpus_seen;
+    }
+    __atomic_store_n(&busy_bal_stop, 1, __ATOMIC_RELEASE);
+    for (uint32_t c = 1; c < ncpu; c++)
+        thread_join(occ[c]);
+
+    uint64_t bal1 = 0;
+    for (uint32_t c = 0; c < ncpu; c++)
+        bal1 += cpus[c]->balances;
+
+    CHECK((seen_all & ~THREAD_CPU(0)) != 0);
+    CHECK(bal1 > bal0);
+    kprintf("  busy-CPU balance: %d CPU-0 jobs spread across mask %#llx (%llu periodic migrations)\n",
+            M, (unsigned long long)seen_all, (unsigned long long)(bal1 - bal0));
+}
+
 /* --- timers fire on the CPU that armed them, on time --- */
 static int sleeper_main(void *arg)
 {
@@ -1901,19 +2022,21 @@ void ktest_run(void)
         test_pingpong();
         test_tlb();
         test_balance();
+        test_busy_balance();
         test_timers();
         test_churn();
         test_wrap();
     }
-    uint64_t ipis = 0, steals = 0, flushes = 0;
+    uint64_t ipis = 0, steals = 0, balances = 0, flushes = 0;
     for (uint32_t c = 0; c < ncpu; c++) {
         ipis += cpus[c]->ipis;
         steals += cpus[c]->steals;
+        balances += cpus[c]->balances;
         flushes += cpus[c]->tlb_flushes;
     }
-    kprintf("  stats: %llu IPIs, %llu steals, %llu TLB shootdowns (%llu remote flushes)\n",
-            (unsigned long long)ipis, (unsigned long long)steals, (unsigned long long)smp_shootdowns(),
-            (unsigned long long)flushes);
+    kprintf("  stats: %llu IPIs, %llu steals, %llu balances, %llu TLB shootdowns (%llu remote flushes)\n",
+            (unsigned long long)ipis, (unsigned long long)steals, (unsigned long long)balances,
+            (unsigned long long)smp_shootdowns(), (unsigned long long)flushes);
     if (failures)
         kprintf("KTEST smp: FAILED (%d)\n", failures);
     else

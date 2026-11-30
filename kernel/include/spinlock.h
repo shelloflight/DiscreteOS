@@ -39,6 +39,7 @@ enum {
     LOCK_RANK_OBJECT  = 8,      /* Rust object layer: handle tables, VMARs (never nested) */
     LOCK_RANK_PROC_THREADS = 9, /* Rust: a process's list of user threads */
     LOCK_RANK_HEAP    = 10,
+    LOCK_RANK_HEAP_CPU = 11,    /* per-CPU slab object cache (nests inside heap on drain) */
     LOCK_RANK_KSTACK  = 15,     /* kernel-stack address allocator */
     LOCK_RANK_USPACE  = 18,     /* a user address space's page tables (taken under its VMAR lock) */
     LOCK_RANK_VMM     = 20,
@@ -46,6 +47,7 @@ enum {
     LOCK_RANK_IOMMU   = 25,     /* Rust: an IOMMU unit's tables and registers (takes the PMM lock) */
     LOCK_RANK_PCI     = 26,     /* Rust: legacy PCI configuration ports */
     LOCK_RANK_PMM     = 30,
+    LOCK_RANK_PMM_CPU = 31,     /* per-CPU PMM frame cache (nests inside PMM on drain) */
     LOCK_RANK_PORT    = 33,     /* Rust: a port's rings (posted from signal updates, no wait queue held) */
     LOCK_RANK_INTR    = 34,     /* a thread's interruptible-wait state (thread_interrupt) */
     LOCK_RANK_WAITQ   = 35,    /* wait queues inside mutex/semaphore/event */
@@ -53,6 +55,7 @@ enum {
     LOCK_RANK_SCHED   = 40,     /* per-CPU run queue */
     LOCK_RANK_TIMER   = 45,
     LOCK_RANK_CONSOLE = 50,
+    LOCK_RANK_SERIAL  = 55,     /* COM1 UART TX/RX ring and IER (taken under console_lk) */
     LOCK_RANK_KLOG    = 60,
     LOCK_RANK_LEAF    = 100,    /* takes no other lock while held */
 };

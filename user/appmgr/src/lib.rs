@@ -114,6 +114,44 @@ fn split_connect(payload: &[u8]) -> &[u8] {
     }
 }
 
+/// Resource limits a kept foreign app asks for in `<prefix>/.dcmpl/quota` (`memory = 2048M`,
+/// `threads = 256`, `handles = 8192`, `jit = true`), packed for `MGR_SPAWN_FOREIGN` (init clamps
+/// them to the foreign-app ceiling): memory in MiB (bits 0..32), threads (32..48), handles (48..64).
+/// Returns `(packed_limits, allow_jit)`. 0 = defaults.
+fn foreign_limits(prefix: &str) -> (u64, bool) {
+    if prefix.is_empty() || prefix == "/" {
+        return (0, false);
+    }
+    let mut p = String::from(prefix.trim_end_matches('/'));
+    p.push_str("/.dcmpl/quota");
+    let mut jit = ns_exists(format!("{}/.dcmpl/jit", prefix.trim_end_matches('/')).as_bytes());
+    let Ok(text) = read_ns_file(p.as_bytes(), 4096) else { return (0, jit) };
+    let (mut mem, mut thr, mut hnd) = (0u64, 0u64, 0u64);
+    for line in text.split(|&c| c == b'\n') {
+        let line = core::str::from_utf8(line).unwrap_or("");
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim().trim_matches('"');
+        if k == "jit" {
+            jit = matches!(v, "true" | "1" | "yes");
+            continue;
+        }
+        let (digits, mul) = match v.as_bytes().last() {
+            Some(b'G' | b'g') => (&v[..v.len() - 1], 1024),
+            Some(b'M' | b'm') => (&v[..v.len() - 1], 1),
+            _ => (v, 1),
+        };
+        let Ok(n) = digits.trim().parse::<u64>() else { continue };
+        match k {
+            "memory" => mem = (n * mul).min(0xFFFF_FFFF),
+            "threads" => thr = n.min(0xFFFF),
+            "handles" => hnd = n.min(0xFFFF),
+            _ => {}
+        }
+    }
+    (mem | (thr << 32) | (hnd << 48), jit)
+}
+
 fn read_ns_file(path: &[u8], max: usize) -> Result<Vec<u8>, i64> {
     let ns = fp::Namespace::get();
     let Some((dir, rest)) = ns.resolve(path) else {
@@ -133,6 +171,17 @@ fn read_ns_file(path: &[u8], max: usize) -> Result<Vec<u8>, i64> {
     })();
     let _ = d.into_handle();
     res
+}
+
+fn ns_exists(path: &[u8]) -> bool {
+    let ns = fp::Namespace::get();
+    let Some((dir, rest)) = ns.resolve(path) else {
+        return false;
+    };
+    let d = fp::Node::from(dir);
+    let ok = d.open(rest, 0, fp::R_READ).is_ok();
+    let _ = d.into_handle();
+    ok
 }
 
 fn kernel_verify_vmo(data: &[u8], sig: &[u8], expected_kind: u32, expected_name: Option<&str>) -> Result<Owned, i64> {
@@ -812,6 +861,7 @@ impl AppMgr {
     }
 
     fn keep_foreign_app(&mut self, name: &str, title: &str, path: &str, prefix: &str) -> Result<(), i64> {
+        let (path, prefix) = (&self.client_path(path), &self.client_path(prefix));
         if name.is_empty()
             || name.len() > 20
             || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -885,7 +935,32 @@ impl AppMgr {
         Ok(())
     }
 
+    /// A path as a client app sees it, in appmgr's own namespace: an app's `/home` is the active
+    /// identity's home (`/home/<name>` on the home volume, else `/data/home/<name>`), as built
+    /// in its namespace at launch. Other paths are the same in both views.
+    fn client_path(&self, p: &str) -> String {
+        let rest = if p == "/home" {
+            ""
+        } else if let Some(r) = p.strip_prefix("/home/") {
+            r
+        } else {
+            return String::from(p);
+        };
+        let active = self.active_identity();
+        let name = active.name_str();
+        let ns = fp::Namespace::get();
+        let on_home = ns.resolve(b"/home").is_some_and(|(h, _)| {
+            let n = fp::Node::from(h);
+            let ok = n.open(name.as_bytes(), fp::O_DIRECTORY, fp::R_READ).is_ok();
+            let _ = n.into_handle();
+            ok
+        });
+        let base = if on_home { format!("/home/{}", name) } else { format!("/data/home/{}", name) };
+        if rest.is_empty() { base } else { format!("{}/{}", base, rest) }
+    }
+
     fn run_foreign_once(&mut self, path: &str, prefix: &str) -> Result<(), i64> {
+        let (path, prefix) = (&self.client_path(path), &self.client_path(prefix));
         if path.is_empty() || !path.starts_with('/') || prefix == "/" {
             return Err(sys::ERR_INVALID_ARGS);
         }
@@ -988,6 +1063,7 @@ impl AppMgr {
                 }
             }
         }
+        let (limits, allow_jit) = foreign_limits(&fk.prefix);
         let mut argv = String::new();
         if !fk.prefix.is_empty() && fk.prefix != "/" {
             argv.push_str("--prefix ");
@@ -999,12 +1075,15 @@ impl AppMgr {
             argv.push_str(app_dir);
             argv.push(' ');
         }
+        if allow_jit {
+            argv.push_str("--jit ");
+        }
         argv.push_str(&fk.personality);
         argv.push(' ');
         argv.push_str(leaf);
 
         let mut req = alloc::vec![0u8; HEADER + app_name.len() + 1 + argv.len()];
-        Header { txid: 0, op: svc::MGR_SPAWN_FOREIGN, status: 0, a: u64::from(effective), b: 0 }.put(&mut req);
+        Header { txid: 0, op: svc::MGR_SPAWN_FOREIGN, status: 0, a: u64::from(effective), b: limits }.put(&mut req);
         req[HEADER..HEADER + app_name.len()].copy_from_slice(app_name.as_bytes());
         req[HEADER + app_name.len()] = 0;
         req[HEADER + app_name.len() + 1..].copy_from_slice(argv.as_bytes());
@@ -1303,10 +1382,14 @@ impl AppMgr {
                 (0, cnt, 0, Vec::new())
             }
             wire::OP_LAUNCH if role == Role::Admin => {
-                let Some(idx) = self.apps.iter().position(|a| a.manifest.name == name) else {
+                let (app_name, arg) = match payload.iter().position(|&b| b == 0) {
+                    Some(i) => (core::str::from_utf8(&payload[..i]).unwrap_or(""), &payload[i + 1..]),
+                    None => (name, &[][..]),
+                };
+                let Some(idx) = self.apps.iter().position(|a| a.manifest.name == app_name) else {
                     return (fp::ERR_NOT_FOUND, 0, 0, Vec::new());
                 };
-                match self.launch_app(idx, true, b"") {
+                match self.launch_app(idx, true, arg) {
                     Ok(code) => (0, code, 0, Vec::new()),
                     Err(e) => (e, 0, 0, Vec::new()),
                 }

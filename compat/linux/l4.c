@@ -216,19 +216,27 @@ int main(void) {
     wl_send_fd(sock, frame, 3, -1);
     wl_send_fd(sock, commit, 2, -1);
 
-    /* Read back xdg_toplevel.configure + xdg_surface.configure + wl_buffer.release + wl_callback.done. */
-    long ev_bytes = sys3(0, sock, (long)rbuf, sizeof(rbuf));
+    /* Read back xdg_toplevel.configure + xdg_surface.configure + wl_buffer.release + wl_callback.done:
+     * the callback comes when the frame is shown (or paced, for a surface not shown yet), so read
+     * until both arrived, waiting up to a second for each read. */
     int saw_buf_release = 0, saw_frame_done = 0;
-    long pos = 0;
-    while (pos + 8 <= ev_bytes) {
-        uint32_t oid = *(uint32_t *)(rbuf + pos);
-        uint32_t w1 = *(uint32_t *)(rbuf + pos + 4);
-        uint32_t sz = w1 >> 16;
-        uint16_t op = (uint16_t)(w1 & 0xFFFF);
-        if (sz < 8 || pos + (long)sz > ev_bytes) break;
-        if (oid == 12 && op == 0) saw_buf_release = 1;
-        if (oid == 13 && op == 0) saw_frame_done = 1;
-        pos += (long)sz;
+    long ev_bytes = 0, pos = 0;
+    for (int tries = 0; tries < 16 && !(saw_buf_release && saw_frame_done); tries++) {
+        struct { int fd; short events, revents; } pfd = { sock, 1, 0 };
+        if (sys3(7, (long)&pfd, 1, 1000) <= 0 || ev_bytes >= (long)sizeof(rbuf)) break;
+        long n = sys3(0, sock, (long)(rbuf + ev_bytes), (long)sizeof(rbuf) - ev_bytes);
+        if (n <= 0) break;
+        ev_bytes += n;
+        while (pos + 8 <= ev_bytes) {
+            uint32_t oid = *(uint32_t *)(rbuf + pos);
+            uint32_t w1 = *(uint32_t *)(rbuf + pos + 4);
+            uint32_t sz = w1 >> 16;
+            uint16_t op = (uint16_t)(w1 & 0xFFFF);
+            if (sz < 8 || pos + (long)sz > ev_bytes) break;
+            if (oid == 12 && op == 0) saw_buf_release = 1;
+            if (oid == 13 && op == 0) saw_frame_done = 1;
+            pos += (long)sz;
+        }
     }
     if (!saw_buf_release || !saw_frame_done) {
         puts_fd("L4: wayland commit/release FAILED\n");

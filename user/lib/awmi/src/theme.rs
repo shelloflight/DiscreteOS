@@ -127,17 +127,33 @@ pub enum ThemeId {
     #[default]
     DarkSlate = 0,
     HighContrast = 1,
+    MidnightObsidian = 2,
+    LightPaper = 3,
 }
 
 impl ThemeId {
+    pub const ALL: [ThemeId; 4] = [
+        ThemeId::DarkSlate,
+        ThemeId::MidnightObsidian,
+        ThemeId::LightPaper,
+        ThemeId::HighContrast,
+    ];
+
     pub const fn from_u8(v: u8) -> ThemeId {
-        if v == 1 { ThemeId::HighContrast } else { ThemeId::DarkSlate }
+        match v {
+            1 => ThemeId::HighContrast,
+            2 => ThemeId::MidnightObsidian,
+            3 => ThemeId::LightPaper,
+            _ => ThemeId::DarkSlate,
+        }
     }
 
     pub const fn builtin(self) -> Theme {
         match self {
             ThemeId::DarkSlate => Theme::DARK_SLATE,
             ThemeId::HighContrast => Theme::HIGH_CONTRAST,
+            ThemeId::MidnightObsidian => Theme::MIDNIGHT_OBSIDIAN,
+            ThemeId::LightPaper => Theme::LIGHT_PAPER,
         }
     }
 
@@ -146,6 +162,27 @@ impl ThemeId {
         match self {
             ThemeId::DarkSlate => "dark-slate.toml",
             ThemeId::HighContrast => "high-contrast.toml",
+            ThemeId::MidnightObsidian => "midnight-obsidian.toml",
+            ThemeId::LightPaper => "light-paper.toml",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            ThemeId::DarkSlate => "dark-slate",
+            ThemeId::HighContrast => "high-contrast",
+            ThemeId::MidnightObsidian => "midnight-obsidian",
+            ThemeId::LightPaper => "light-paper",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<ThemeId> {
+        match s {
+            "dark-slate" => Some(ThemeId::DarkSlate),
+            "high-contrast" => Some(ThemeId::HighContrast),
+            "midnight-obsidian" => Some(ThemeId::MidnightObsidian),
+            "light-paper" => Some(ThemeId::LightPaper),
+            _ => None,
         }
     }
 
@@ -153,6 +190,198 @@ impl ThemeId {
         match self {
             ThemeId::DarkSlate => "Dark Slate",
             ThemeId::HighContrast => "High Contrast",
+            ThemeId::MidnightObsidian => "Midnight Obsidian",
+            ThemeId::LightPaper => "Light Paper",
+        }
+    }
+
+    pub const fn is_light(self) -> bool {
+        matches!(self, ThemeId::LightPaper)
+    }
+}
+
+/// Curated WCAG-verified accent color palette (`UiSettings`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AccentId {
+    #[default]
+    DiscreteBlue = 0,
+    GlacierCyan = 1,
+    SageEmerald = 2,
+    WarmAmber = 3,
+    SoftViolet = 4,
+    SlateMono = 5,
+}
+
+impl AccentId {
+    pub const ALL: [AccentId; 6] = [
+        AccentId::DiscreteBlue,
+        AccentId::GlacierCyan,
+        AccentId::SageEmerald,
+        AccentId::WarmAmber,
+        AccentId::SoftViolet,
+        AccentId::SlateMono,
+    ];
+
+    pub const fn from_u8(v: u8) -> AccentId {
+        match v {
+            1 => AccentId::GlacierCyan,
+            2 => AccentId::SageEmerald,
+            3 => AccentId::WarmAmber,
+            4 => AccentId::SoftViolet,
+            5 => AccentId::SlateMono,
+            _ => AccentId::DiscreteBlue,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            AccentId::DiscreteBlue => "Discrete Blue",
+            AccentId::GlacierCyan => "Glacier Cyan",
+            AccentId::SageEmerald => "Sage Emerald",
+            AccentId::WarmAmber => "Warm Amber",
+            AccentId::SoftViolet => "Soft Violet",
+            AccentId::SlateMono => "Slate Mono",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            AccentId::DiscreteBlue => "discrete-blue",
+            AccentId::GlacierCyan => "glacier-cyan",
+            AccentId::SageEmerald => "sage-emerald",
+            AccentId::WarmAmber => "warm-amber",
+            AccentId::SoftViolet => "soft-violet",
+            AccentId::SlateMono => "slate-mono",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<AccentId> {
+        match s {
+            "discrete-blue" => Some(AccentId::DiscreteBlue),
+            "glacier-cyan" => Some(AccentId::GlacierCyan),
+            "sage-emerald" => Some(AccentId::SageEmerald),
+            "warm-amber" => Some(AccentId::WarmAmber),
+            "soft-violet" => Some(AccentId::SoftViolet),
+            "slate-mono" => Some(AccentId::SlateMono),
+            _ => None,
+        }
+    }
+}
+
+/// Cached procedural desktop backdrop style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BackdropStyle {
+    /// Subtle ambient horizon glow tinted with the active accent.
+    #[default]
+    HorizonGlow = 0,
+    /// Pure flat `desktop_bg`.
+    Flat = 1,
+    /// Precision architectural dot-grid over subtle vignette.
+    DotGrid = 2,
+    /// Subtle minimal topographic contour lines.
+    ContourMesh = 3,
+}
+
+impl BackdropStyle {
+    pub const ALL: [BackdropStyle; 4] = [
+        BackdropStyle::HorizonGlow,
+        BackdropStyle::DotGrid,
+        BackdropStyle::ContourMesh,
+        BackdropStyle::Flat,
+    ];
+
+    pub const fn from_u8(v: u8) -> BackdropStyle {
+        match v {
+            1 => BackdropStyle::Flat,
+            2 => BackdropStyle::DotGrid,
+            3 => BackdropStyle::ContourMesh,
+            _ => BackdropStyle::HorizonGlow,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            BackdropStyle::HorizonGlow => "Horizon Glow",
+            BackdropStyle::Flat => "Flat",
+            BackdropStyle::DotGrid => "Dot Grid",
+            BackdropStyle::ContourMesh => "Contour Mesh",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            BackdropStyle::HorizonGlow => "horizon-glow",
+            BackdropStyle::Flat => "flat",
+            BackdropStyle::DotGrid => "dot-grid",
+            BackdropStyle::ContourMesh => "contour-mesh",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<BackdropStyle> {
+        match s {
+            "horizon-glow" => Some(BackdropStyle::HorizonGlow),
+            "flat" => Some(BackdropStyle::Flat),
+            "dot-grid" => Some(BackdropStyle::DotGrid),
+            "contour-mesh" => Some(BackdropStyle::ContourMesh),
+            _ => None,
+        }
+    }
+}
+
+/// Optional spacing between snapped/tiled windows (0px flush by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WindowGaps {
+    #[default]
+    Flush = 0,
+    Tight = 1,
+    Balanced = 2,
+    Spacious = 3,
+}
+
+impl WindowGaps {
+    pub const ALL: [WindowGaps; 4] = [
+        WindowGaps::Flush,
+        WindowGaps::Tight,
+        WindowGaps::Balanced,
+        WindowGaps::Spacious,
+    ];
+
+    pub const fn from_u8(v: u8) -> WindowGaps {
+        match v {
+            1 => WindowGaps::Tight,
+            2 => WindowGaps::Balanced,
+            3 => WindowGaps::Spacious,
+            _ => WindowGaps::Flush,
+        }
+    }
+
+    pub const fn pixels(self) -> u32 {
+        match self {
+            WindowGaps::Flush => 0,
+            WindowGaps::Tight => 6,
+            WindowGaps::Balanced => 10,
+            WindowGaps::Spacious => 14,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            WindowGaps::Flush => "Flush (0 px)",
+            WindowGaps::Tight => "Tight (6 px)",
+            WindowGaps::Balanced => "Balanced (10 px)",
+            WindowGaps::Spacious => "Spacious (14 px)",
+        }
+    }
+
+    pub const fn from_pixels(px: u16) -> WindowGaps {
+        match px {
+            0 => WindowGaps::Flush,
+            1..=7 => WindowGaps::Tight,
+            8..=11 => WindowGaps::Balanced,
+            _ => WindowGaps::Spacious,
         }
     }
 }
@@ -251,6 +480,130 @@ impl Theme {
         focus_ring: 2,
         radius: 6,
     };
+
+    pub const MIDNIGHT_OBSIDIAN: Self = Self {
+        desktop_bg: hex(0x07080C),
+        desktop_subtle: hex(0x0B0D13),
+        title_active: hex(0x11131B),
+        title_inactive: hex(0x0C0E14),
+        client_bg: hex(0x0A0C12),
+        surface_raised: hex(0x151822),
+        input_bg: hex(0x080A0F),
+        border_active: hex(0x363D57),
+        border_inactive: hex(0x1D2130),
+        border_sandbox: hex(0xB87E24),
+        accent: hex(0x566087),
+        accent_hover: hex(0x616C98),
+        accent_pressed: hex(0x485070),
+        accent_ring: hex(0x838EB9),
+        accent_strong: hex(0xA7B0D2),
+        snap_preview_fill: argb(0x38, 0x56, 0x60, 0x87),
+        snap_preview_border: argb(0xCC, 0x83, 0x8E, 0xB9),
+        dock_bg: argb(0xE2, 0x0D, 0x0F, 0x16),
+        dock_border: argb(0xE0, 0x26, 0x2B, 0x3D),
+        dock_pill_active: argb(0xEC, 0x1E, 0x23, 0x34),
+        dock_pill_idle: argb(0x96, 0x14, 0x17, 0x22),
+        text_primary: hex(0xE8EAF2),
+        text_muted: hex(0x8C92A8),
+        text_on_accent: hex(0xFFFFFF),
+        trust_system: hex(0x838EB9),
+        trust_native: hex(0xA8ADBA),
+        trust_sandbox: hex(0xE5A93B),
+        ind_mic_live: hex(0x34D399),
+        ind_alert_red: hex(0xEF4444),
+        btn_hover: argb(0xCC, 0x23, 0x28, 0x3A),
+        btn_close_hover: argb(0xD8, 0xC0, 0x39, 0x39),
+        status_ok: hex(0x7CC69D),
+        status_off: hex(0x585E73),
+        overlay_dim: argb(0x78, 0x04, 0x05, 0x08),
+        focus_ring: 1,
+        radius: 8,
+    };
+
+    pub const LIGHT_PAPER: Self = Self {
+        desktop_bg: hex(0xE4E8F0),
+        desktop_subtle: hex(0xD8DEE9),
+        title_active: hex(0xF6F7FA),
+        title_inactive: hex(0xECEFF5),
+        client_bg: hex(0xFFFFFF),
+        surface_raised: hex(0xF3F5F9),
+        input_bg: hex(0xFFFFFF),
+        border_active: hex(0x7E89A8),
+        border_inactive: hex(0xCBD2E0),
+        border_sandbox: hex(0xB4690E),
+        accent: hex(0x424C72),
+        accent_hover: hex(0x4E5985),
+        accent_pressed: hex(0x363F60),
+        accent_ring: hex(0x3B4670),
+        accent_strong: hex(0x2A3356),
+        snap_preview_fill: argb(0x30, 0x42, 0x4C, 0x72),
+        snap_preview_border: argb(0xCC, 0x3B, 0x46, 0x70),
+        dock_bg: argb(0xE8, 0xF4, 0xF6, 0xFA),
+        dock_border: argb(0xE0, 0xC0, 0xC8, 0xDA),
+        dock_pill_active: argb(0xF0, 0xDD, 0xE3, 0xF0),
+        dock_pill_idle: argb(0xA0, 0xE7, 0xEB, 0xF4),
+        text_primary: hex(0x151822),
+        text_muted: hex(0x4E556B),
+        text_on_accent: hex(0xFFFFFF),
+        trust_system: hex(0x3B4670),
+        trust_native: hex(0x4E556B),
+        trust_sandbox: hex(0xB4690E),
+        ind_mic_live: hex(0x0F8A5F),
+        ind_alert_red: hex(0xC82828),
+        btn_hover: argb(0xCC, 0xDD, 0xE2, 0xEE),
+        btn_close_hover: argb(0xD8, 0xD0, 0x38, 0x38),
+        status_ok: hex(0x148058),
+        status_off: hex(0x7D859B),
+        overlay_dim: argb(0x52, 0x10, 0x14, 0x20),
+        focus_ring: 1,
+        radius: 8,
+    };
+
+    /// Returns true if the theme has a light surface luminance (e.g. Light Paper).
+    pub const fn is_light(&self) -> bool {
+        let r = (self.desktop_bg >> 16) & 0xFF;
+        let g = (self.desktop_bg >> 8) & 0xFF;
+        let b = self.desktop_bg & 0xFF;
+        (r * 299 + g * 587 + b * 114) > 128_000
+    }
+
+    /// Apply a curated WCAG-verified accent preset onto this base theme.
+    /// High-contrast themes adjust fill darkness and ring lightness to maintain high contrast.
+    pub const fn with_accent(mut self, accent: AccentId) -> Self {
+        if matches!(accent, AccentId::DiscreteBlue) {
+            return self;
+        }
+        let light = self.is_light();
+        let high_contrast = self.focus_ring >= 2 && !light;
+        let (fill, hover, pressed, ring, strong) = match (accent, light, high_contrast) {
+            (AccentId::DiscreteBlue, _, _) => unreachable!(),
+            (AccentId::GlacierCyan, false, false) => (hex(0x1D6B87), hex(0x237E9E), hex(0x16566E), hex(0x56B8D8), hex(0x8AD4EC)),
+            (AccentId::GlacierCyan, false, true) => (hex(0x145A73), hex(0x1D6B87), hex(0x0E465A), hex(0x9CE0F6), hex(0xC8EEFB)),
+            (AccentId::GlacierCyan, true, _) => (hex(0x145E78), hex(0x1B7190), hex(0x0F4C62), hex(0x125870), hex(0x0B4256)),
+            (AccentId::SageEmerald, false, false) => (hex(0x1E6E52), hex(0x258362), hex(0x175942), hex(0x4DC49B), hex(0x7EDBB9)),
+            (AccentId::SageEmerald, false, true) => (hex(0x165C43), hex(0x1E6E52), hex(0x0F4733), hex(0x8EE6C6), hex(0xBFF4E0)),
+            (AccentId::SageEmerald, true, _) => (hex(0x176147), hex(0x1E7657), hex(0x114E38), hex(0x145840), hex(0x0D412F)),
+            (AccentId::WarmAmber, false, false) => (hex(0x8C5616), hex(0xA3651C), hex(0x734510), hex(0xE2A24C), hex(0xF0BE78)),
+            (AccentId::WarmAmber, false, true) => (hex(0x784810), hex(0x8C5616), hex(0x60380B), hex(0xF5CA82), hex(0xFBE1B2)),
+            (AccentId::WarmAmber, true, _) => (hex(0x7E4C12), hex(0x945A16), hex(0x663C0D), hex(0x78470F), hex(0x5C350A)),
+            (AccentId::SoftViolet, false, false) => (hex(0x5E4D8C), hex(0x6E5BA3), hex(0x4C3D73), hex(0x9E8CD4), hex(0xBFB2E8)),
+            (AccentId::SoftViolet, false, true) => (hex(0x4B3C73), hex(0x5E4D8C), hex(0x3B2E5C), hex(0xC9BCEF), hex(0xE0D8F8)),
+            (AccentId::SoftViolet, true, _) => (hex(0x4F3F7B), hex(0x5F4D91), hex(0x3F3163), hex(0x493A73), hex(0x362A59)),
+            (AccentId::SlateMono, false, false) => (hex(0x505868), hex(0x60697B), hex(0x404754), hex(0x9AA3B5), hex(0xC2C9D6)),
+            (AccentId::SlateMono, false, true) => (hex(0x424957), hex(0x505868), hex(0x343A46), hex(0xD0D6E2), hex(0xE6EAF2)),
+            (AccentId::SlateMono, true, _) => (hex(0x3E4554), hex(0x4D5566), hex(0x303642), hex(0x3A414F), hex(0x262B36)),
+        };
+        self.accent = fill;
+        self.accent_hover = hover;
+        self.accent_pressed = pressed;
+        self.accent_ring = ring;
+        self.accent_strong = strong;
+        self.trust_system = ring;
+        let fill_a = if light { 0x30 } else { 0x38 };
+        self.snap_preview_fill = (fill_a << 24) | (fill & 0x00FF_FFFF);
+        self.snap_preview_border = if high_contrast { hex(0xFFFFFF) } else { (0xCC << 24) | (ring & 0x00FF_FFFF) };
+        self
+    }
 
     /// The wire form (`THEME_BYTES`): every colour (little-endian), then focus ring and radius.
     pub fn encode(&self, out: &mut [u8; THEME_BYTES]) {
@@ -412,8 +765,19 @@ impl DockConfig {
 
     /// The dock for a text line height.
     pub fn for_line_height(line_h: u32) -> Self {
+        Self::for_settings(line_h, false)
+    }
+
+    /// The dock for a text line height and compact-density preference.
+    pub fn for_settings(line_h: u32, compact: bool) -> Self {
         let mut d = Self::DEFAULT;
-        d.height = (line_h + 24).max(40);
+        if compact {
+            d.height = (line_h + 16).max(34);
+            d.margin_bottom = 6;
+            d.corner_r = 9;
+        } else {
+            d.height = (line_h + 24).max(40);
+        }
         d
     }
 

@@ -21,6 +21,8 @@ pub enum TextStyle {
     Large,
     /// Headings: 20 px Inter SemiBold.
     Heading,
+    /// Ambient display typography (lock/login clock): 54 px Inter SemiBold.
+    Hero,
     /// Terminal and code: 14 px Iosevka Term.
     Mono,
     /// Icons (Nerd Font symbols, one monospace cell wide): 26 px Iosevka Term, about 13 px wide.
@@ -35,6 +37,7 @@ impl TextStyle {
             TextStyle::Label => (Face::SansMedium, 13),
             TextStyle::Large => (Face::Sans, 16),
             TextStyle::Heading => (Face::SansSemiBold, 20),
+            TextStyle::Hero => (Face::SansSemiBold, 54),
             TextStyle::Mono => (Face::Mono, 14),
             TextStyle::Icon => (Face::Mono, 26),
         }
@@ -46,6 +49,7 @@ impl TextStyle {
             TextRole::Small => TextStyle::Small,
             TextRole::Title => TextStyle::Label,
             TextRole::Large => TextStyle::Large,
+            TextRole::Hero => TextStyle::Hero,
             TextRole::Icon => TextStyle::Icon,
         }
     }

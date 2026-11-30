@@ -3,8 +3,9 @@
  * identity map.
  *
  *  - Kernel image: 4 KiB pages, W^X per section (text R-X, rodata R, data/bss RW+NX), global.
- *  - Direct map: RAM (usable + ACPI) at PHYSMAP_BASE, RW+NX, 2 MiB pages where possible. The kernel
- *    image is excluded, so its code has no writable alias.
+ *  - Direct map: RAM (usable + ACPI) at PHYSMAP_BASE, RW+NX, 1 GiB pages (when the CPU has
+ *    PDPE1GB) and 2 MiB pages where possible. The kernel image is excluded, so its code has no
+ *    writable alias.
  *  - Nothing is mapped in the lower half: NULL and any user-range access fault.
  *  - Guard pages (stacks) are never mapped.
  * W^X is enforced on every mapping (KASSERT), and existing mappings are never silently replaced.
@@ -52,7 +53,7 @@ static uint64_t nx_bit;
 static struct { uint64_t va; const char *name; } guards[MAX_GUARDS];
 static unsigned guard_count;
 
-static uint64_t stat_tables, stat_large, stat_small, kernel_pdpts;
+static uint64_t stat_tables, stat_huge, stat_large, stat_small, kernel_pdpts;
 
 static inline uint64_t *table(uint64_t pa) { return (uint64_t *)phys_to_virt(pa); }
 static inline unsigned idx(uint64_t va, int level) { return (unsigned)(va >> (12 + 9 * (level - 1))) & 511; }
@@ -157,6 +158,19 @@ void vmm_map_page(uint64_t va, uint64_t pa, uint32_t flags)
 {
     if (!vmm_try_map_page(va, pa, flags))
         panic("VMM: out of memory for page tables");
+}
+
+/* 1 GiB mapping (PDPT leaf); returns false if anything already occupies that slot. */
+static bool map_huge(uint64_t va, uint64_t pa, uint32_t flags)
+{
+    check_wx(va, flags);
+    KASSERT(((va | pa) & (HUGE_PAGE_SIZE - 1)) == 0);
+    uint64_t *e = walk(va, 3, true);
+    if (!e || (*e & PTE_P))
+        return false;
+    *e = pa | leaf_bits(va, flags) | PTE_PS;
+    stat_huge++;
+    return true;
 }
 
 /* 2 MiB mapping; returns false if anything already occupies that slot. */
@@ -427,6 +441,11 @@ static void map_ram(uint64_t start, uint64_t end)
 {
     uint64_t p = start;
     while (p < end) {
+        if (cpu.pdpe1gb && !(p & (HUGE_PAGE_SIZE - 1)) && end - p >= HUGE_PAGE_SIZE &&
+            map_huge(PHYSMAP_BASE + p, p, VMM_W)) {
+            p += HUGE_PAGE_SIZE;
+            continue;
+        }
         if (!(p & (LARGE_PAGE_SIZE - 1)) && end - p >= LARGE_PAGE_SIZE &&
             map_large(PHYSMAP_BASE + p, p, VMM_W)) {
             p += LARGE_PAGE_SIZE;
@@ -723,10 +742,13 @@ void vmm_activate(void)
     active = true;
 }
 
+uint64_t vmm_huge_pages(void) { return stat_huge; }
+
 void vmm_print(void)
 {
-    kprintf("VMM: kernel W^X (text RX, rodata + ro-after-init R, data RW+NX), %llu x 2 MiB + %llu x 4 KiB pages, "
+    kprintf("VMM: kernel W^X (text RX, rodata + ro-after-init R, data RW+NX), "
+            "%llu x 1 GiB + %llu x 2 MiB + %llu x 4 KiB pages, "
             "%llu page tables, %u guard pages, NULL page unmapped\n",
-            (unsigned long long)stat_large, (unsigned long long)stat_small,
+            (unsigned long long)stat_huge, (unsigned long long)stat_large, (unsigned long long)stat_small,
             (unsigned long long)stat_tables, guard_count);
 }

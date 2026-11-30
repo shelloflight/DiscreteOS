@@ -81,6 +81,7 @@ struct View {
     /// What the grid holds (to write and report only changes).
     shown: Vec<Cell>,
     cursor: Option<(usize, usize)>,
+    scroll: usize,
     attached: bool,
 }
 
@@ -94,6 +95,7 @@ impl View {
         m.w32(12, cx);
         m.w32(16, cy);
         m.w32(20, u32::from(term::DEFAULT_ATTR));
+        m.w32(24, self.scroll as u32);
     }
 
     fn resize(&mut self, cols: usize, rows: usize) {
@@ -373,6 +375,7 @@ impl Term {
     fn render_view(&mut self) {
         let Some((cols, rows)) = self.view.as_ref().map(|v| (v.cols, v.rows)) else { return };
         let (shown, cursor) = self.frame(cols, rows);
+        let cur_scroll = self.scroll;
         let Some(v) = self.view.as_mut() else { return };
         let blank = cell(' ', term::DEFAULT_ATTR);
         let (mut lo, mut hi) = (usize::MAX, 0usize);
@@ -389,12 +392,17 @@ impl Term {
                 }
             }
         }
-        if cursor != v.cursor {
+        if cursor != v.cursor || cur_scroll != v.scroll {
             for (_, y) in [v.cursor, cursor].into_iter().flatten() {
                 lo = lo.min(y);
                 hi = hi.max(y + 1);
             }
+            if cur_scroll != v.scroll {
+                lo = 0;
+                hi = hi.max(1);
+            }
             v.cursor = cursor;
+            v.scroll = cur_scroll;
             v.header();
         }
         if lo < hi {
@@ -703,6 +711,17 @@ impl Term {
                 self.key(h.a as u32);
                 None
             }
+            term::VIEW_SCROLL => {
+                if !self.raw_mode {
+                    let delta = h.a as i64;
+                    if delta > 0 {
+                        self.scroll = self.scroll.saturating_add(delta as usize);
+                    } else if delta < 0 {
+                        self.scroll = self.scroll.saturating_sub((-delta) as usize);
+                    }
+                }
+                None
+            }
             _ => Some((sys::ERR_NOT_SUPPORTED, 0, None)),
         }
     }
@@ -955,7 +974,7 @@ fn main(s: *const Startup) -> i32 {
                                     }
                                 }) {
                                     Ok((map, vmo_ro)) => {
-                                        let mut v = View { ch: handle, map, vmo_ro, cols: 80, rows: 25, shown: Vec::new(), cursor: None, attached: false };
+                                        let mut v = View { ch: handle, map, vmo_ro, cols: 80, rows: 25, shown: Vec::new(), cursor: None, scroll: 0, attached: false };
                                         v.resize(80, 25);
                                         t.view = Some(v);
                                         port.arm(handle, sys::READABLE | sys::PEER_CLOSED, KEY_VIEW);

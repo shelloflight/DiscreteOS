@@ -121,13 +121,20 @@ fn start(args: &[u8]) -> Result<KRef<Process>, Status> {
         return Err(Status::OutOfRange);
     }
     let parent = kernel_process_ref();
+    // SAFETY: `pmm_free_frames` is a lock-free/spinlocked read of the PMM free-frame count.
+    let free_bytes = unsafe { ffi::pmm_free_frames() }.saturating_mul(4096);
+    // Keep a kernel reserve while letting `init` (the root of the hierarchical user quota tree)
+    // scale with installed RAM, and stay >= 512 MiB so 256 MiB test VMs retain sparse-VMO headroom.
+    let mem_limit = free_bytes
+        .saturating_sub((free_bytes / 8).min(128 << 20))
+        .max(512 << 20);
     loader::spawn(loader::Spawn {
         parent,
         image,
         name: "init",
         args,
         handles,
-        limits: Limits { memory: 512 << 20, handles: 4096, threads: 128 },
+        limits: Limits { memory: mem_limit, handles: 32768, threads: 1024 },
         exception_channel: false,
         forward: false,
         start_exception: false,

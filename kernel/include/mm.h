@@ -25,6 +25,7 @@
 
 #define PAGE_SIZE        4096ull
 #define LARGE_PAGE_SIZE  0x200000ull
+#define HUGE_PAGE_SIZE   0x40000000ull
 
 /* KASLR windows (see above). Keep the image window in sync with boot/common/kaslr.h. */
 #define PHYSMAP_WINDOW      0xFFFF800000000000ull
@@ -82,12 +83,17 @@ static inline void *phys_to_virt(uint64_t pa) { return (void *)(uintptr_t)(pa + 
 
 /* ---- PMM (kernel/mm/pmm.c) ---------------------------------------------------------- */
 void     pmm_init(const BootInfo *bi);
-uint64_t pmm_alloc(void);              /* one 4 KiB frame, or 0 when out of memory */
+void     pmm_enable_caches(void);      /* after vmm_activate(): per-CPU frame caches on */
+void     pmm_numa_init(void);          /* after acpi_init() + lapic_init(): SRAT NUMA domains */
+uint64_t pmm_alloc(void);              /* one 4 KiB frame (local NUMA node), or 0 when out of memory */
+uint64_t pmm_alloc_node(uint32_t node);/* one 4 KiB frame preferring NUMA `node`, or 0 when OOM */
 uint64_t pmm_alloc_zeroed(void);
 uint64_t pmm_alloc_contig_zeroed(uint64_t frames);   /* contiguous, zeroed; 0 if none */
 void     pmm_free(uint64_t pa);        /* panics on double free or reserved frames */
+void     pmm_drain_cpu(uint32_t cpu_id);             /* flush one CPU's frame cache to the bitmap */
 uint64_t pmm_free_frames(void);
 uint64_t pmm_total_frames(void);
+uint32_t pmm_numa_nodes(void);
 void     pmm_print(void);
 /* Does [pa, pa+len) overlap RAM (usable or ACPI-reclaimable, or the first MiB)? Device memory
  * handed to user space (BARs) must not. */
@@ -128,6 +134,7 @@ void    *vmm_map_phys_rw(uint64_t pa, uint64_t size);
 /* Guard pages: never mapped; faults on them are reported by name. */
 void        vmm_add_guard(const void *page, const char *name);
 const char *vmm_guard_name(uint64_t va);
+uint64_t    vmm_huge_pages(void);
 void        vmm_print(void);
 
 /* ---- User address spaces (vmm.c) ----------------------------------------------------
@@ -164,11 +171,13 @@ uint64_t uspace_tables_needed(uint64_t va, uint64_t pages);
 uint64_t uspace_kernel_tables(void);         /* PDPTs pre-allocated for the shared kernel half */
 
 /* ---- Heap (kernel/mm/heap.c) -------------------------------------------------------- */
-void  heap_init(void);
-void *kmalloc(size_t size);   /* zeroed, 16-byte aligned; NULL if size is 0 or too large */
-void  kfree(void *ptr);       /* panics on invalid pointers, double free, corruption */
-void  heap_print(void);
+void     heap_init(void);
+void    *kmalloc(size_t size);     /* zeroed, 16-byte aligned; NULL if size is 0 or too large */
+void     kfree(void *ptr);         /* panics on invalid pointers, double free, corruption */
+void     heap_drain_cpu(uint32_t cpu_id);   /* return one CPU's cached slab objects to home slabs */
+void     heap_print(void);
 uint64_t heap_live_allocs(void);   /* allocations not yet freed (leak checks) */
+uint64_t heap_slab_pages(void);    /* slab pages currently held by the heap */
 
 #ifdef KTEST
 /* Move the heap's and the kernel-stack region's next-address pointers close to the end of their

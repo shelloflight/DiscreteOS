@@ -68,12 +68,15 @@ column([
 .gap(12)
 ```
 
-- **Widgets:** column, row, panel, scroll, spacer, divider, text (caption, heading, label, mono;
-  tones; wrapping), `rich_text` (inline word-wrapped clickable links and CSS colors), `image`
-  (zero-copy `Arc` pixel buffers), button (primary, secondary, danger), checkbox, toggle, slider,
-  text input (including `.secret()` masked input for passphrases), multiline monospace `textarea`
-  (line numbers, cursor navigation, scrolling), list item (single-click `on_select` plus 450 ms
-  double-click / Enter `on_activate`), progress bar. Sizes are `Auto`, `Px` or `Fill`.
+- **Widgets:** column, row, panel, scroll (with slim auto-sized scrollbar), spacer, divider, text
+  (caption, heading, hero, label, mono; tones; wrapping), `badge` (rounded status/metadata pills),
+  `rich_text` (inline word-wrapped clickable links and CSS colors), `image` (zero-copy `Arc` pixel
+  buffers), button (primary, secondary, ghost, danger, `.active(bool)` highlight), checkbox, toggle,
+  slider, text input (`.secret()` masked input, drag/Shift selection, `Ctrl+A/C/X/V` clipboard),
+  multiline monospace `textarea` (optional line-number gutter, `.read_only()`, wheel scrolling,
+  auto-scroll caret, drag/Shift selection, `Ctrl+A/C/X/V` clipboard, Tab indentation, 256 KiB cap),
+  list item (single-click `on_select`, double-click/Enter `on_activate`, right-click `on_right_click`),
+  progress bar. Sizes are `Auto`, `Px` or `Fill`.
 - **Shapes:** rounded rectangles, borders, focus rings and circles are anti-aliased by exact
   coverage: the signed distance from each pixel centre to the edge, in 1/256 px, integer only.
   Straight edges stay pixel-crisp; the fill and a 1 px border get separate coverage.
@@ -87,41 +90,41 @@ column([
   `update`) to a D-AWMI window. It handles configure, focus, keys, pointer, frame pacing (one
   frame in flight) and settings changes.
 
-## Themes
+## Themes, accents, and backdrops
 
-Two built-in themes, both also shipped as TOML in `sys:/themes` (`dark-slate.toml`,
-`high-contrast.toml`) with every colour token and two metrics (`focus_ring`, `radius`). A theme
-file that does not parse, or lacks a token, is refused and the built-in copy is used.
+Four curated themes ship both built-in and as TOML files in `sys:/themes/` (`dark-slate.toml`,
+`midnight-obsidian.toml`, `light-paper.toml`, `high-contrast.toml`) with every colour token and two
+metrics (`focus_ring`, `radius`). A theme file that does not parse, or lacks a token, is refused and
+the built-in copy is used. Six accent palettes (**Discrete Blue**, **Glacier Cyan**, **Sage Emerald**,
+**Warm Amber**, **Soft Violet**, **Slate Mono**) can be layered over any theme, with WCAG-verified
+contrast across all 24 theme/accent combinations (4.5:1 for text, 3:1 for focus rings and trust
+dots). Four cached procedural desktop backdrops (**Horizon Glow**, **Dot Grid**, **Contour Mesh**,
+**Flat**) are rendered once per output resolution and blitted by dirty rectangle during compositing.
 
-| Token (examples) | Dark Slate | High Contrast |
-|---|---|---|
-| `accent` (Discrete Blue) | `#566087` | `#485070` |
-| `accent_ring` (focus rings, accent text) | `#838EB9` | `#C9D0EA` |
-| `desktop_bg` | `#0E1016` | `#000000` |
-| `text_primary` / `text_muted` | `#E5E7F0` / `#888EA4` | `#FFFFFF` / `#D0D4E0` |
-
-Discrete Blue `#566087` fills accent surfaces (the focused workspace, primary buttons, the
-selection). Text on it is white (6.1:1). Its tints (`accent_ring` `#838EB9`, `accent_strong`
-`#A7B0D2`) are used where the accent must be read on a dark background. The host tests check WCAG
-contrast for every text/background pair of both themes: 4.5:1 for text, 3:1 for focus rings and
-trust dots.
+| Token (examples) | Dark Slate | Midnight Obsidian | Light Paper | High Contrast |
+|---|---|---|---|---|
+| `desktop_bg` | `#0E1016` | `#080A0F` | `#EDF1F7` | `#000000` |
+| `client_bg` | `#161A22` | `#0E1118` | `#FFFFFF` | `#000000` |
+| `text_primary` / `text_muted` | `#E5E7F0` / `#888EA4` | `#EDF0F7` / `#8C93AA` | `#161B26` / `#525C70` | `#FFFFFF` / `#D0D4E0` |
 
 ## Launcher
 
-Tap **Super** (press and release with no other key in between), or press **Alt+F1** inside a VM,
-to open a centred search box. Typing filters the entries, Up/Down move the selection, Enter opens
-it, Escape or another Super tap closes the launcher. While it is open it takes every key, and the
-pointer only reaches the launcher. Super+Esc and Ctrl+Alt+Esc still leave the desktop.
+Tap **Super** (press and release with no other key in between), press **Alt+F1** inside a VM, or
+click the dock's left D-OS button to open a centred search box. Typing filters the entries, Up/Down
+move the selection, Enter opens it, Escape or another Super tap closes the launcher. While it is
+open it takes every key, and the pointer only reaches the launcher. Super+Esc and Ctrl+Alt+Esc
+still leave the desktop.
 
 - **Programs' entries:** a window program registers up to 4 entries (`OP_APP_REGISTER`), while
-  `appmgr` (`awmi.launcher`) registers up to 16 verified `.dapp` entries (24 in all). Each entry is
-  shown with the program's verified name, not a name the program chose. Opening one sends that
-  program `EVT_LAUNCH`.
+  `appmgr` (`awmi.launcher`) registers up to 16 verified `.dapp` entries (24 in all). Each entry
+  displays an icon, pin state, and verified name. Opening one sends that program `EVT_LAUNCH`.
+- **Inline calculator:** typing an arithmetic expression (for example `=24*60` or `(128+64)/3`)
+  evaluates it inline and copies the result to the system clipboard on Enter.
 - **Files and directories:** opening the launcher builds a bounded, per-identity in-RAM index of
   the active user's `/home` (plus `/data` for Operators and `/sys`, up to 256 entries). Typing
   ranks basename prefix matches before substring/path matches; selecting a directory opens it in
   `files.dapp` and selecting a file opens it in `editor.dapp` inside that app's granted namespace.
-- **Settings:** switch theme, larger text, smaller text, reduce motion, lock screen, leave the desktop.
+- **Settings:** switch theme, accent, backdrop, larger/smaller text, reduce motion, lock screen, leave the desktop.
 - **Power controls:** the launcher footer includes a **Power** button that expands inline **Off**,
   **Reboot**, **Lock**, and **Rest** (sleep) controls (also searchable by typing `off`, `reboot`,
   `lock`, or `rest`/`sleep`), backed by `awmi`'s narrow `manager = ["power"]` grant.
@@ -135,9 +138,12 @@ Space and arrows, and shows a visible focus ring. The window manager is fully ke
 
 | Setting | Values | From |
 |---|---|---|
-| Theme | Dark Slate, High Contrast | launcher, `gui theme dark|contrast`, `OP_SETTINGS` |
-| Text size | 100, 125, 150, 175, 200 % | launcher, `gui text <percent>`, `gpu scale <percent|auto> [id]`; per-output defaults: 125 % from 2560 px wide, 150 % from 3840 px, overridable per output |
-| Reduce motion | on, off | launcher, `gui motion on|off` |
+| Theme | Dark Slate, Midnight Obsidian, Light Paper, High Contrast | Settings, launcher, `gui theme`, `OP_SETTINGS` |
+| Accent | Discrete Blue, Glacier Cyan, Sage Emerald, Warm Amber, Soft Violet, Slate Mono | Settings, `OP_SETTINGS` |
+| Backdrop | Horizon Glow, Dot Grid, Contour Mesh, Flat | Settings, `OP_SETTINGS` |
+| Window gaps & dock | Flush 0 / 6 / 10 / 14 px; Compact dock; Auto-hide dock | Settings, `OP_SETTINGS` |
+| Text size | 100, 125, 150, 175, 200 % | Settings, launcher, `gui text <percent>`, `gpu scale <percent|auto> [id]` |
+| Reduce motion | on, off | Settings, launcher, `gui motion on|off` |
 
 The text size scales the chrome as well (title bar, buttons and dock follow the line height), and
 snapped windows are laid out again. With reduce motion on, the launcher, snap preview and hover

@@ -16,6 +16,13 @@ static inline uint8_t inb(uint16_t port)
     return v;
 }
 
+static inline uint32_t inl(uint16_t port)
+{
+    uint32_t v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
 static inline void io_wait(void) { outb(0x80, 0); }
 
 /* ---- timing ------------------------------------------------------------------ */
@@ -104,7 +111,7 @@ struct cpu_info {
     bool     apic, x2apic, tsc_deadline, invariant_tsc, rdrand, hypervisor;
     bool     rdrand_broken;          /* CPUID says RDRAND, but it failed the boot self-check */
     bool     rdseed;                 /* CPUID 7 EBX[18]: RDSEED hardware entropy instruction */
-    bool     nx, smep, smap, umip;
+    bool     nx, pdpe1gb, smep, smap, umip;
     bool     cet_ss, cet_ibt;     /* CET shadow stacks / indirect branch tracking supported (use: cet.c) */
     bool     pat;                    /* PAT: entry 1 is write-combining (cpu_init_pat), VMM_WC */
     /* power management (cpupm.c) */
@@ -170,5 +177,8 @@ extern uint64_t tsc_hz;
 void     tsc_init(void);
 uint64_t tsc_to_us(uint64_t cycles);
 void     tsc_delay_us(uint64_t us);
+uint64_t tsc_calibrate_hpet(void);
+uint64_t tsc_calibrate_pmtimer(void);
+uint64_t tsc_calibrate_pit(void);
 
 #endif

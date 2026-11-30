@@ -19,6 +19,7 @@
 #include "apic.h"
 #include "arch.h"
 #include "cet.h"
+#include "console.h"
 #include "cpu.h"
 #include "cpupm.h"
 #include "ktime.h"
@@ -471,6 +472,7 @@ void power_off(void)
     }
     dkrnl_acpi_prepare_sleep(5);                /* \_TTS(5), \_PTS(5) once the namespace is loaded */
     kprintf("Power: switching off (ACPI S5)\n");
+    serial_flush();
     if (pw.hw_reduced) {
         gas_write(&pw.sleep_ctl, (uint32_t)(pw.typ_a << 2) | HWR_SLP_EN, 1);
     } else {
@@ -562,6 +564,7 @@ int power_suspend(void)
 
     kprintf("Power: entering ACPI S3 (FACS %#llx, SLP_TYP %u/%u)\n",
             (unsigned long long)pw.facs_pa, pw.s3_a, pw.s3_b);
+    serial_flush();
 
     if (!smp_suspend()) {
         smp_resume();
@@ -578,6 +581,7 @@ int power_suspend(void)
     *(volatile uint64_t *)(facs + FACS_X_WAKE_VEC) = 0;
     __asm__ volatile("mfence" ::: "memory");
 
+    serial_suspend();
     cpu_cli();
     /* Nothing pending may wake the machine at once: GPEs off, fixed status (WAK_STS above all,
      * ACPI 6.5, 16.1.6) cleared before SLP_EN. */
@@ -609,6 +613,7 @@ int power_suspend(void)
     ioapic_resume();
 
     cpu_sti();
+    serial_resume();
     smp_resume();
     cpupm_resume();
     dkrnl_acpi_wake(3);
@@ -625,6 +630,7 @@ int power_suspend(void)
 void power_reboot(void)
 {
     kprintf("Power: resetting\n");
+    serial_flush();
     if (pw.reset_reg) {
         gas_write(&pw.reset, pw.reset_value, 1);
         wait_ms(500);

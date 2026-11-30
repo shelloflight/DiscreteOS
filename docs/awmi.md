@@ -63,20 +63,37 @@ A GPU driver restart makes a present fail; the outputs are attached again at the
 
 ## Window management
 
-Floating by default, with snapping: drag a title bar to move (an edge or corner of an output shows a
-snap preview: halves, quarters, maximize), drag an edge or corner to resize, title bar buttons to
-minimize, maximize/restore and close. Click to focus. Four workspaces. The dock is a floating island at the bottom of the primary output: pinned quick-launch apps on the
-left (up to 8 entries with a running dot; left-clicking focuses/restores an open window or sends
-`EVT_LAUNCH` when closed, and right-clicking a pinned dock pill unpins it; right-clicking an app row
-in the launcher toggles pinning), followed by the windows of the current workspace (each workspace
-has its own; click: focus, or minimize the focused one), workspaces `1`-`4`, network, audio,
-`MIC LIVE` (green) and security alert (red) indicators, and the local clock (applying the configured timezone offset, defaulting to UTC).
+Floating by default, with flush edge-to-edge snapping (configurable window gaps: 0 / 6 / 10 / 14 px):
+drag a title bar to move (an edge or corner of an output shows a snap preview: halves, quarters,
+maximize; dragging a maximized or snapped window unsnaps proportionally under the pointer;
+double-clicking a title bar maximizes/restores; right-clicking opens a window menu for Minimize,
+Maximize, Snap Left/Right, Send to Workspace 1–4, and Close), drag an edge or corner to resize,
+title bar buttons (`─ □ ×`) to minimize, maximize/restore and close. Click to focus. Windows have
+rounded frames with soft layered drop shadows, a centered title, and a left-aligned unforgeable
+trust pill showing the verified manifest identity. Four workspaces. `Alt+Tab` displays a visual
+window switcher HUD with title and verified identity.
 
-Desktop, display, and taskbar settings (theme, text scale, reduce motion, per-output UI scale,
-confirmed display mode, VRR, HDR10, and customized taskbar pins) are persisted on installed disks in
+The dock is a unified floating bottom island on the primary output (supporting Compact density and
+Auto-hide): a D-OS Launcher button on the left, compact pinned icon tiles (up to 8 entries with
+hover tooltips and running/focus indicators; left-clicking focuses/restores an open window or sends
+`EVT_LAUNCH` when closed, and right-clicking unpins; right-clicking an app row in the launcher
+toggles pinning), running window icon+label pills for the active workspace, workspace pills `1`–`4`
+with occupancy dots, clickable Audio (volume slider, mute, mic status), Network (link/IPv4/settings),
+and Clock (date/time/timezone) tray flyout popovers, plus `MIC LIVE` (green) and security alert
+(red) indicators.
+
+Desktop, display, and taskbar settings (theme, accent palette, cached procedural backdrop, window
+gaps, dock density and auto-hide, text scale, reduce motion, per-output UI scale, confirmed display
+mode, VRR, HDR10, and customized taskbar pins) are persisted on installed disks in
 `/home/.dos/settings.toml` (`dosid::DesktopSettings`) and restored on subsequent boots. Confirmed
 display modes are only written after explicit user confirmation (`DISPLAY_CONFIRM_MODE`), preventing
 an incompatible mode from persisting across reboots.
+
+The lock and login screen renders a minimal ambient greeter over a dimmed procedural backdrop: an
+oversized centered clock above a floating rounded authentication card with monogram avatar,
+multi-user switcher pills, circular passphrase dots, a live clickable keyboard-layout pill
+(`US`/`UK`/`DE`/`FR`/`ES`), a color-coded TPM 2.0 / software-sealing badge, and corner power
+controls (`Rest`, `Reboot`, `Off`).
 
 | Keys | Action |
 |---|---|
@@ -141,10 +158,11 @@ Requests are calls on the client's channel; events arrive on the same channel (t
 | `OP_SET_TITLE` (903), `OP_DESTROY` (904) | window | the program's own windows only |
 | `OP_FONTS` (905) | window | one read-only VMO handle: the font pack; `a` = its size |
 | `OP_APP_REGISTER` (906) | window, launcher | a launcher entry: `a` = entry 0-3 (window) or 0-15 (launcher), `b` = `APP_FLAG_PINNED` (1) / `APP_FLAG_USER_PIN` (2) to pin in dock, payload = label (or `<label>\0<verified_app_id>` from `awmi.launcher`) |
+| `OP_CLIPBOARD_SET` (907), `OP_CLIPBOARD_GET` (908) | window | focus-gated UTF-8 clipboard (up to 16 KiB); only the currently focused window may read or write, and the buffer is zeroed when locking or ending the session |
 | `OP_SESSION_START` (930), `OP_SESSION_STOP` (931) | admin | `a`: `SESSION_DEMO` (1) opens the demo windows, `SESSION_DESKTOP` (2) starts the desktop session |
-| `OP_STATUS` (932) | query, admin | session, locked state, outputs, mode, windows, workspace, indicators, frames, input counters, settings, launcher, fonts, entries |
+| `OP_STATUS` (932) | query, admin | session, locked state, outputs, mode, windows, workspace, indicators, frames, input counters, settings (full 64-bit packed settings in reply header `b`), launcher, fonts, entries |
 | `OP_INDICATOR` (933) | indicator | `IND_SECURITY_ALERT` |
-| `OP_SETTINGS` (934) | admin | `a` = settings (theme, text size << 8, reduce motion << 24), `b` = which (`SET_*`) |
+| `OP_SETTINGS` (934) | admin | `a` = packed `UiSettings` (theme, text scale, reduce motion, accent, backdrop, window gaps, dock compact/auto-hide), `b` = `SET_*` mask |
 | `OP_SET_DISPLAY` (936) | admin | `a` = adapter id \| subop (`DISPLAY_SET_MODE`/`VRR`/`HDR`/`SCALE`/`CONFIRM_MODE`) << 32; Atomic KMS `TEST_ONLY` + modeset, 12s confirm/revert, VRR, HDR10, and per-output scale |
 | `OP_LOCK` (937) | admin | engage the unforgeable lock/login screen (`a` = reason 1..4, `b` = mode 1..2) |
 | `OP_SET_LOCK_POLICY` (938) | admin | update idle timeout seconds and lock-on-sleep policy |

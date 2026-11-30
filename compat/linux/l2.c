@@ -15,7 +15,7 @@
  *   files    (only with a directory argument) write, read back, fstat, lseek, getdents64,
  *            rename, unlink, and the file gone afterwards
  *   time     clock_gettime (monotonic advances, realtime after 2000), nanosleep
- *   enosys   fork() fails cleanly with -ENOSYS
+ *   enosys   an unsupported syscall (io_uring_setup) fails cleanly with -ENOSYS
  */
 
 typedef unsigned long u64;
@@ -44,6 +44,7 @@ enum {
     SYS_nanosleep = 35, SYS_getpid = 39, SYS_clone = 56, SYS_fork = 57, SYS_exit = 60, SYS_rename = 82,
     SYS_unlink = 87, SYS_arch_prctl = 158, SYS_gettid = 186, SYS_futex = 202, SYS_getdents64 = 217,
     SYS_set_tid_address = 218, SYS_clock_gettime = 228, SYS_exit_group = 231, SYS_tgkill = 234,
+    SYS_io_uring_setup = 425,
 };
 enum { EAGAIN = 11, ENOENT = 2, ENOSYS = 38, ETIMEDOUT = 110 };
 enum { PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20 };
@@ -418,8 +419,8 @@ static void test_time(void)
 
 static void test_enosys(void)
 {
-    i64 r = sys0(SYS_fork);
-    check("enosys", r == -ENOSYS, "fork -> ENOSYS");
+    i64 r = sys2(SYS_io_uring_setup, 8, 0);
+    check("enosys", r == -ENOSYS, "io_uring_setup -> ENOSYS");
 }
 
 void _start(void);

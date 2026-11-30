@@ -9,7 +9,7 @@ use crate::geom::{Point, Rect};
 use crate::pixel::Canvas;
 use crate::proto::{MAX_IDENTITY_BYTES, TrustTier, sanitize_label};
 use crate::text::{TextRender, TextRole};
-use crate::theme::{Theme, ThemeId};
+use crate::theme::{AccentId, BackdropStyle, Theme, ThemeId, WindowGaps};
 
 pub const MAX_LAUNCH_APPS: usize = 24;
 pub const LAUNCH_LABEL_BYTES: usize = 32;
@@ -25,7 +25,7 @@ pub const MAX_FS_RESULTS: usize = 6;
 /// Number of power control actions in the launcher power menu.
 pub const POWER_COUNT: usize = 4;
 /// Upper bound on results returned by `Launcher::results`.
-pub const MAX_RESULTS: usize = MAX_LAUNCH_APPS + MAX_FS_RESULTS + SETTING_COUNT + POWER_COUNT;
+pub const MAX_RESULTS: usize = MAX_LAUNCH_APPS + MAX_FS_RESULTS + SETTING_COUNT + POWER_COUNT + 1;
 const MAX_QUERY: usize = 32;
 /// Rows shown at once.
 pub const MAX_ROWS: usize = 8;
@@ -158,6 +158,8 @@ pub enum LaunchTarget {
     Setting(Setting),
     /// A system power action.
     Power(PowerAction),
+    /// Inline calculator result (activating copies the result to the system clipboard).
+    Calc(i64),
 }
 
 /// The user-facing settings the compositor applies (and sends to every program).
@@ -167,15 +169,39 @@ pub struct UiSettings {
     /// Text size in percent (100, 125, 150, 175, 200).
     pub text_scale: u16,
     pub reduce_motion: bool,
+    pub accent: AccentId,
+    pub backdrop: BackdropStyle,
+    pub window_gaps: WindowGaps,
+    pub dock_compact: bool,
+    pub dock_autohide: bool,
 }
 
 impl UiSettings {
-    pub const DEFAULT: UiSettings = UiSettings { theme: ThemeId::DarkSlate, text_scale: 100, reduce_motion: false };
+    pub const DEFAULT: UiSettings = UiSettings {
+        theme: ThemeId::DarkSlate,
+        text_scale: 100,
+        reduce_motion: false,
+        accent: AccentId::DiscreteBlue,
+        backdrop: BackdropStyle::HorizonGlow,
+        window_gaps: WindowGaps::Flush,
+        dock_compact: false,
+        dock_autohide: false,
+    };
     pub const SCALES: [u16; 5] = [100, 125, 150, 175, 200];
 
-    /// `a` of `EVT_SETTINGS` / `OP_SETTINGS`: theme | text scale << 8 | reduce motion << 24.
+    /// `a` of `EVT_SETTINGS` / `OP_SETTINGS`:
+    /// theme (0..8) | text_scale (8..24) | reduce_motion (24) | accent (25..28) |
+    /// backdrop (28..30) | window_gaps (30..32) | dock_compact (32) | dock_autohide (33).
+    /// All new fields default to 0 for bit-exact backwards compatibility.
     pub const fn pack(self) -> u64 {
-        self.theme as u64 | (self.text_scale as u64) << 8 | (self.reduce_motion as u64) << 24
+        (self.theme as u64)
+            | ((self.text_scale as u64) << 8)
+            | ((self.reduce_motion as u64) << 24)
+            | (((self.accent as u64) & 0x7) << 25)
+            | (((self.backdrop as u64) & 0x3) << 28)
+            | (((self.window_gaps as u64) & 0x3) << 30)
+            | ((self.dock_compact as u64) << 32)
+            | ((self.dock_autohide as u64) << 33)
     }
 
     pub fn unpack(v: u64) -> UiSettings {
@@ -184,6 +210,11 @@ impl UiSettings {
             theme: ThemeId::from_u8(v as u8),
             text_scale: if Self::SCALES.contains(&scale) { scale } else { 100 },
             reduce_motion: (v >> 24) & 1 != 0,
+            accent: AccentId::from_u8(((v >> 25) & 0x7) as u8),
+            backdrop: BackdropStyle::from_u8(((v >> 28) & 0x3) as u8),
+            window_gaps: WindowGaps::from_u8(((v >> 30) & 0x3) as u8),
+            dock_compact: (v >> 32) & 1 != 0,
+            dock_autohide: (v >> 33) & 1 != 0,
         }
     }
 
@@ -485,12 +516,18 @@ impl Launcher {
                 owner: a.owner,
                 app: a.app,
                 running: false,
+                focused: false,
                 label: [0; 16],
                 label_len: 0,
+                identity: [0; 24],
+                identity_len: 0,
             };
             let len = a.label().len().min(e.label.len());
             e.label[..len].copy_from_slice(&a.label()[..len]);
             e.label_len = len as u8;
+            let ilen = a.identity().len().min(e.identity.len());
+            e.identity[..ilen].copy_from_slice(&a.identity()[..ilen]);
+            e.identity_len = ilen as u8;
             out[n] = e;
             n += 1;
         }
@@ -530,12 +567,18 @@ impl Launcher {
         self.power_hover = None;
     }
 
-    /// The matching rows: apps first, then matching files/directories (when typing),
-    /// then settings, then power actions (when typing).
+    /// The matching rows: inline calc (if query is an expression), apps, matching files/directories
+    /// (when typing), settings, then power actions (when typing).
     pub fn results(&self, out: &mut [LaunchTarget]) -> usize {
         let q = self.query();
         let cap = out.len();
         let mut n = 0;
+        if let Some(val) = eval_calc(q)
+            && n < cap
+        {
+            out[n] = LaunchTarget::Calc(val);
+            n += 1;
+        }
         for a in &self.apps[..self.napps] {
             if n >= cap {
                 return n;
@@ -770,6 +813,9 @@ impl Launcher {
         if panel.intersect(clip).is_empty() {
             return;
         }
+        if theme.focus_ring < 2 {
+            canvas.draw_shadow(clip, panel, theme.radius + 4, 5, 110);
+        }
         canvas.fill_rounded_rect(clip, panel, theme.radius + 4, theme.surface_raised, theme.dock_border);
         // The search field (always focused: ring in the accent tint).
         let field = rects.field.translate(0, slide);
@@ -784,7 +830,7 @@ impl Launcher {
         }
         let q = self.query();
         let caret_x = if q.is_empty() {
-            text.draw(canvas, clip, tx, fy, b"Search apps, files and settings", TextRole::Large, theme.text_muted, field.w.saturating_sub(40));
+            text.draw(canvas, clip, tx, fy, b"Search apps, files, settings or math...", TextRole::Large, theme.text_muted, field.w.saturating_sub(40));
             tx
         } else {
             tx + text.draw(canvas, clip, tx, fy, q, TextRole::Large, theme.text_primary, field.w.saturating_sub(40)) as i32
@@ -819,9 +865,21 @@ impl Launcher {
                             TrustTier::Native => theme.trust_native,
                             TrustTier::Sandbox => theme.trust_sandbox,
                         };
-                        canvas.fill_circle(clip, row.x + 16, my, 4, if selected { theme.text_on_accent } else { dot });
+                        let label_x = if text.icons() {
+                            let g = crate::dock::app_icon_glyph(a.identity(), a.label()).as_bytes();
+                            let iw = text.measure(g, TextRole::Icon).min(22);
+                            text.draw(canvas, clip, row.x + 16 - (iw / 2) as i32, my, g, TextRole::Icon, if selected { theme.text_on_accent } else { dot }, 22);
+                            row.x + 34
+                        } else {
+                            canvas.fill_circle(clip, row.x + 16, my, 4, if selected { theme.text_on_accent } else { dot });
+                            row.x + 30
+                        };
                         let idw = text.measure(a.identity(), TextRole::Small).min(row.w / 3);
-                        text.draw(canvas, clip, row.x + 30, my, a.label(), TextRole::Body, fg, row.w.saturating_sub(48 + idw));
+                        let pin_extra = if a.pinned { 20u32 } else { 0 };
+                        text.draw(canvas, clip, label_x, my, a.label(), TextRole::Body, fg, row.w.saturating_sub(54 + idw + pin_extra));
+                        if a.pinned && text.icons() {
+                            text.draw(canvas, clip, row.x + row.w as i32 - 28 - idw as i32, my, "\u{F08D}".as_bytes(), TextRole::Small, muted, 16);
+                        }
                         text.draw(canvas, clip, row.x + row.w as i32 - 12 - idw as i32, my, a.identity(), TextRole::Small, muted, idw);
                     }
                     LaunchTarget::File { index } => {
@@ -845,7 +903,7 @@ impl Launcher {
                         }
                         let parent = f.parent();
                         let pw = text.measure(parent, TextRole::Small).min(row.w * 2 / 5);
-                        text.draw(canvas, clip, row.x + 30, my, f.name(), TextRole::Body, fg, row.w.saturating_sub(48 + pw));
+                        text.draw(canvas, clip, row.x + 34, my, f.name(), TextRole::Body, fg, row.w.saturating_sub(52 + pw));
                         if !parent.is_empty() {
                             text.draw(canvas, clip, row.x + row.w as i32 - 12 - pw as i32, my, parent, TextRole::Small, muted, pw);
                         }
@@ -853,7 +911,6 @@ impl Launcher {
                     LaunchTarget::Setting(s) => {
                         let mut lbl = [0u8; 48];
                         let k = setting_label(s, settings, &mut lbl);
-                        // The icon centred where an entry's trust dot is; the label aligned with entries'.
                         if text.icons() {
                             let icon = match s {
                                 Setting::ThemeToggle => "\u{F042}",
@@ -866,7 +923,10 @@ impl Launcher {
                             let iw = text.measure(icon.as_bytes(), TextRole::Icon).min(22);
                             text.draw(canvas, clip, row.x + 16 - (iw / 2) as i32, my, icon.as_bytes(), TextRole::Icon, muted, 22);
                         }
-                        text.draw(canvas, clip, row.x + 30, my, &lbl[..k], TextRole::Body, fg, row.w.saturating_sub(40));
+                        let tag = b"Setting";
+                        let tw = text.measure(tag, TextRole::Small);
+                        text.draw(canvas, clip, row.x + 34, my, &lbl[..k], TextRole::Body, fg, row.w.saturating_sub(52 + tw));
+                        text.draw(canvas, clip, row.x + row.w as i32 - 12 - tw as i32, my, tag, TextRole::Small, muted, tw + 2);
                     }
                     LaunchTarget::Power(p) => {
                         let ic = if selected {
@@ -881,13 +941,29 @@ impl Launcher {
                             let iw = text.measure(icon.as_bytes(), TextRole::Icon).min(22);
                             text.draw(canvas, clip, row.x + 16 - (iw / 2) as i32, my, icon.as_bytes(), TextRole::Icon, ic, 22);
                         }
-                        text.draw(canvas, clip, row.x + 30, my, p.row_label(), TextRole::Body, fg, row.w.saturating_sub(40));
+                        let tag = b"Power";
+                        let tw = text.measure(tag, TextRole::Small);
+                        text.draw(canvas, clip, row.x + 34, my, p.row_label(), TextRole::Body, fg, row.w.saturating_sub(52 + tw));
+                        text.draw(canvas, clip, row.x + row.w as i32 - 12 - tw as i32, my, tag, TextRole::Small, muted, tw + 2);
+                    }
+                    LaunchTarget::Calc(val) => {
+                        if text.icons() {
+                            let icon = "\u{F1EC}".as_bytes();
+                            let iw = text.measure(icon, TextRole::Icon).min(22);
+                            text.draw(canvas, clip, row.x + 16 - (iw / 2) as i32, my, icon, TextRole::Icon, if selected { theme.text_on_accent } else { theme.accent_ring }, 22);
+                        }
+                        let mut buf = [0u8; 32];
+                        let len = fmt_calc_result(val, &mut buf);
+                        let tag = b"Copy";
+                        let tw = text.measure(tag, TextRole::Small);
+                        text.draw(canvas, clip, row.x + 34, my, &buf[..len], TextRole::Large, fg, row.w.saturating_sub(52 + tw));
+                        text.draw(canvas, clip, row.x + row.w as i32 - 12 - tw as i32, my, tag, TextRole::Small, muted, tw + 2);
                     }
                 }
             }
         }
 
-        // Clean footer bar with subtle hairline divider and inline Power menu controls.
+        // Clean footer bar with subtle hairline divider, keyboard hint, and inline Power controls.
         let footer = rects.footer.translate(0, slide);
         canvas.fill_rect(clip, Rect::new(footer.x, footer.y - 5, footer.w, 1), theme.border_inactive);
         let pbtn = rects.power_btn.translate(0, slide);
@@ -951,9 +1027,129 @@ impl Launcher {
                 }
             }
         } else {
-            let hint = b"Files, folders, apps & settings";
+            let hint = b"Enter Open  |  Right-click Pin  |  Math e.g. 240*16";
             let avail = footer.w.saturating_sub(pbtn.w + 16);
             text.draw(canvas, clip, footer.x + 6, pcy, hint, TextRole::Small, theme.text_muted, avail);
         }
     }
+}
+
+/// Evaluate a bounded integer math expression (`+`, `-`, `*`, `/`, `%`, parentheses).
+/// Returns `Some(val)` only if the expression contains at least one operator and parses cleanly.
+pub fn eval_calc(q: &[u8]) -> Option<i64> {
+    if q.len() < 3 || !q.iter().any(|&b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%')) {
+        return None;
+    }
+    if !q.iter().all(|&b| b.is_ascii_digit() || matches!(b, b' ' | b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')')) {
+        return None;
+    }
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+        depth: u8,
+    }
+    impl P<'_> {
+        fn skip(&mut self) {
+            while self.i < self.b.len() && self.b[self.i] == b' ' {
+                self.i += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip();
+            self.b.get(self.i).copied()
+        }
+        fn expr(&mut self) -> Option<i64> {
+            let mut v = self.term()?;
+            while let Some(op @ (b'+' | b'-')) = self.peek() {
+                self.i += 1;
+                let r = self.term()?;
+                v = if op == b'+' { v.checked_add(r)? } else { v.checked_sub(r)? };
+            }
+            Some(v)
+        }
+        fn term(&mut self) -> Option<i64> {
+            let mut v = self.unary()?;
+            while let Some(op @ (b'*' | b'/' | b'%')) = self.peek() {
+                self.i += 1;
+                let r = self.unary()?;
+                v = match op {
+                    b'*' => v.checked_mul(r)?,
+                    b'/' => v.checked_div(r)?,
+                    _ => v.checked_rem(r)?,
+                };
+            }
+            Some(v)
+        }
+        fn unary(&mut self) -> Option<i64> {
+            match self.peek()? {
+                b'-' => {
+                    self.i += 1;
+                    self.unary()?.checked_neg()
+                }
+                b'+' => {
+                    self.i += 1;
+                    self.unary()
+                }
+                b'(' => {
+                    if self.depth >= 8 {
+                        return None;
+                    }
+                    self.i += 1;
+                    self.depth += 1;
+                    let v = self.expr()?;
+                    self.depth -= 1;
+                    if self.peek() != Some(b')') {
+                        return None;
+                    }
+                    self.i += 1;
+                    Some(v)
+                }
+                _ => self.num(),
+            }
+        }
+        fn num(&mut self) -> Option<i64> {
+            self.skip();
+            let start = self.i;
+            let mut v = 0i64;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                v = v.checked_mul(10)?.checked_add(i64::from(self.b[self.i] - b'0'))?;
+                self.i += 1;
+            }
+            (self.i > start).then_some(v)
+        }
+    }
+    let mut p = P { b: q, i: 0, depth: 0 };
+    let val = p.expr()?;
+    p.skip();
+    (p.i == q.len()).then_some(val)
+}
+
+/// Format `"= <val>"` into `out` without allocation; returns byte length.
+pub fn fmt_calc_result(val: i64, out: &mut [u8; 32]) -> usize {
+    out[0] = b'=';
+    out[1] = b' ';
+    let mut n = 2usize;
+    let mut mag = val.unsigned_abs();
+    if val < 0 {
+        out[n] = b'-';
+        n += 1;
+    }
+    let mut tmp = [0u8; 24];
+    let mut t = 0usize;
+    if mag == 0 {
+        tmp[0] = b'0';
+        t = 1;
+    } else {
+        while mag > 0 && t < tmp.len() {
+            tmp[t] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+            t += 1;
+        }
+    }
+    while t > 0 && n < out.len() {
+        t -= 1;
+        out[n] = tmp[t];
+        n += 1;
+    }
+    n
 }

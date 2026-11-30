@@ -69,6 +69,7 @@ void panic_begin(void)
 
     smp_stop_others();           /* nobody else runs (or prints) from here on */
     in_panic = 1;
+    serial_flush();              /* drain any buffered COM1 output before polled panic output */
     console_set_color(VGA_WHITE, VGA_RED);
     kprintf("\n*** KERNEL PANIC ***\n");
 }
@@ -80,6 +81,7 @@ void panic_halt(void)
     smp_dump_target();           /* watchdog: the hung CPU's backtrace */
     crash_dump();
     kprintf("System halted.\n");
+    serial_flush();
     cpu_halt_forever();
 }
 

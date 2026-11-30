@@ -90,6 +90,7 @@ const CORE_DAPPS: &[(&str, &str)] = &[
     ("settings", "settings.dx"),
     ("sysmon", "sysmon.dx"),
     ("oobe", "oobe.dx"),
+    ("compat", "compat.dx"),
 ];
 
 fn extra_embedded_for_test(ktest: Option<&str>, name: &str) -> bool {
@@ -114,6 +115,7 @@ fn extra_embedded_for_test(ktest: Option<&str>, name: &str) -> bool {
                 | "libl3.so"
                 | "ld-linux-x86-64.so.2"
                 | "l4"
+                | "l5"
         ),
         Some("LIBD") => matches!(name, "ltest.dx" | "ctest.dx"),
         Some("SERVICES" | "TIME" | "AUDIO" | "NET" | "GPU" | "AWMI" | "IDENTITY" | "APP") => name == "ltest.dx",
@@ -2012,6 +2014,10 @@ fn build_compat(env: &Env, out_dir: &Path, quiet: bool) -> Result<(Vec<ProgramEn
     progs.push(ProgramEntry { name: "libl3.so".into(), path: libl3 });
     progs.push(ProgramEntry { name: "l3".into(), path: l3 });
     progs.push(ProgramEntry { name: "l4".into(), path: l4 });
+
+    // L5: static Linux ELF (processes: fork, execve, wait4, pipes, descriptor passing)
+    let l5 = build_linux_compat(env, clang, lld, &src.join("linux/l5.c"), &out, "l5", quiet)?;
+    progs.push(ProgramEntry { name: "l5".into(), path: l5 });
 
     Ok((progs, has_w2))
 }

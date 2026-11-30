@@ -1,14 +1,16 @@
 //! D-OS System Settings (`settings.dapp`).
 //!
-//! Six sections covering every desktop, hardware, identity, and application control:
-//! 1. Display: adapter list, resolution/Hz mode switching, VRR, HDR10, and per-output scale
-//!    via `awmi.admin` (`OP_SET_DISPLAY`).
-//! 2. Appearance: Dark Slate / High Contrast theme, text scale (100-200%), Reduce Motion.
-//! 3. Audio: device routing, output volume slider, mute toggle, microphone capture gate.
-//! 4. Network: live link, IPv4, gateway, DNS, and packet counters.
-//! 5. Identity & Lock: active identity, TPM 2.0 / software sealing badge, passphrase enrollment
-//!    (masked `.secret()` input), idle timeout, sleep/boot lock policy, Lock Now, and Create User.
-//! 6. Apps & Permissions: list verified `.dapp` bundles and toggle/revoke individual permissions live.
+//! Seven sections covering every desktop, hardware, locale, identity, and application control:
+//! 1. Display: adapter list, resolution/Hz mode switching with live 12s revert countdown, VRR,
+//!    HDR10, and per-output scale via `awmi.admin` (`OP_SET_DISPLAY`).
+//! 2. Personalization & Appearance: 4 WCAG themes, 6 accent palettes, 4 procedural backdrops,
+//!    window snapping gaps, compact/auto-hide dock, text scale (100-200%), Reduce Motion.
+//! 3. Language, Keyboard & Time: live language, keyboard layout (with test box), and timezone.
+//! 4. Audio: device routing, output volume slider, mute toggle, microphone capture gate.
+//! 5. Network: live link, IPv4, gateway, DNS, presets, and live packet counters.
+//! 6. Identity & Lock: user list, active identity, TPM 2.0 / software sealing badge, passphrase
+//!    enrollment with confirmation, idle timeout, sleep/boot lock policy, Lock Now, Create User.
+//! 7. Apps & Permissions: list verified `.dapp` bundles, launch, pin, and toggle/revoke permissions.
 
 use alloc::format;
 use alloc::string::String;
@@ -16,14 +18,19 @@ use alloc::vec::Vec;
 
 use dosapp::Permission;
 use dosaudio::route::DeviceKind;
-use dosawmi::UiSettings;
-use dosui::{Length, Node, Tone, button, caption, column, divider, heading, input, item, label, mono, panel, row, scroll, slider, spacer, text, toggle};
+use dosawmi::{AccentId, BackdropStyle, ThemeId, UiSettings, WindowGaps};
+use dosid::{KEYBOARDS, KeyboardLayout, LANGUAGES, Language, TIMEZONES, timezone_offset_minutes};
+use dosui::{
+    Length, Node, Tone, badge, button, caption, column, divider, heading, input, item, label,
+    mono, panel, row, scroll, slider, spacer, text, toggle,
+};
 use libd::appmgr::{self, AppInfo, DECISION_DENIED, DECISION_GRANTED, MAX_APPS};
 use libd::audio::{self, DeviceEntry};
 use libd::awmi;
 use libd::gpu::{self, AdapterInfo, KmsResourcesWire, ModeEntry};
 use libd::identity::{self, IdentityInfo, LockPolicyInfo};
 use libd::net::{self, NetConfig, NetStatus};
+use libd::proto::key as pkey;
 use libd::sys::{self, Handle};
 use libd::Startup;
 
@@ -54,10 +61,25 @@ fn fmt_ipv4(ip: [u8; 4]) -> String {
 enum Tab {
     Display,
     Appearance,
+    Locale,
     Audio,
     Network,
     Identity,
     Apps,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Display => "Display",
+            Self::Appearance => "Appearance",
+            Self::Locale => "Language & Time",
+            Self::Audio => "Audio",
+            Self::Network => "Network",
+            Self::Identity => "Identity & Lock",
+            Self::Apps => "Apps & Permissions",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -71,17 +93,28 @@ enum Msg {
     ToggleVrr,
     ToggleHdr,
     SetOutputScale(u16),
-    // Appearance
-    SetTheme(u8),
+    // Personalization & Appearance
+    SetTheme(ThemeId),
+    SetAccent(AccentId),
+    SetBackdrop(BackdropStyle),
+    SetGaps(WindowGaps),
+    ToggleDockCompact,
+    ToggleDockAutohide,
     SetTextScale(u16),
     ToggleMotion,
+    // Language, Keyboard & Time
+    SelectLang(usize),
+    SelectKbd(usize),
+    KbdTestChanged(String),
+    TzFilterChanged(String),
+    SelectTz(usize),
     // Audio
     SetAudioVol(i32),
     ToggleMute,
     SelectAudioOut(u32),
     ToggleMicGate,
     // Network
-    SetNetMode(bool), // true = static, false = DHCP
+    SetNetMode(bool),
     NetIpChanged(String),
     NetMaskChanged(String),
     NetGwChanged(String),
@@ -93,6 +126,7 @@ enum Msg {
     RenewDhcp,
     // Identity & Lock
     PassChanged(String),
+    PassConfirmChanged(String),
     EnrollPass,
     SetIdleSecs(u32),
     ToggleLockSleep,
@@ -104,6 +138,7 @@ enum Msg {
     CreateUser,
     // Apps & Permissions
     SelectApp(usize),
+    LaunchSelectedApp,
     ToggleAppPin,
     ToggleAppPerm(u8),
 }
@@ -111,6 +146,8 @@ enum Msg {
 struct SettingsApp {
     tab: Tab,
     status: String,
+    status_tone: Tone,
+    title_buf: String,
     // Endpoints (strictly granted by appmgr)
     gpu_q: Handle,
     awmi_admin: Handle,
@@ -129,8 +166,15 @@ struct SettingsApp {
     kms_res: Option<KmsResourcesWire>,
     vrr_on: bool,
     hdr_on: bool,
+    output_scale: u16,
     // Appearance state
     ui_settings: UiSettings,
+    // Locale state
+    lang_idx: usize,
+    kbd_idx: usize,
+    kbd_test: String,
+    tz_idx: usize,
+    tz_filter: String,
     // Audio state
     audio_devs: Vec<DeviceEntry>,
     audio_vol: i32,
@@ -150,6 +194,7 @@ struct SettingsApp {
     identities: Vec<IdentityInfo>,
     lock_policy: LockPolicyInfo,
     pass_input: String,
+    pass_confirm: String,
     new_user: String,
     new_display: String,
     new_operator: bool,
@@ -158,11 +203,23 @@ struct SettingsApp {
     sel_app: usize,
 }
 
+fn wipe_string(s: &mut String) {
+    // SAFETY: zeroing bytes inside a `String` leaves valid UTF-8 (all NULs) right before `clear()`.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
 impl SettingsApp {
     fn new() -> Self {
         let mut s = Self {
             tab: Tab::Display,
             status: String::from("Ready"),
+            status_tone: Tone::Muted,
+            title_buf: String::from("Settings — Display"),
             gpu_q: gpu::query_endpoint(),
             awmi_admin: awmi::admin_endpoint(),
             audio_ctl: audio::control_endpoint(),
@@ -179,7 +236,13 @@ impl SettingsApp {
             kms_res: None,
             vrr_on: false,
             hdr_on: false,
+            output_scale: 0,
             ui_settings: UiSettings::DEFAULT,
+            lang_idx: 0,
+            kbd_idx: 0,
+            kbd_test: String::new(),
+            tz_idx: 0,
+            tz_filter: String::new(),
             audio_devs: Vec::new(),
             audio_vol: 80,
             audio_muted: false,
@@ -196,6 +259,7 @@ impl SettingsApp {
             identities: Vec::new(),
             lock_policy: LockPolicyInfo::default(),
             pass_input: String::new(),
+            pass_confirm: String::new(),
             new_user: String::new(),
             new_display: String::new(),
             new_operator: false,
@@ -206,6 +270,15 @@ impl SettingsApp {
         s
     }
 
+    fn set_status(&mut self, msg: String, tone: Tone) {
+        self.status = msg;
+        self.status_tone = tone;
+    }
+
+    fn update_title(&mut self) {
+        self.title_buf = format!("Settings — {}", self.tab.label());
+    }
+
     fn refresh_all(&mut self) {
         self.refresh_display();
         self.refresh_appearance();
@@ -213,6 +286,18 @@ impl SettingsApp {
         self.refresh_net();
         self.refresh_identity();
         self.refresh_apps();
+    }
+
+    fn refresh_active(&mut self) {
+        match self.tab {
+            Tab::Display => self.refresh_display(),
+            Tab::Appearance => self.refresh_appearance(),
+            Tab::Locale => {}
+            Tab::Audio => self.refresh_audio(),
+            Tab::Network => self.refresh_net(),
+            Tab::Identity => self.refresh_identity(),
+            Tab::Apps => self.refresh_apps(),
+        }
     }
 
     fn refresh_display(&mut self) {
@@ -249,7 +334,7 @@ impl SettingsApp {
         if self.awmi_admin != 0
             && let Ok(st) = awmi::status(self.awmi_admin)
         {
-            self.ui_settings = UiSettings::unpack(u64::from(st.settings));
+            self.ui_settings = UiSettings::unpack(st.settings_u64);
         }
     }
 
@@ -321,8 +406,34 @@ impl SettingsApp {
         }
     }
 
+    fn apply_ui_settings(&mut self, want: UiSettings, mask: u64, ok_msg: String) {
+        match awmi::set_settings(self.awmi_admin, want.pack(), mask) {
+            Ok(p) => {
+                self.ui_settings = UiSettings::unpack(p);
+                self.set_status(ok_msg, Tone::Ok);
+            }
+            Err(e) => self.set_status(format!("Setting update failed: {}", sys::status(e)), Tone::Danger),
+        }
+    }
+
+    fn apply_locale(&mut self) {
+        let lang = Language::from_id(self.lang_idx as u8);
+        let kbd = KeyboardLayout::from_id(self.kbd_idx as u8);
+        let tz_min = timezone_offset_minutes(TIMEZONES[self.tz_idx].0) as i16;
+        match awmi::set_locale(self.awmi_admin, lang.id(), kbd.id(), tz_min) {
+            Ok(()) => self.set_status(
+                format!("Locale applied: {} / {} / {}", lang.code(), kbd.code(), TIMEZONES[self.tz_idx].0),
+                Tone::Ok,
+            ),
+            Err(e) => self.set_status(format!("Locale update failed: {}", sys::status(e)), Tone::Danger),
+        }
+    }
+
     fn view_display(&self) -> Node<Msg> {
-        let mut items: Vec<Node<Msg>> = alloc::vec![heading("Display"), caption("Configure resolution, refresh rate, VRR, HDR, and per-output UI scaling.")];
+        let mut items: Vec<Node<Msg>> = alloc::vec![
+            heading("Display"),
+            caption("Configure resolution, refresh rate, VRR, HDR, and per-output UI scaling."),
+        ];
         if self.adapters.is_empty() {
             items.push(caption("No display adapters reported (display:query not granted).").tone(Tone::Muted));
             return column(items).gap(10);
@@ -331,7 +442,7 @@ impl SettingsApp {
         for (i, a) in self.adapters.iter().enumerate() {
             ad_rows.push(
                 item(format!("#{} {} ({})", a.id, a.name_str(), a.kind_name()), i == self.sel_adapter)
-                    .detail(format!("{}x{}", a.width, a.height))
+                    .detail(format!("{}×{}", a.width, a.height))
                     .on_select(Msg::SelectAdapter(i)),
             );
         }
@@ -339,37 +450,27 @@ impl SettingsApp {
 
         if let Some(ad) = self.adapters.get(self.sel_adapter) {
             if let Some(k) = self.kms_res {
-                let conn_lbl = format!(
-                    "Atomic KMS {}-{} (CRTC #{}, {} plane{})",
-                    k.connector_kind_str(),
-                    k.connector_id,
-                    k.crtc_id,
-                    k.plane_count,
-                    if k.plane_count == 1 { "" } else { "s" }
-                );
+                let conn_lbl = format!("{}-{} • CRTC #{} • {} plane(s)", k.connector_kind_str(), k.connector_id, k.crtc_id, k.plane_count);
                 let link_lbl = if k.dp_lanes > 0 && k.dp_rate_mbps > 0 {
-                    format!("DP {}x {} Mbps", k.dp_lanes, k.dp_rate_mbps)
+                    format!("DP {}× {} Mbps", k.dp_lanes, k.dp_rate_mbps)
                 } else if k.edid_blocks > 0 {
                     format!("EDID {} blk", k.edid_blocks)
                 } else {
-                    String::from("CVT-RB modes")
+                    String::from("CVT-RB")
                 };
                 let vrr_lbl = if k.vrr_min_hz > 0 && k.vrr_max_hz > 0 {
-                    if self.vrr_on {
-                        format!("VRR ON {}-{} Hz", k.vrr_min_hz, k.vrr_max_hz)
-                    } else {
-                        format!("VRR {}-{} Hz", k.vrr_min_hz, k.vrr_max_hz)
-                    }
+                    format!("VRR {}-{} Hz", k.vrr_min_hz, k.vrr_max_hz)
                 } else {
                     String::from("VRR n/a")
                 };
-                let note = k.note_str();
-                let summary = if note.is_empty() {
-                    format!("{} • {} • {}", conn_lbl, link_lbl, vrr_lbl)
-                } else {
-                    format!("{} • {} • {} • {}", conn_lbl, link_lbl, vrr_lbl, note)
-                };
-                items.push(caption(summary).wrap());
+                items.push(
+                    row([
+                        badge(conn_lbl, Tone::Accent),
+                        badge(link_lbl, Tone::Muted),
+                        badge(vrr_lbl, if self.vrr_on { Tone::Ok } else { Tone::Muted }),
+                    ])
+                    .gap(6),
+                );
                 if (k.status_flags & gpu::KMS_STATUS_REVERT_PENDING) != 0 {
                     items.push(panel([
                         label(format!(
@@ -378,42 +479,40 @@ impl SettingsApp {
                         )),
                         row([
                             button("Keep This Mode").primary().on_press(Msg::ConfirmMode(true)),
-                            button("Revert Now").on_press(Msg::ConfirmMode(false)),
+                            button("Revert Now").danger().on_press(Msg::ConfirmMode(false)),
                         ])
                         .gap(8),
                     ]));
                 }
             }
-            items.push(label("Per-Output UI Scale"));
-            items.push(
+            items.push(panel([
+                label("Per-Output UI Scale"),
                 row([
-                    button("Auto").on_press(Msg::SetOutputScale(0)),
-                    button("100%").on_press(Msg::SetOutputScale(100)),
-                    button("125%").on_press(Msg::SetOutputScale(125)),
-                    button("150%").on_press(Msg::SetOutputScale(150)),
-                    button("175%").on_press(Msg::SetOutputScale(175)),
-                    button("200%").on_press(Msg::SetOutputScale(200)),
+                    button("Auto").active(self.output_scale == 0).on_press(Msg::SetOutputScale(0)),
+                    button("100%").active(self.output_scale == 100).on_press(Msg::SetOutputScale(100)),
+                    button("125%").active(self.output_scale == 125).on_press(Msg::SetOutputScale(125)),
+                    button("150%").active(self.output_scale == 150).on_press(Msg::SetOutputScale(150)),
+                    button("175%").active(self.output_scale == 175).on_press(Msg::SetOutputScale(175)),
+                    button("200%").active(self.output_scale == 200).on_press(Msg::SetOutputScale(200)),
                 ])
                 .gap(6),
-            );
-            items.push(
+                divider(),
                 row([
                     toggle("Variable Refresh Rate (VRR)", self.vrr_on).on_toggle(Msg::ToggleVrr),
                     toggle("HDR10 (10-bit)", self.hdr_on).on_toggle(Msg::ToggleHdr),
                 ])
                 .gap(16),
-            );
-            items.push(label(format!("Available Modes for Adapter #{}", ad.id)));
-            let mut mode_rows = Vec::new();
+            ]));
+            let mut mode_rows: Vec<Node<Msg>> = alloc::vec![label(format!("Available Modes for Adapter #{}", ad.id))];
             for (i, m) in self.modes.iter().enumerate() {
                 let cur = (m.flags & gpu::MODE_FLAG_CURRENT) != 0;
                 mode_rows.push(
-                    item(format!("{}x{} @ {}.{:02} Hz", m.width, m.height, m.refresh_mhz / 1000, (m.refresh_mhz % 1000) / 10), cur)
+                    item(format!("{}×{} @ {}.{:02} Hz", m.width, m.height, m.refresh_mhz / 1000, (m.refresh_mhz % 1000) / 10), cur)
                         .detail(if cur { "current" } else { "apply" })
                         .on_select(Msg::SetMode(i)),
                 );
             }
-            if mode_rows.is_empty() {
+            if self.modes.is_empty() {
                 mode_rows.push(caption("No switchable EDID modes reported on this adapter."));
             }
             items.push(panel(mode_rows));
@@ -422,29 +521,144 @@ impl SettingsApp {
     }
 
     fn view_appearance(&self) -> Node<Msg> {
-        let dark = self.ui_settings.theme == dosawmi::ThemeId::DarkSlate;
+        let s = self.ui_settings;
+        let theme_btns: Vec<Node<Msg>> = ThemeId::ALL
+            .iter()
+            .map(|&t| {
+                let b = if s.theme == t { button(t.name()).primary() } else { button(t.name()) };
+                b.on_press(Msg::SetTheme(t))
+            })
+            .collect();
+
+        let mut accent_row_1: Vec<Node<Msg>> = AccentId::ALL
+            .iter()
+            .map(|&a| button(a.name()).active(s.accent == a).on_press(Msg::SetAccent(a)))
+            .collect();
+        let accent_row_2 = accent_row_1.split_off(3);
+
+        let backdrop_btns: Vec<Node<Msg>> = BackdropStyle::ALL
+            .iter()
+            .map(|&b| button(b.name()).active(s.backdrop == b).on_press(Msg::SetBackdrop(b)))
+            .collect();
+
+        let gap_btns: Vec<Node<Msg>> = WindowGaps::ALL
+            .iter()
+            .map(|&g| button(g.name()).active(s.window_gaps == g).on_press(Msg::SetGaps(g)))
+            .collect();
+
         column([
-            heading("Appearance & Accessibility"),
-            caption("Changes take effect across the compositor and every open native window."),
+            heading("Personalization & Appearance"),
+            caption("Changes apply live to the compositor, dock, lock screen, and every native window."),
             panel([
                 label("Theme"),
-                row([
-                    if dark { button("Dark Slate").primary() } else { button("Dark Slate") }.on_press(Msg::SetTheme(0)),
-                    if !dark { button("High Contrast").primary() } else { button("High Contrast") }.on_press(Msg::SetTheme(1)),
-                ])
-                .gap(8),
+                row(theme_btns).gap(6),
                 divider(),
-                label(format!("Text Size ({}%)", self.ui_settings.text_scale)),
+                label("Accent Color"),
+                row(accent_row_1).gap(6),
+                row(accent_row_2).gap(6),
+                divider(),
+                label("Desktop Backdrop"),
+                row(backdrop_btns).gap(6),
+            ]),
+            panel([
+                label("Window Layout & Dock"),
+                caption("Choose edge-to-edge flush snapping or spaced gaps between tiled windows."),
+                row(gap_btns).gap(6),
+                divider(),
                 row([
-                    button("100%").on_press(Msg::SetTextScale(100)),
-                    button("125%").on_press(Msg::SetTextScale(125)),
-                    button("150%").on_press(Msg::SetTextScale(150)),
-                    button("175%").on_press(Msg::SetTextScale(175)),
-                    button("200%").on_press(Msg::SetTextScale(200)),
+                    toggle("Compact dock density", s.dock_compact).on_toggle(Msg::ToggleDockCompact),
+                    toggle("Auto-hide dock", s.dock_autohide).on_toggle(Msg::ToggleDockAutohide),
+                ])
+                .gap(16),
+            ]),
+            panel([
+                label(format!("Text Size ({}%)", s.text_scale)),
+                row([
+                    button("100%").active(s.text_scale == 100).on_press(Msg::SetTextScale(100)),
+                    button("125%").active(s.text_scale == 125).on_press(Msg::SetTextScale(125)),
+                    button("150%").active(s.text_scale == 150).on_press(Msg::SetTextScale(150)),
+                    button("175%").active(s.text_scale == 175).on_press(Msg::SetTextScale(175)),
+                    button("200%").active(s.text_scale == 200).on_press(Msg::SetTextScale(200)),
                 ])
                 .gap(6),
                 divider(),
-                toggle("Reduce motion (disable animations)", self.ui_settings.reduce_motion).on_toggle(Msg::ToggleMotion),
+                toggle("Reduce motion (disable animations)", s.reduce_motion).on_toggle(Msg::ToggleMotion),
+            ]),
+        ])
+        .gap(10)
+    }
+
+    fn view_locale(&self) -> Node<Msg> {
+        let mut lang_row_1: Vec<Node<Msg>> = LANGUAGES
+            .iter()
+            .enumerate()
+            .map(|(i, (code, name))| {
+                button(format!("{} ({})", name, code))
+                    .active(i == self.lang_idx)
+                    .on_press(Msg::SelectLang(i))
+            })
+            .collect();
+        let lang_row_2 = lang_row_1.split_off(3.min(lang_row_1.len()));
+        let mut kbd_row_1: Vec<Node<Msg>> = KEYBOARDS
+            .iter()
+            .enumerate()
+            .map(|(i, (code, name))| {
+                button(format!("{} ({})", code, name))
+                    .active(i == self.kbd_idx)
+                    .on_press(Msg::SelectKbd(i))
+            })
+            .collect();
+        let kbd_row_2 = kbd_row_1.split_off(3.min(kbd_row_1.len()));
+
+        let q = self.tz_filter.trim().to_ascii_lowercase();
+        let mut tz_rows: Vec<Node<Msg>> = Vec::new();
+        for (i, (id, desc)) in TIMEZONES.iter().enumerate() {
+            if q.is_empty() || id.to_ascii_lowercase().contains(&q) || desc.to_ascii_lowercase().contains(&q) {
+                tz_rows.push(
+                    item(*desc, i == self.tz_idx)
+                        .detail(*id)
+                        .on_select(Msg::SelectTz(i)),
+                );
+            }
+        }
+        if tz_rows.is_empty() {
+            tz_rows.push(caption("No timezones match filter."));
+        }
+
+        column([
+            heading("Language, Keyboard & Time"),
+            caption("Applied live across the desktop clock, lock screen, and all keyboard drivers."),
+            panel([
+                label("Display Language"),
+                row(lang_row_1).gap(6),
+                row(lang_row_2).gap(6),
+            ]),
+            panel([
+                label("Keyboard Layout"),
+                row(kbd_row_1).gap(6),
+                row(kbd_row_2).gap(6),
+                divider(),
+                row([
+                    caption("Test layout:"),
+                    caption(KeyboardLayout::from_id(self.kbd_idx as u8).sample_hint()),
+                ])
+                .gap(8),
+                input(&self.kbd_test)
+                    .placeholder("Type here to test your keyboard layout...")
+                    .width(Length::Fill)
+                    .on_change(Msg::KbdTestChanged),
+            ]),
+            panel([
+                row([
+                    label("Timezone"),
+                    spacer(),
+                    input(&self.tz_filter)
+                        .placeholder("Filter timezone...")
+                        .width(Length::Px(200))
+                        .on_change(Msg::TzFilterChanged),
+                ])
+                .gap(8),
+                scroll(column(tz_rows).gap(2)).height(Length::Px(170)),
             ]),
         ])
         .gap(10)
@@ -459,7 +673,7 @@ impl SettingsApp {
                 let kind = DeviceKind::from_u8(d.kind).label();
                 dev_rows.push(
                     item(format!("#{} {} ({})", d.id, d.name_str(), kind), d.active_out)
-                        .detail(format!("{}%{}", d.volume, if d.muted { " muted" } else { "" }))
+                        .detail(format!("{}%{}", d.volume, if d.muted { " • muted" } else { "" }))
                         .on_select(Msg::SelectAudioOut(d.id)),
                 );
             }
@@ -467,7 +681,15 @@ impl SettingsApp {
         column([
             heading("Audio"),
             panel([
-                label(format!("Output Volume: {}%", self.audio_vol)),
+                row([
+                    label(format!("Output Volume: {}%", self.audio_vol)),
+                    spacer(),
+                    badge(
+                        if self.audio_muted { "Muted" } else { "Active" },
+                        if self.audio_muted { Tone::Danger } else { Tone::Ok },
+                    ),
+                ])
+                .gap(8),
                 slider(self.audio_vol, 0, 100).step(5).on_slide(Msg::SetAudioVol),
                 row([
                     toggle("Mute output", self.audio_muted).on_toggle(Msg::ToggleMute),
@@ -482,14 +704,14 @@ impl SettingsApp {
 
     fn view_network(&self) -> Node<Msg> {
         let status_card = if let Some(st) = self.net_info {
-            let state = if st.static_mode && st.ip != [0; 4] {
-                "Online (Static IPv4)"
+            let (state, tone) = if st.static_mode && st.ip != [0; 4] {
+                ("Online (Static IPv4)", Tone::Ok)
             } else if st.dhcp_bound {
-                "Online (DHCP)"
+                ("Online (DHCP)", Tone::Ok)
             } else if st.link_up {
-                "Link up (acquiring DHCP)"
+                ("Link up (acquiring DHCP)", Tone::Accent)
             } else {
-                "Offline"
+                ("Offline", Tone::Danger)
             };
             let mac = format!(
                 "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -501,8 +723,12 @@ impl SettingsApp {
                 format!("DNS:     {}", fmt_ipv4(st.dns))
             };
             panel([
-                label(format!("Interface: {} ({})", if st.name_len > 0 { st.name_str() } else { "none" }, mac)),
-                text(format!("State: {}", state)),
+                row([
+                    label(format!("Interface: {} ({})", if st.name_len > 0 { st.name_str() } else { "none" }, mac)),
+                    spacer(),
+                    badge(state, tone),
+                ])
+                .gap(8),
                 mono(format!("IPv4:    {} / {}", fmt_ipv4(st.ip), fmt_ipv4(st.netmask))),
                 mono(format!("Gateway: {}", fmt_ipv4(st.gateway))),
                 mono(dns_line),
@@ -567,10 +793,10 @@ impl SettingsApp {
         cfg_rows.push(
             row([
                 caption("DNS Presets:").width(Length::Px(120)),
-                button("Auto").on_press(Msg::PresetDns("", "")),
-                button("Cloudflare").on_press(Msg::PresetDns("1.1.1.1", "1.0.0.1")),
-                button("Google").on_press(Msg::PresetDns("8.8.8.8", "8.8.4.4")),
-                button("Quad9").on_press(Msg::PresetDns("9.9.9.9", "149.112.112.112")),
+                button("Auto").ghost().on_press(Msg::PresetDns("", "")),
+                button("Cloudflare").ghost().on_press(Msg::PresetDns("1.1.1.1", "1.0.0.1")),
+                button("Google").ghost().on_press(Msg::PresetDns("8.8.8.8", "8.8.4.4")),
+                button("Quad9").ghost().on_press(Msg::PresetDns("9.9.9.9", "149.112.112.112")),
             ])
             .gap(6),
         );
@@ -591,14 +817,20 @@ impl SettingsApp {
         let active = self.identities.iter().find(|i| i.active);
         let mut active_rows: Vec<Node<Msg>> = Vec::new();
         if let Some(a) = active {
-            active_rows.push(label(format!("{} ({})", a.display_str(), a.name_str())));
-            active_rows.push(text(format!("Role: {} | Isolated home: /home -> {}", a.role_str(), a.home_str())));
-            let seal_badge = match a.seal {
-                identity::SEAL_TPM2 => "Credential sealing: TPM 2.0 Storage Root Key",
-                identity::SEAL_SOFTWARE => "Credential sealing: Software AEAD (PBKDF2 + ChaCha20-Poly1305)",
-                _ => "Credential sealing: Not enrolled yet",
+            let (seal_lbl, seal_tone) = match a.seal {
+                identity::SEAL_TPM2 => ("TPM 2.0 SRK Sealed", Tone::Ok),
+                identity::SEAL_SOFTWARE => ("Software AEAD Sealed", Tone::Accent),
+                _ => ("No Passphrase", Tone::Muted),
             };
-            active_rows.push(caption(seal_badge).tone(if a.seal == identity::SEAL_TPM2 { Tone::Ok } else { Tone::Primary }));
+            active_rows.push(
+                row([
+                    label(format!("{} ({})", a.display_str(), a.name_str())),
+                    spacer(),
+                    badge(seal_lbl, seal_tone),
+                ])
+                .gap(8),
+            );
+            active_rows.push(text(format!("Role: {}  •  Isolated home: /home → {}", a.role_str(), a.home_str())));
         } else {
             active_rows.push(caption("Identity service unavailable."));
         }
@@ -608,22 +840,28 @@ impl SettingsApp {
             row([
                 input(&self.pass_input)
                     .secret()
-                    .placeholder("Enter new passphrase")
+                    .placeholder("New passphrase")
                     .width(Length::Fill)
-                    .on_change(Msg::PassChanged)
+                    .on_change(Msg::PassChanged),
+                input(&self.pass_confirm)
+                    .secret()
+                    .placeholder("Confirm passphrase")
+                    .width(Length::Fill)
+                    .on_change(Msg::PassConfirmChanged)
                     .on_submit(Msg::EnrollPass),
                 button("Enroll").primary().on_press(Msg::EnrollPass),
             ])
             .gap(8),
         );
 
+        let idle = self.lock_policy.idle_timeout_secs;
         let lock_panel = panel([
-            label(format!("Session Lock Policy (Idle: {} s)", self.lock_policy.idle_timeout_secs)),
+            label(format!("Session Lock Policy (Idle: {} s)", idle)),
             row([
-                button("Off").on_press(Msg::SetIdleSecs(0)),
-                button("1 min").on_press(Msg::SetIdleSecs(60)),
-                button("5 min").on_press(Msg::SetIdleSecs(300)),
-                button("15 min").on_press(Msg::SetIdleSecs(900)),
+                button("Off").active(idle == 0).on_press(Msg::SetIdleSecs(0)),
+                button("1 min").active(idle == 60).on_press(Msg::SetIdleSecs(60)),
+                button("5 min").active(idle == 300).on_press(Msg::SetIdleSecs(300)),
+                button("15 min").active(idle == 900).on_press(Msg::SetIdleSecs(900)),
                 spacer(),
                 button("Lock Now").primary().on_press(Msg::LockNow),
             ])
@@ -631,6 +869,19 @@ impl SettingsApp {
             toggle("Lock automatically before sleep", self.lock_policy.lock_on_sleep).on_toggle(Msg::ToggleLockSleep),
             toggle("Require sign-in at boot", self.lock_policy.lock_at_boot).on_toggle(Msg::ToggleLockBoot),
         ]);
+
+        let mut user_rows: Vec<Node<Msg>> = alloc::vec![label(format!("Local Accounts ({})", self.identities.len()))];
+        for id in &self.identities {
+            let seal = match id.seal {
+                identity::SEAL_TPM2 => "TPM 2.0",
+                identity::SEAL_SOFTWARE => "AEAD",
+                _ => "open",
+            };
+            user_rows.push(
+                item(format!("{} ({})", id.display_str(), id.name_str()), id.active)
+                    .detail(format!("{} • {}", id.role_str(), seal)),
+            );
+        }
 
         let create_panel = panel([
             label("Create New User Identity (no root user)"),
@@ -647,7 +898,7 @@ impl SettingsApp {
             .gap(8),
         ]);
 
-        column([heading("Identity & Lock Screen"), panel(active_rows), lock_panel, create_panel]).gap(10)
+        column([heading("Identity & Lock Screen"), panel(active_rows), lock_panel, panel(user_rows), create_panel]).gap(10)
     }
 
     fn view_apps(&self) -> Node<Msg> {
@@ -661,7 +912,18 @@ impl SettingsApp {
         }
         let mut perm_rows: Vec<Node<Msg>> = Vec::new();
         if let Some(a) = self.apps.get(self.sel_app) {
-            perm_rows.push(label(format!("Permissions for {} ({})", a.title_str(), a.name_str())));
+            perm_rows.push(
+                row([
+                    label(format!("{} ({})", a.title_str(), a.name_str())),
+                    spacer(),
+                    badge(
+                        if a.running > 0 { format!("{} running", a.running) } else { String::from("Verified") },
+                        if a.running > 0 { Tone::Ok } else { Tone::Muted },
+                    ),
+                    button("Launch").primary().on_press(Msg::LaunchSelectedApp),
+                ])
+                .gap(8),
+            );
             perm_rows.push(
                 toggle("Pin to taskbar (or right-click dock icon to unpin)", a.pinned).on_toggle(Msg::ToggleAppPin),
             );
@@ -672,7 +934,7 @@ impl SettingsApp {
                 if declared & p.bit() != 0 {
                     let granted = (a.effective_perms & p.bit()) != 0;
                     perm_rows.push(
-                        toggle(format!("{} - {}", p.label(), p.description()), granted).on_toggle(Msg::ToggleAppPerm(p as u8)),
+                        toggle(format!("{} — {}", p.label(), p.description()), granted).on_toggle(Msg::ToggleAppPerm(p as u8)),
                     );
                 }
             }
@@ -692,33 +954,83 @@ impl App for SettingsApp {
     type Msg = Msg;
 
     fn title(&self) -> &str {
-        "Settings"
+        &self.title_buf
     }
 
     fn size(&self) -> (u32, u32) {
-        (860, 580)
+        (900, 620)
+    }
+
+    fn tick(&mut self) -> bool {
+        match self.tab {
+            Tab::Display if self.kms_res.is_some_and(|k| (k.status_flags & gpu::KMS_STATUS_REVERT_PENDING) != 0) => {
+                self.refresh_display();
+                true
+            }
+            Tab::Network => {
+                self.refresh_net();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_key(&mut self, key: u32) -> bool {
+        let ctrl = key & pkey::CTRL != 0;
+        let base = key & pkey::MASK;
+        if base == pkey::F5 {
+            self.refresh_active();
+            self.set_status(String::from("Refreshed"), Tone::Muted);
+            return true;
+        }
+        if ctrl {
+            let next = match base {
+                b if b == u32::from(b'1') => Some(Tab::Display),
+                b if b == u32::from(b'2') => Some(Tab::Appearance),
+                b if b == u32::from(b'3') => Some(Tab::Locale),
+                b if b == u32::from(b'4') => Some(Tab::Audio),
+                b if b == u32::from(b'5') => Some(Tab::Network),
+                b if b == u32::from(b'6') => Some(Tab::Identity),
+                b if b == u32::from(b'7') => Some(Tab::Apps),
+                _ => None,
+            };
+            if let Some(t) = next {
+                self.tab = t;
+                self.update_title();
+                self.refresh_active();
+                return true;
+            }
+        }
+        false
     }
 
     fn view(&self) -> Node<Msg> {
         let tabs = [
-            (Tab::Display, "Display"),
-            (Tab::Appearance, "Appearance"),
-            (Tab::Audio, "Audio"),
-            (Tab::Network, "Network"),
-            (Tab::Identity, "Identity & Lock"),
-            (Tab::Apps, "Apps & Permissions"),
+            (Tab::Display, "\u{F108}  Display"),
+            (Tab::Appearance, "\u{F1FC}  Appearance"),
+            (Tab::Locale, "\u{F0AC}  Language & Time"),
+            (Tab::Audio, "\u{F028}  Audio"),
+            (Tab::Network, "\u{F0E8}  Network"),
+            (Tab::Identity, "\u{F023}  Identity & Lock"),
+            (Tab::Apps, "\u{F009}  Apps & Permissions"),
         ];
-        let mut nav: Vec<Node<Msg>> = alloc::vec![heading("Settings")];
+        let mut tab_items: Vec<Node<Msg>> = Vec::with_capacity(tabs.len());
         for (t, name) in tabs {
-            nav.push(item(name, self.tab == t).on_select(Msg::SelectTab(t)));
+            tab_items.push(item(name, self.tab == t).on_select(Msg::SelectTab(t)));
         }
-        nav.push(spacer());
-        nav.push(button("Refresh").on_press(Msg::Refresh));
-        let sidebar = panel(nav).width(Length::Px(195)).height(Length::Fill);
+        let sidebar = panel([
+            heading("Settings"),
+            scroll(column(tab_items).gap(2)).fill(),
+            divider(),
+            button("Refresh (F5)").on_press(Msg::Refresh),
+        ])
+        .width(Length::Px(212))
+        .height(Length::Fill);
 
         let page = match self.tab {
             Tab::Display => self.view_display(),
             Tab::Appearance => self.view_appearance(),
+            Tab::Locale => self.view_locale(),
             Tab::Audio => self.view_audio(),
             Tab::Network => self.view_network(),
             Tab::Identity => self.view_identity(),
@@ -728,7 +1040,11 @@ impl App for SettingsApp {
         column([
             row([sidebar, scroll(page.padding(4)).fill()]).gap(12).fill(),
             divider(),
-            row([caption(&self.status), spacer(), caption("D-OS System Settings")]),
+            row([
+                caption(&self.status).tone(self.status_tone),
+                spacer(),
+                caption("Ctrl+1–7 Sections • F5 Refresh"),
+            ]),
         ])
         .padding(12)
         .gap(8)
@@ -739,12 +1055,13 @@ impl App for SettingsApp {
         match msg {
             Msg::SelectTab(t) => {
                 self.tab = t;
-                self.refresh_all();
+                self.update_title();
+                self.refresh_active();
             }
             Msg::Refresh => {
                 self.net_fields_loaded = false;
-                self.refresh_all();
-                self.status = String::from("Refreshed");
+                self.refresh_active();
+                self.set_status(String::from("Refreshed"), Tone::Muted);
             }
             Msg::SelectAdapter(i) => {
                 self.sel_adapter = i;
@@ -753,25 +1070,28 @@ impl App for SettingsApp {
             }
             Msg::SetMode(i) => {
                 if let (Some(ad), Some(m)) = (self.adapters.get(self.sel_adapter), self.modes.get(i)) {
-                    // Pass bit 2 (`require_confirm`) so an unconfirmed mode automatically reverts in 12s.
                     match awmi::set_display_mode(self.awmi_admin, ad.id, m.width, m.height, m.refresh_mhz, 7) {
                         Ok(()) => {
-                            self.status = format!(
-                                "Mode set to {}x{} @ {} Hz (confirm within 12s to keep)",
-                                m.width,
-                                m.height,
-                                m.refresh_mhz / 1000
+                            self.set_status(
+                                format!(
+                                    "Mode set to {}×{} @ {} Hz (confirm within 12s to keep)",
+                                    m.width,
+                                    m.height,
+                                    m.refresh_mhz / 1000
+                                ),
+                                Tone::Ok,
                             );
                             self.refresh_display();
                         }
                         Err(e) => {
                             self.refresh_display();
                             let note = self.kms_res.map(|k| String::from(k.note_str())).unwrap_or_default();
-                            self.status = if note.is_empty() {
+                            let msg = if note.is_empty() {
                                 format!("Mode change refused: {}", sys::status(e))
                             } else {
                                 format!("Mode kept: {} ({})", note, sys::status(e))
                             };
+                            self.set_status(msg, Tone::Danger);
                         }
                     }
                 }
@@ -781,13 +1101,12 @@ impl App for SettingsApp {
                 match awmi::confirm_display_mode(self.awmi_admin, id, confirm) {
                     Ok(()) => {
                         self.refresh_display();
-                        self.status = if confirm {
-                            String::from("Display mode confirmed")
-                        } else {
-                            String::from("Display mode reverted")
-                        };
+                        self.set_status(
+                            String::from(if confirm { "Display mode confirmed" } else { "Display mode reverted" }),
+                            Tone::Ok,
+                        );
                     }
-                    Err(e) => self.status = format!("Mode confirmation failed: {}", sys::status(e)),
+                    Err(e) => self.set_status(format!("Mode confirmation failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
             Msg::ToggleVrr => {
@@ -797,9 +1116,9 @@ impl App for SettingsApp {
                         Ok(()) => {
                             self.vrr_on = want;
                             self.refresh_display();
-                            self.status = format!("VRR {}", if want { "enabled" } else { "disabled" });
+                            self.set_status(format!("VRR {}", if want { "enabled" } else { "disabled" }), Tone::Ok);
                         }
-                        Err(e) => self.status = format!("VRR refused: {}", sys::status(e)),
+                        Err(e) => self.set_status(format!("VRR refused: {}", sys::status(e)), Tone::Danger),
                     }
                 }
             }
@@ -810,76 +1129,125 @@ impl App for SettingsApp {
                         Ok(()) => {
                             self.hdr_on = want;
                             self.refresh_display();
-                            self.status = format!("HDR10 {}", if want { "enabled" } else { "disabled" });
+                            self.set_status(format!("HDR10 {}", if want { "enabled" } else { "disabled" }), Tone::Ok);
                         }
-                        Err(e) => self.status = format!("HDR10 refused: {}", sys::status(e)),
+                        Err(e) => self.set_status(format!("HDR10 refused: {}", sys::status(e)), Tone::Danger),
                     }
                 }
             }
             Msg::SetOutputScale(sc) => {
                 let id = self.adapters.get(self.sel_adapter).map_or(0, |a| a.id);
                 match awmi::set_output_scale(self.awmi_admin, id, sc) {
-                    Ok(()) => self.status = if sc == 0 { String::from("Output scale set to Auto") } else { format!("Output scale set to {}%", sc) },
-                    Err(e) => self.status = format!("Scale failed: {}", sys::status(e)),
+                    Ok(()) => {
+                        self.output_scale = sc;
+                        let msg = if sc == 0 { String::from("Output scale set to Auto") } else { format!("Output scale set to {}%", sc) };
+                        self.set_status(msg, Tone::Ok);
+                    }
+                    Err(e) => self.set_status(format!("Scale failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
             Msg::SetTheme(t) => {
-                match awmi::set_settings(self.awmi_admin, u64::from(t), awmi::SET_THEME) {
-                    Ok(p) => {
-                        self.ui_settings = UiSettings::unpack(p);
-                        self.status = format!("Theme set to {}", self.ui_settings.theme.name());
-                    }
-                    Err(e) => self.status = format!("Theme failed: {}", sys::status(e)),
-                }
+                let mut want = self.ui_settings;
+                want.theme = t;
+                self.apply_ui_settings(want, awmi::SET_THEME, format!("Theme set to {}", t.name()));
+            }
+            Msg::SetAccent(a) => {
+                let mut want = self.ui_settings;
+                want.accent = a;
+                self.apply_ui_settings(want, awmi::SET_ACCENT, format!("Accent set to {}", a.name()));
+            }
+            Msg::SetBackdrop(b) => {
+                let mut want = self.ui_settings;
+                want.backdrop = b;
+                self.apply_ui_settings(want, awmi::SET_BACKDROP, format!("Backdrop set to {}", b.name()));
+            }
+            Msg::SetGaps(g) => {
+                let mut want = self.ui_settings;
+                want.window_gaps = g;
+                self.apply_ui_settings(want, awmi::SET_GAPS, format!("Window gaps set to {}", g.name()));
+            }
+            Msg::ToggleDockCompact => {
+                let mut want = self.ui_settings;
+                want.dock_compact = !want.dock_compact;
+                let lbl = if want.dock_compact { "Compact dock enabled" } else { "Standard dock restored" };
+                self.apply_ui_settings(want, awmi::SET_DOCK, String::from(lbl));
+            }
+            Msg::ToggleDockAutohide => {
+                let mut want = self.ui_settings;
+                want.dock_autohide = !want.dock_autohide;
+                let lbl = if want.dock_autohide { "Dock auto-hide enabled" } else { "Dock always visible" };
+                self.apply_ui_settings(want, awmi::SET_DOCK, String::from(lbl));
             }
             Msg::SetTextScale(sc) => {
-                match awmi::set_settings(self.awmi_admin, u64::from(sc) << 8, awmi::SET_TEXT_SCALE) {
-                    Ok(p) => {
-                        self.ui_settings = UiSettings::unpack(p);
-                        self.status = format!("Text size set to {}%", sc);
-                    }
-                    Err(e) => self.status = format!("Text size failed: {}", sys::status(e)),
-                }
+                let mut want = self.ui_settings;
+                want.text_scale = sc;
+                self.apply_ui_settings(want, awmi::SET_TEXT_SCALE, format!("Text size set to {}%", sc));
             }
             Msg::ToggleMotion => {
-                let want = !self.ui_settings.reduce_motion;
-                match awmi::set_settings(self.awmi_admin, u64::from(want) << 24, awmi::SET_MOTION) {
-                    Ok(p) => {
-                        self.ui_settings = UiSettings::unpack(p);
-                        self.status = format!("Reduce motion {}", if want { "on" } else { "off" });
-                    }
-                    Err(e) => self.status = format!("Motion toggle failed: {}", sys::status(e)),
-                }
+                let mut want = self.ui_settings;
+                want.reduce_motion = !want.reduce_motion;
+                let lbl = format!("Reduce motion {}", if want.reduce_motion { "on" } else { "off" });
+                self.apply_ui_settings(want, awmi::SET_MOTION, lbl);
+            }
+            Msg::SelectLang(i) => {
+                self.lang_idx = i.min(LANGUAGES.len() - 1);
+                self.apply_locale();
+            }
+            Msg::SelectKbd(i) => {
+                self.kbd_idx = i.min(KEYBOARDS.len() - 1);
+                self.apply_locale();
+            }
+            Msg::KbdTestChanged(s) => self.kbd_test = s,
+            Msg::TzFilterChanged(s) => self.tz_filter = s,
+            Msg::SelectTz(i) => {
+                self.tz_idx = i.min(TIMEZONES.len() - 1);
+                self.apply_locale();
             }
             Msg::SetAudioVol(v) => {
-                self.audio_vol = v.clamp(0, 100);
-                let _ = audio::control_call(self.audio_ctl, audio::OP_SET_VOL, 0, self.audio_vol as u64);
-                self.status = format!("Volume set to {}%", self.audio_vol);
+                let target = v.clamp(0, 100);
+                match audio::control_call(self.audio_ctl, audio::OP_SET_VOL, 0, target as u64) {
+                    Ok(_) => {
+                        self.audio_vol = target;
+                        self.set_status(format!("Volume set to {}%", self.audio_vol), Tone::Ok);
+                    }
+                    Err(e) => self.set_status(format!("Volume update failed: {}", sys::status(e)), Tone::Danger),
+                }
             }
             Msg::ToggleMute => {
                 let want = !self.audio_muted;
                 let b = audio::VOL_FLAG_MUTE_ONLY | (u64::from(want) << 8);
-                if audio::control_call(self.audio_ctl, audio::OP_SET_VOL, 0, b).is_ok() {
-                    self.audio_muted = want;
-                    self.status = String::from(if want { "Audio muted" } else { "Audio unmuted" });
+                match audio::control_call(self.audio_ctl, audio::OP_SET_VOL, 0, b) {
+                    Ok(_) => {
+                        self.audio_muted = want;
+                        self.set_status(String::from(if want { "Audio muted" } else { "Audio unmuted" }), Tone::Ok);
+                    }
+                    Err(e) => self.set_status(format!("Mute toggle failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
-            Msg::SelectAudioOut(id) => {
-                if audio::control_call(self.audio_ctl, audio::OP_SET_DEFAULT, u64::from(id), 0).is_ok() {
+            Msg::SelectAudioOut(id) => match audio::control_call(self.audio_ctl, audio::OP_SET_DEFAULT, u64::from(id), 0) {
+                Ok(_) => {
                     self.refresh_audio();
-                    self.status = format!("Switched default audio output to #{}", id);
+                    self.set_status(format!("Switched default audio output to #{}", id), Tone::Ok);
                 }
-            }
+                Err(e) => self.set_status(format!("Audio switch failed: {}", sys::status(e)), Tone::Danger),
+            },
             Msg::ToggleMicGate => {
                 let want = !self.mic_allowed;
-                if audio::control_call(self.audio_ctl, audio::OP_SET_MIC_GRANT, u64::from(want), 0).is_ok() {
-                    self.mic_allowed = want;
-                    self.status = String::from(if want { "Microphone capture allowed" } else { "Microphone capture revoked" });
+                match audio::control_call(self.audio_ctl, audio::OP_SET_MIC_GRANT, u64::from(want), 0) {
+                    Ok(_) => {
+                        self.mic_allowed = want;
+                        self.set_status(
+                            String::from(if want { "Microphone capture allowed" } else { "Microphone capture revoked" }),
+                            Tone::Ok,
+                        );
+                    }
+                    Err(e) => self.set_status(format!("Mic permission update failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
             Msg::SetNetMode(is_static) => {
                 self.net_static = is_static;
-                if is_static && self.net_ip.is_empty()
+                if is_static
+                    && self.net_ip.is_empty()
                     && let Some(st) = self.net_info
                     && st.ip != [0; 4]
                 {
@@ -904,19 +1272,29 @@ impl App for SettingsApp {
             }
             Msg::RenewDhcp => {
                 if self.net_ctl == 0 {
-                    self.status = String::from("Network control not granted");
+                    self.set_status(String::from("Network control not granted"), Tone::Danger);
                     return;
                 }
-                let dns1 = if self.net_dns1.trim().is_empty() { [0; 4] } else {
+                let dns1 = if self.net_dns1.trim().is_empty() {
+                    [0; 4]
+                } else {
                     match parse_ipv4(&self.net_dns1) {
                         Some(ip) => ip,
-                        None => { self.status = String::from("Invalid Primary DNS IPv4"); return; }
+                        None => {
+                            self.set_status(String::from("Invalid Primary DNS IPv4"), Tone::Danger);
+                            return;
+                        }
                     }
                 };
-                let dns2 = if self.net_dns2.trim().is_empty() { [0; 4] } else {
+                let dns2 = if self.net_dns2.trim().is_empty() {
+                    [0; 4]
+                } else {
                     match parse_ipv4(&self.net_dns2) {
                         Some(ip) => ip,
-                        None => { self.status = String::from("Invalid Secondary DNS IPv4"); return; }
+                        None => {
+                            self.set_status(String::from("Invalid Secondary DNS IPv4"), Tone::Danger);
+                            return;
+                        }
                     }
                 };
                 let cfg = NetConfig {
@@ -934,14 +1312,14 @@ impl App for SettingsApp {
                         self.net_static = false;
                         self.net_fields_loaded = false;
                         self.refresh_net();
-                        self.status = String::from("DHCP lease renewal requested");
+                        self.set_status(String::from("DHCP lease renewal requested"), Tone::Ok);
                     }
-                    Err(e) => self.status = format!("DHCP renew failed: {}", sys::status(e)),
+                    Err(e) => self.set_status(format!("DHCP renew failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
             Msg::ApplyNetwork => {
                 if self.net_ctl == 0 {
-                    self.status = String::from("Network control not granted");
+                    self.set_status(String::from("Network control not granted"), Tone::Danger);
                     return;
                 }
                 let dns1 = if self.net_dns1.trim().is_empty() {
@@ -950,7 +1328,7 @@ impl App for SettingsApp {
                     match parse_ipv4(&self.net_dns1) {
                         Some(ip) => ip,
                         None => {
-                            self.status = String::from("Invalid Primary DNS (expected a.b.c.d)");
+                            self.set_status(String::from("Invalid Primary DNS (expected a.b.c.d)"), Tone::Danger);
                             return;
                         }
                     }
@@ -961,14 +1339,14 @@ impl App for SettingsApp {
                     match parse_ipv4(&self.net_dns2) {
                         Some(ip) => ip,
                         None => {
-                            self.status = String::from("Invalid Secondary DNS (expected a.b.c.d)");
+                            self.set_status(String::from("Invalid Secondary DNS (expected a.b.c.d)"), Tone::Danger);
                             return;
                         }
                     }
                 };
                 let cfg = if self.net_static {
                     let Some(ip) = parse_ipv4(&self.net_ip).filter(|&a| a != [0; 4]) else {
-                        self.status = String::from("Invalid Static IPv4 address (expected a.b.c.d)");
+                        self.set_status(String::from("Invalid Static IPv4 address (expected a.b.c.d)"), Tone::Danger);
                         return;
                     };
                     let mask = if self.net_mask.trim().is_empty() {
@@ -977,7 +1355,7 @@ impl App for SettingsApp {
                         match parse_ipv4(&self.net_mask) {
                             Some(m) if m != [0; 4] => m,
                             _ => {
-                                self.status = String::from("Invalid Subnet Mask (e.g. 255.255.255.0)");
+                                self.set_status(String::from("Invalid Subnet Mask (e.g. 255.255.255.0)"), Tone::Danger);
                                 return;
                             }
                         }
@@ -988,7 +1366,7 @@ impl App for SettingsApp {
                         match parse_ipv4(&self.net_gw) {
                             Some(g) => g,
                             None => {
-                                self.status = String::from("Invalid Gateway IPv4 (expected a.b.c.d)");
+                                self.set_status(String::from("Invalid Gateway IPv4 (expected a.b.c.d)"), Tone::Danger);
                                 return;
                             }
                         }
@@ -1019,62 +1397,76 @@ impl App for SettingsApp {
                     Ok(()) => {
                         self.net_fields_loaded = false;
                         self.refresh_net();
-                        self.status = if cfg.dhcp {
+                        let msg = if cfg.dhcp {
                             String::from("Applied DHCP + DNS configuration")
                         } else {
                             format!("Applied static IPv4 {}", fmt_ipv4(cfg.ip))
                         };
+                        self.set_status(msg, Tone::Ok);
                     }
-                    Err(e) => self.status = format!("Network apply failed: {}", sys::status(e)),
+                    Err(e) => self.set_status(format!("Network apply failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
             Msg::PassChanged(p) => self.pass_input = p,
+            Msg::PassConfirmChanged(p) => self.pass_confirm = p,
             Msg::EnrollPass => {
                 if self.pass_input.is_empty() {
-                    self.status = String::from("Passphrase cannot be empty.");
+                    self.set_status(String::from("Passphrase cannot be empty."), Tone::Danger);
+                    return;
+                }
+                if self.pass_input != self.pass_confirm {
+                    self.set_status(String::from("Passphrases do not match."), Tone::Danger);
                     return;
                 }
                 let res = identity::enroll(self.id_admin, 0, self.pass_input.as_bytes());
-                // SAFETY: zeroing bytes inside `self.pass_input` preserves valid UTF-8 before clear().
-                unsafe {
-                    for b in self.pass_input.as_bytes_mut() {
-                        core::ptr::write_volatile(b, 0);
-                    }
-                }
-                self.pass_input.clear();
+                wipe_string(&mut self.pass_input);
+                wipe_string(&mut self.pass_confirm);
                 match res {
                     Ok(kind) => {
                         self.refresh_identity();
-                        self.status = format!(
-                            "Passphrase enrolled ({})",
-                            if kind == identity::SEAL_TPM2 { "TPM 2.0 sealed" } else { "software AEAD" }
+                        self.set_status(
+                            format!(
+                                "Passphrase enrolled ({})",
+                                if kind == identity::SEAL_TPM2 { "TPM 2.0 sealed" } else { "software AEAD" }
+                            ),
+                            Tone::Ok,
                         );
                     }
-                    Err(e) => self.status = format!("Enrollment failed: {}", sys::status(e)),
+                    Err(e) => self.set_status(format!("Enrollment failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
             Msg::SetIdleSecs(secs) => {
-                let _ = identity::set_policy(self.id_admin, secs, self.lock_policy.lock_on_sleep, self.lock_policy.lock_at_boot);
-                let _ = awmi::set_lock_policy(self.awmi_admin, secs, self.lock_policy.lock_on_sleep);
+                let r1 = identity::set_policy(self.id_admin, secs, self.lock_policy.lock_on_sleep, self.lock_policy.lock_at_boot);
+                let r2 = awmi::set_lock_policy(self.awmi_admin, secs, self.lock_policy.lock_on_sleep);
                 self.refresh_identity();
-                self.status = format!("Idle lock timeout set to {} s", secs);
+                match r1.and(r2) {
+                    Ok(()) => self.set_status(format!("Idle lock timeout set to {} s", secs), Tone::Ok),
+                    Err(e) => self.set_status(format!("Lock policy failed: {}", sys::status(e)), Tone::Danger),
+                }
             }
             Msg::ToggleLockSleep => {
                 let want = !self.lock_policy.lock_on_sleep;
-                let _ = identity::set_policy(self.id_admin, self.lock_policy.idle_timeout_secs, want, self.lock_policy.lock_at_boot);
-                let _ = awmi::set_lock_policy(self.awmi_admin, self.lock_policy.idle_timeout_secs, want);
+                let r1 = identity::set_policy(self.id_admin, self.lock_policy.idle_timeout_secs, want, self.lock_policy.lock_at_boot);
+                let r2 = awmi::set_lock_policy(self.awmi_admin, self.lock_policy.idle_timeout_secs, want);
                 self.refresh_identity();
-                self.status = format!("Lock on sleep {}", if want { "enabled" } else { "disabled" });
+                match r1.and(r2) {
+                    Ok(()) => self.set_status(format!("Lock on sleep {}", if want { "enabled" } else { "disabled" }), Tone::Ok),
+                    Err(e) => self.set_status(format!("Lock policy failed: {}", sys::status(e)), Tone::Danger),
+                }
             }
             Msg::ToggleLockBoot => {
                 let want = !self.lock_policy.lock_at_boot;
-                let _ = identity::set_policy(self.id_admin, self.lock_policy.idle_timeout_secs, self.lock_policy.lock_on_sleep, want);
-                self.refresh_identity();
-                self.status = format!("Lock at boot {}", if want { "enabled" } else { "disabled" });
+                match identity::set_policy(self.id_admin, self.lock_policy.idle_timeout_secs, self.lock_policy.lock_on_sleep, want) {
+                    Ok(()) => {
+                        self.refresh_identity();
+                        self.set_status(format!("Lock at boot {}", if want { "enabled" } else { "disabled" }), Tone::Ok);
+                    }
+                    Err(e) => self.set_status(format!("Lock policy failed: {}", sys::status(e)), Tone::Danger),
+                }
             }
             Msg::LockNow => {
                 if let Err(e) = awmi::lock_session(self.awmi_admin, awmi::LOCK_REASON_MANUAL, awmi::LOCK_MODE_LOCKED) {
-                    self.status = format!("Lock failed: {}", sys::status(e));
+                    self.set_status(format!("Lock failed: {}", sys::status(e)), Tone::Danger);
                 }
             }
             Msg::NewUserChanged(s) => self.new_user = s,
@@ -1083,8 +1475,12 @@ impl App for SettingsApp {
             Msg::CreateUser => {
                 let u = self.new_user.trim();
                 let d = if self.new_display.trim().is_empty() { u } else { self.new_display.trim() };
+                if u.is_empty() {
+                    self.set_status(String::from("Enter a username."), Tone::Danger);
+                    return;
+                }
                 if u.eq_ignore_ascii_case("root") {
-                    self.status = String::from("Refused: D-OS has no root user");
+                    self.set_status(String::from("Refused: D-OS has no root user"), Tone::Danger);
                     return;
                 }
                 let role = if self.new_operator { identity::ROLE_OPERATOR } else { identity::ROLE_STANDARD };
@@ -1093,25 +1489,35 @@ impl App for SettingsApp {
                         self.new_user.clear();
                         self.new_display.clear();
                         self.refresh_identity();
-                        self.status = format!("Created identity #{}", uid);
+                        self.set_status(format!("Created identity #{}", uid), Tone::Ok);
                     }
-                    Err(e) => self.status = format!("Create user failed: {}", sys::status(e)),
+                    Err(e) => self.set_status(format!("Create user failed: {}", sys::status(e)), Tone::Danger),
                 }
             }
             Msg::SelectApp(i) => self.sel_app = i,
+            Msg::LaunchSelectedApp => {
+                if let Some(a) = self.apps.get(self.sel_app).cloned() {
+                    match appmgr::launch(self.app_admin, a.name_str()) {
+                        Ok(_) => {
+                            self.refresh_apps();
+                            self.set_status(format!("Launched {}", a.title_str()), Tone::Ok);
+                        }
+                        Err(e) => self.set_status(format!("Launch failed: {}", sys::status(e)), Tone::Danger),
+                    }
+                }
+            }
             Msg::ToggleAppPin => {
                 if let Some(a) = self.apps.get(self.sel_app).cloned() {
                     let want = !a.pinned;
                     match appmgr::set_pin(self.app_admin, a.name_str(), want) {
                         Ok(()) => {
                             self.refresh_apps();
-                            self.status = format!(
-                                "{} {} taskbar",
-                                if want { "Pinned" } else { "Unpinned" },
-                                a.title_str()
+                            self.set_status(
+                                format!("{} {} taskbar", if want { "Pinned" } else { "Unpinned" }, a.title_str()),
+                                Tone::Ok,
                             );
                         }
-                        Err(e) => self.status = format!("Taskbar pin update failed: {}", sys::status(e)),
+                        Err(e) => self.set_status(format!("Taskbar pin update failed: {}", sys::status(e)), Tone::Danger),
                     }
                 }
             }
@@ -1123,9 +1529,12 @@ impl App for SettingsApp {
                         Ok(()) => {
                             self.refresh_apps();
                             let pname = Permission::from_u8(bit).map_or("?", Permission::as_str);
-                            self.status = format!("{} {} for {}", if was_on { "Revoked" } else { "Granted" }, pname, a.name_str());
+                            self.set_status(
+                                format!("{} {} for {}", if was_on { "Revoked" } else { "Granted" }, pname, a.name_str()),
+                                Tone::Ok,
+                            );
                         }
-                        Err(e) => self.status = format!("Permission update failed: {}", sys::status(e)),
+                        Err(e) => self.set_status(format!("Permission update failed: {}", sys::status(e)), Tone::Danger),
                     }
                 }
             }
@@ -1138,5 +1547,5 @@ pub fn main(s: *const Startup) -> i32 {
     if !unsafe { libd::init(s, "settings") } {
         return 1;
     }
-    run_app("settings", SettingsApp::new(), 0)
+    run_app("settings", SettingsApp::new(), 1000)
 }

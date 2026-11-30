@@ -59,10 +59,9 @@ const MAX_IMAGE_CACHE: usize = 48;
 const KEY_WIN: u64 = 1;
 const KEY_TICK: u64 = 2;
 
-// Clean, minimal 2-row top chrome (78 px total).
+// Base 2-row top chrome heights (scaled with `text_scale`).
 const TAB_BAR_H: i32 = 36;
 const NAV_BAR_H: i32 = 42;
-const CHROME_TOP: i32 = TAB_BAR_H + NAV_BAR_H;
 
 // ---------------------------------------------------------------------------
 // Search Engines
@@ -651,7 +650,23 @@ fn open_download_file(filename: &str) -> Result<(FsNode, String), String> {
         let dir = ManuallyDrop::new(FsNode::from(dir_h));
         if dir.stat().is_ok_and(|st| (st.rights & fp::R_WRITE) != 0) {
             let _ = dir.open(b"Downloads", fp::O_DIRECTORY | fp::O_CREATE, fp::R_READ | fp::R_WRITE);
-            let rel = format!("Downloads/{filename}");
+            // Deduplicate filename so repeat downloads never silently overwrite existing files.
+            let mut chosen = String::from(filename);
+            for suffix in 0..100u32 {
+                let cand = if suffix == 0 {
+                    String::from(filename)
+                } else if let Some((stem, ext)) = filename.rsplit_once('.') {
+                    format!("{stem} ({suffix}).{ext}")
+                } else {
+                    format!("{filename} ({suffix})")
+                };
+                let probe = format!("Downloads/{cand}");
+                if dir.open(probe.as_bytes(), 0, fp::R_READ).is_err() {
+                    chosen = cand;
+                    break;
+                }
+            }
+            let rel = format!("Downloads/{chosen}");
             if let Ok((f, _, _)) = dir.open(rel.as_bytes(), fp::O_CREATE | fp::O_TRUNCATE, fp::R_READ | fp::R_WRITE) {
                 return Ok((f, format!("{base}/{rel}")));
             }
@@ -961,21 +976,108 @@ fn is_blocked_script_host(host: &str) -> bool {
     BLOCKED.iter().any(|b| host.contains(b))
 }
 
-fn start_page_html(engine: SearchEngine) -> String {
+#[derive(Clone)]
+struct Bookmark {
+    title: String,
+    url: String,
+}
+
+fn load_browser_prefs() -> (SearchEngine, bool, Vec<Bookmark>) {
+    let mut engine = SearchEngine::DuckDuckGo;
+    let mut js_enabled = true;
+    let mut bookmarks = Vec::new();
+    let ns = Namespace::get();
+    let Some((dir_h, _)) = ns.resolve(b"/home") else {
+        return (engine, js_enabled, bookmarks);
+    };
+    let dir = ManuallyDrop::new(FsNode::from(dir_h));
+    if let Ok((f, _, sz)) = dir.open(b".dos/browse.toml", 0, fp::R_READ) {
+        let len = (sz as usize).min(32 * 1024);
+        let mut buf = vec![0u8; len];
+        if let Ok(n) = f.read(0, &mut buf)
+            && let Ok(text) = core::str::from_utf8(&buf[..n])
+        {
+            for line in text.lines() {
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("engine=") {
+                    engine = match v.trim() {
+                        "brave" => SearchEngine::Brave,
+                        "wikipedia" => SearchEngine::Wikipedia,
+                        _ => SearchEngine::DuckDuckGo,
+                    };
+                } else if let Some(v) = l.strip_prefix("js=") {
+                    js_enabled = v.trim() != "false";
+                } else if let Some(v) = l.strip_prefix("bookmark=")
+                    && let Some((title, url)) = v.split_once('|')
+                    && bookmarks.len() < 24
+                {
+                    let u = url.trim();
+                    if u.starts_with("https://") || u.starts_with("http://") {
+                        bookmarks.push(Bookmark {
+                            title: String::from(title.trim()),
+                            url: String::from(u),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    (engine, js_enabled, bookmarks)
+}
+
+fn save_browser_prefs(engine: SearchEngine, js_enabled: bool, bookmarks: &[Bookmark]) {
+    let ns = Namespace::get();
+    let Some((dir_h, _)) = ns.resolve(b"/home") else { return };
+    let dir = ManuallyDrop::new(FsNode::from(dir_h));
+    if !dir.stat().is_ok_and(|st| (st.rights & fp::R_WRITE) != 0) {
+        return;
+    }
+    let _ = dir.open(b".dos", fp::O_DIRECTORY | fp::O_CREATE, fp::R_READ | fp::R_WRITE);
+    let eng_s = match engine {
+        SearchEngine::DuckDuckGo => "ddg",
+        SearchEngine::Brave => "brave",
+        SearchEngine::Wikipedia => "wikipedia",
+    };
+    let mut out = format!("engine={eng_s}\njs={}\n", if js_enabled { "true" } else { "false" });
+    for b in bookmarks.iter().take(24) {
+        let clean_t = b.title.replace(['|', '\n', '\r'], " ");
+        let clean_u = b.url.replace(['\n', '\r'], "");
+        out.push_str(&format!("bookmark={clean_t}|{clean_u}\n"));
+    }
+    if let Ok((f, _, _)) = dir.open(b".dos/browse.toml", fp::O_CREATE | fp::O_TRUNCATE, fp::R_READ | fp::R_WRITE) {
+        let _ = f.write(0, out.as_bytes());
+        let _ = f.sync();
+        let _ = dir.sync();
+    }
+}
+
+fn start_page_html(engine: SearchEngine, bookmarks: &[Bookmark]) -> String {
     let (action, qname) = match engine {
         SearchEngine::DuckDuckGo => ("https://lite.duckduckgo.com/lite/", "q"),
         SearchEngine::Brave => ("https://search.brave.com/search", "q"),
         SearchEngine::Wikipedia => ("https://en.wikipedia.org/w/index.php", "search"),
     };
+    let mut bm_html = String::new();
+    if !bookmarks.is_empty() {
+        bm_html.push_str("<div class=\"section\"><h3>Bookmarks</h3><div class=\"links\">");
+        for b in bookmarks.iter().take(10) {
+            let t = html_escape(if b.title.is_empty() { &b.url } else { &b.title });
+            let u = html_escape(&b.url);
+            bm_html.push_str(&format!("<div class=\"card\"><a href=\"{u}\">{t}</a></div>"));
+        }
+        bm_html.push_str("</div></div>");
+    }
     format!(
         "<!doctype html><html><head><title>New Tab</title>\
         <style>\
           body {{ margin: 0; padding: 20px; background: #ffffff; color: #1a202c; }}\
-          .hero {{ max-width: 660px; margin: 72px auto 24px auto; text-align: center; }}\
-          .hero h1 {{ font-size: 32px; margin: 0 0 20px 0; color: #0f172a; }}\
-          .search-wrap {{ max-width: 620px; margin: 0 auto 28px auto; padding: 14px 16px; background: #f8fafc; border: 1px solid #d8dee9; border-radius: 12px; text-align: center; }}\
-          .links {{ display: flex; justify-content: center; gap: 14px; max-width: 640px; margin: 0 auto; }}\
-          .card {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; text-align: center; }}\
+          .hero {{ max-width: 660px; margin: 56px auto 20px auto; text-align: center; }}\
+          .hero h1 {{ font-size: 32px; margin: 0 0 18px 0; color: #0f172a; }}\
+          .search-wrap {{ max-width: 620px; margin: 0 auto 24px auto; padding: 14px 16px; background: #f8fafc; border: 1px solid #d8dee9; border-radius: 12px; text-align: center; }}\
+          .links {{ display: flex; justify-content: center; gap: 12px; max-width: 680px; margin: 0 auto 18px auto; }}\
+          .section {{ max-width: 680px; margin: 18px auto 0 auto; text-align: center; }}\
+          .section h3 {{ font-size: 13px; color: #64748b; margin: 0 0 10px 0; }}\
+          .card {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 11px 14px; text-align: center; }}\
           .card a {{ font-size: 14px; font-weight: bold; text-decoration: none; }}\
         </style></head>\
         <body>\
@@ -993,6 +1095,7 @@ fn start_page_html(engine: SearchEngine) -> String {
             <div class=\"card\"><a href=\"https://news.ycombinator.com/\">Hacker News</a></div>\
             <div class=\"card\"><a href=\"https://github.com/\">GitHub</a></div>\
           </div>\
+          {bm_html}\
         </body></html>",
         engine.label()
     )
@@ -1039,6 +1142,7 @@ fn error_page_html(url: &str, err: &str) -> String {
 enum FocusTarget {
     None,
     Omnibox,
+    FindBox,
     PageInput(usize),
 }
 
@@ -1051,6 +1155,8 @@ struct Tab {
     js: Option<JsEngine>,
     layout: Option<LayoutResult>,
     layout_w: i32,
+    layout_zoom: u16,
+    zoom_pct: u16,
     standalone_image: Option<(u32, u32, Arc<Vec<u32>>)>,
     scroll_y: i32,
     history: Vec<String>,
@@ -1058,8 +1164,8 @@ struct Tab {
 }
 
 impl Tab {
-    fn new_home(engine: SearchEngine) -> Self {
-        let html = start_page_html(engine);
+    fn new_home(engine: SearchEngine, bookmarks: &[Bookmark]) -> Self {
+        let html = start_page_html(engine, bookmarks);
         let dom = DomTree::parse(&html);
         let mut sheet = Stylesheet::default();
         for s in &dom.inline_styles {
@@ -1074,9 +1180,11 @@ impl Tab {
             js: None,
             layout: None,
             layout_w: 0,
+            layout_zoom: 100,
+            zoom_pct: 100,
             standalone_image: None,
             scroll_y: 0,
-            history: Vec::new(),
+            history: vec![String::new()],
             hist_idx: 0,
         }
     }
@@ -1090,6 +1198,22 @@ impl Tab {
             "New Tab"
         };
         raw.chars().take(18).collect()
+    }
+
+    fn window_title(&self) -> String {
+        let raw = if !self.dom.title.is_empty() && self.dom.title != "New Tab" {
+            self.dom.title.as_str()
+        } else if let Some(ref u) = self.current_url {
+            u.host.as_str()
+        } else {
+            return String::from("Browser");
+        };
+        let short: String = raw.chars().take(36).collect();
+        if self.zoom_pct != 100 {
+            format!("{short} ({}%) — Browser", self.zoom_pct)
+        } else {
+            format!("{short} — Browser")
+        }
     }
 
     fn invalidate_layout(&mut self) {
@@ -1111,24 +1235,40 @@ enum ChromeAction {
     Back,
     Forward,
     Reload,
+    ToggleSecurity,
+    ToggleJs,
+    ClearCookies,
+    ToggleBookmark,
     Omnibox,
     CycleSearch,
     ToggleDownloads,
     RunDownload(usize),
     KeepDownload(usize),
     CloseDownloads,
+    FindInput,
+    FindNext,
+    CloseFind,
 }
 
 struct Browser {
     pool: ConnPool,
+    win_ep: Handle,
     appmgr_ep: Handle,
     cookies: CookieJar,
     downloads: Vec<DownloadRecord>,
+    downloads_scroll: i32,
     image_cache: Vec<CachedImage>,
+    bookmarks: Vec<Bookmark>,
+    js_enabled: bool,
     tabs: Vec<Tab>,
     active_tab: usize,
     search_engine: SearchEngine,
     show_downloads: bool,
+    show_security: bool,
+    find_open: bool,
+    find_query: String,
+    find_matches: Vec<(i32, i32, i32, i32)>,
+    find_idx: usize,
     focus: FocusTarget,
     omni_selected: bool,
     omni_rect: Rect,
@@ -1140,25 +1280,36 @@ struct Browser {
     prev_buttons: u8,
     scrollbar_drag: bool,
     theme: Theme,
+    text_scale: u16,
     dirty: bool,
 }
 
 impl Browser {
-    fn new(theme: Theme) -> Self {
+    fn new(win_ep: Handle, theme: Theme, text_scale: u16) -> Self {
         let net_ep = net::client_endpoint();
         let clock_ep = svc::endpoint(b"clock.time");
         let appmgr_ep = svc::endpoint(b"appmgr.admin");
-        let search_engine = SearchEngine::DuckDuckGo;
+        let (search_engine, js_enabled, bookmarks) = load_browser_prefs();
+        let first = Tab::new_home(search_engine, &bookmarks);
         Self {
             pool: ConnPool::new(net_ep, clock_ep),
+            win_ep,
             appmgr_ep,
             cookies: CookieJar::new(),
             downloads: Vec::new(),
+            downloads_scroll: 0,
             image_cache: Vec::new(),
-            tabs: vec![Tab::new_home(search_engine)],
+            bookmarks,
+            js_enabled,
+            tabs: vec![first],
             active_tab: 0,
             search_engine,
             show_downloads: false,
+            show_security: false,
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_idx: 0,
             focus: FocusTarget::Omnibox,
             omni_selected: false,
             omni_rect: Rect::new(0, 0, 0, 0),
@@ -1166,11 +1317,80 @@ impl Browser {
             hover_x: -1,
             hover_y: -1,
             hover_url: None,
-            chrome_hits: Vec::with_capacity(32),
+            chrome_hits: Vec::with_capacity(48),
             prev_buttons: 0,
             scrollbar_drag: false,
             theme,
+            text_scale: text_scale.clamp(100, 200),
             dirty: true,
+        }
+    }
+
+    fn tab_bar_h(&self) -> i32 {
+        (TAB_BAR_H * i32::from(self.text_scale) / 100).clamp(32, 60)
+    }
+
+    fn nav_bar_h(&self) -> i32 {
+        (NAV_BAR_H * i32::from(self.text_scale) / 100).clamp(38, 68)
+    }
+
+    fn chrome_top(&self) -> i32 {
+        self.tab_bar_h() + self.nav_bar_h()
+    }
+
+    fn sc(&self, px: i32) -> i32 {
+        (px * i32::from(self.text_scale) / 100).max(1)
+    }
+
+    fn is_bookmarked(&self) -> bool {
+        let Some(ref u) = self.tab().current_url else { return false };
+        let url_s = u.to_string_url();
+        self.bookmarks.iter().any(|b| b.url == url_s)
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(ref u) = self.tab().current_url else { return };
+        let url_s = u.to_string_url();
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url_s) {
+            self.bookmarks.remove(pos);
+        } else {
+            if self.bookmarks.len() >= 24 {
+                self.bookmarks.remove(0);
+            }
+            let title = self.tab().short_title();
+            self.bookmarks.push(Bookmark { title, url: url_s });
+        }
+        save_browser_prefs(self.search_engine, self.js_enabled, &self.bookmarks);
+        self.dirty = true;
+    }
+
+    fn recompute_find_matches(&mut self) {
+        let q = self.find_query.trim().to_ascii_lowercase();
+        let mut matches = Vec::new();
+        if !q.is_empty()
+            && let Some(ref layout) = self.tabs[self.active_tab].layout
+        {
+            for cmd in &layout.cmds {
+                if let PaintCmd::Text { x, y, text, size_px, .. } = cmd
+                    && text.to_ascii_lowercase().contains(&q)
+                {
+                    let h = (i32::from(*size_px) + 6).max(14);
+                    let w = ((text.chars().count() as i32) * (i32::from(*size_px) * 6 / 10).max(6)).max(24);
+                    matches.push((*x, *y, w, h));
+                }
+            }
+        }
+        self.find_matches = matches;
+        if self.find_idx >= self.find_matches.len() {
+            self.find_idx = 0;
+        }
+    }
+
+    fn jump_to_find_match(&mut self, vp_h: i32) {
+        if let Some(&(_, y, _, _)) = self.find_matches.get(self.find_idx) {
+            let tab = self.tab_mut();
+            let max_s = tab.layout.as_ref().map_or(0, |l| (l.doc_height - vp_h).max(0));
+            tab.scroll_y = (y - vp_h / 3).clamp(0, max_s);
         }
     }
 
@@ -1183,16 +1403,28 @@ impl Browser {
     }
 
     fn ensure_layout(&mut self, view_w: i32, font: &FontEngine<'_>) {
+        let base_url = self.tabs[self.active_tab].current_url.clone();
         let img_sizes: Vec<(String, u32, u32)> = self
-            .image_cache
+            .tabs[self.active_tab]
+            .dom
+            .nodes
             .iter()
-            .map(|c| (c.url.clone(), c.width, c.height))
+            .filter_map(|n| match &n.kind {
+                dosweb::dom::NodeKind::Element { tag, attrs, .. } if tag == "img" => {
+                    let (_, src) = attrs.iter().find(|(k, _)| k == "src")?;
+                    let abs = base_url.as_ref().and_then(|u| u.resolve(src)).map_or_else(|| src.clone(), |u| u.to_string_url());
+                    let ci = self.image_cache.iter().find(|c| c.url == abs || c.url == *src)?;
+                    Some((src.clone(), ci.width, ci.height))
+                }
+                _ => None,
+            })
             .collect();
         let tab = &mut self.tabs[self.active_tab];
         if tab.standalone_image.is_some() {
             return;
         }
-        if tab.layout.is_some() && tab.layout_w == view_w && !tab.dom.dirty {
+        let zoom = tab.zoom_pct;
+        if tab.layout.is_some() && tab.layout_w == view_w && tab.layout_zoom == zoom && !tab.dom.dirty {
             return;
         }
         tab.dom.dirty = false;
@@ -1204,10 +1436,15 @@ impl Browser {
             } else {
                 Face::Sans
             };
-            font.measure(FontStyle::px(face, u32::from(sz)), text) as i32
+            let scaled_sz = (u32::from(sz) * u32::from(zoom) / 100).clamp(8, 72);
+            font.measure(FontStyle::px(face, scaled_sz), text) as i32
         });
         tab.layout_w = view_w;
+        tab.layout_zoom = zoom;
         tab.layout = Some(laid);
+        if self.find_open && !self.find_query.is_empty() {
+            self.recompute_find_matches();
+        }
     }
 
     fn navigate_input(&mut self, raw: &str, force_dl: bool) {
@@ -1258,8 +1495,10 @@ impl Browser {
     ) {
         let referer = self.tab().current_url.as_ref().map(Url::to_string_url);
         let url_s = url.to_string_url();
+        let req_url = url.clone();
         self.tab_mut().addr = url_s.clone();
         self.show_downloads = false;
+        self.show_security = false;
         self.focus = FocusTarget::None;
         self.omni_selected = false;
 
@@ -1304,7 +1543,11 @@ impl Browser {
 
                 // 2. Run sandboxed JS (inline + up to 3 external non-tracker scripts within budget).
                 let ck = self.cookies.header_for(&final_url).unwrap_or_default();
-                let mut js_opt = JsEngine::new(final_str.clone(), ck);
+                let mut js_opt = if self.js_enabled {
+                    JsEngine::new(final_str.clone(), ck)
+                } else {
+                    None
+                };
                 let mut pending_nav: Option<String> = None;
                 if let Some(ref mut engine) = js_opt {
                     let mut fetched_ext = 0usize;
@@ -1398,10 +1641,11 @@ impl Browser {
                         }
                     }
                 }
-                for (raw_src, iu) in imgs_to_fetch {
+                for (_, iu) in imgs_to_fetch {
                     if sys::clock_ns() >= asset_dl {
                         break;
                     }
+                    let abs = iu.to_string_url();
                     if let Some((st, bytes)) = fetch_subresource(
                         &mut self.pool,
                         &mut self.cookies,
@@ -1417,7 +1661,7 @@ impl Browser {
                             self.image_cache.remove(0);
                         }
                         self.image_cache.push(CachedImage {
-                            url: raw_src,
+                            url: abs,
                             width: img.width,
                             height: img.height,
                             pixels: Arc::new(img.pixels),
@@ -1491,6 +1735,8 @@ impl Browser {
                     sheet.parse_into(s);
                 }
                 let tab = self.tab_mut();
+                tab.addr = url_s.clone();
+                tab.current_url = Some(req_url);
                 tab.security = SecurityState::Error;
                 tab.dom = dom;
                 tab.sheet = sheet;
@@ -1498,6 +1744,15 @@ impl Browser {
                 tab.standalone_image = None;
                 tab.scroll_y = 0;
                 tab.invalidate_layout();
+                if push_history {
+                    if tab.hist_idx + 1 < tab.history.len() {
+                        tab.history.truncate(tab.hist_idx + 1);
+                    }
+                    if tab.history.last() != Some(&url_s) {
+                        tab.history.push(url_s);
+                        tab.hist_idx = tab.history.len() - 1;
+                    }
+                }
                 self.dirty = true;
             }
         }
@@ -1619,6 +1874,26 @@ impl Browser {
         ran > 0
     }
 
+    fn load_home_into_active(&mut self) {
+        let html = start_page_html(self.search_engine, &self.bookmarks);
+        let dom = DomTree::parse(&html);
+        let mut sheet = Stylesheet::default();
+        for s in &dom.inline_styles {
+            sheet.parse_into(s);
+        }
+        let tab = self.tab_mut();
+        tab.addr.clear();
+        tab.current_url = None;
+        tab.security = SecurityState::Local;
+        tab.dom = dom;
+        tab.sheet = sheet;
+        tab.js = None;
+        tab.standalone_image = None;
+        tab.scroll_y = 0;
+        tab.invalidate_layout();
+        self.dirty = true;
+    }
+
     fn go_back(&mut self) {
         let target = {
             let t = self.tab_mut();
@@ -1629,10 +1904,12 @@ impl Browser {
                 None
             }
         };
-        if let Some(u) = target
-            && let Some(parsed) = Url::parse(&u)
-        {
-            self.navigate_url(parsed, Method::Get, None, false, false);
+        if let Some(u) = target {
+            if u.is_empty() {
+                self.load_home_into_active();
+            } else if let Some(parsed) = Url::parse(&u) {
+                self.navigate_url(parsed, Method::Get, None, false, false);
+            }
         }
     }
 
@@ -1646,15 +1923,17 @@ impl Browser {
                 None
             }
         };
-        if let Some(u) = target
-            && let Some(parsed) = Url::parse(&u)
-        {
-            self.navigate_url(parsed, Method::Get, None, false, false);
+        if let Some(u) = target {
+            if u.is_empty() {
+                self.load_home_into_active();
+            } else if let Some(parsed) = Url::parse(&u) {
+                self.navigate_url(parsed, Method::Get, None, false, false);
+            }
         }
     }
 
     // -----------------------------------------------------------------------
-    // Painting: Minimal, Pixel-Centered Top Tabs + Address Bar + Viewport
+    // Painting: Minimal, Scaled Top Tabs + Address Bar + Popovers + Viewport
     // -----------------------------------------------------------------------
 
     fn paint(&mut self, c: &mut Canvas<'_>, font: &mut FontEngine<'_>) {
@@ -1663,6 +1942,14 @@ impl Browser {
         let full = c.bounds();
         self.chrome_hits.clear();
 
+        let tab_h = self.tab_bar_h();
+        let nav_h = self.nav_bar_h();
+        let chrome_top = tab_h + nav_h;
+        let ui_px = |base: u16| -> u16 { (u32::from(base) * u32::from(self.text_scale) / 100).clamp(10, 28) as u16 };
+        let fs_tab = ui_px(13);
+        let fs_omni = ui_px(14);
+        let fs_small = ui_px(12);
+
         let bg_chrome = self.theme.surface_raised;
         let bg_bar = self.theme.client_bg;
         let fg = self.theme.text_primary;
@@ -1670,40 +1957,42 @@ impl Browser {
         let border = self.theme.border_inactive;
         let accent = self.theme.accent_ring;
 
-        // 1. Minimal Tab Strip (36 px) — geometrically centered `+` and `×` icons
-        c.fill_rect(full, Rect::new(0, 0, w as u32, TAB_BAR_H as u32), bg_chrome);
+        // 1. Minimal Tab Strip — geometrically centered `+` and `×` icons
+        c.fill_rect(full, Rect::new(0, 0, w as u32, tab_h as u32), bg_chrome);
         let mut tx = 8i32;
-        let max_tab_w = ((w - 48) / (self.tabs.len().max(1) as i32)).clamp(110, 210);
+        let max_tab_w = ((w - self.sc(48)) / (self.tabs.len().max(1) as i32)).clamp(self.sc(110), self.sc(220));
         for i in 0..self.tabs.len() {
             let active = i == self.active_tab;
             let tw = max_tab_w - 4;
-            let tr = Rect::new(tx, 5, tw as u32, (TAB_BAR_H - 5) as u32);
+            let tr = Rect::new(tx, 5, tw as u32, (tab_h - 5).max(16) as u32);
             let fill = if active { bg_bar } else { blend_tint(bg_chrome, bg_bar, 75) };
             let bdr = if active { accent } else { border };
             c.fill_rounded_rect(full, tr, 7, fill, bdr);
 
             let title = self.tabs[i].short_title();
-            let title_max_x = if self.tabs.len() > 1 { tr.x + tw - 28 } else { tr.x + tw - 10 };
+            let close_pad = if self.tabs.len() > 1 { self.sc(28) } else { 10 };
+            let title_max_x = tr.x + tw - close_pad;
             draw_text_vcenter(
                 c,
                 font,
                 tr,
                 tr.x + 12,
-                13,
+                fs_tab,
                 active,
                 false,
                 if active { fg } else { muted },
                 &title,
                 title_max_x,
             );
-            let select_w = if self.tabs.len() > 1 { (tw - 28).max(24) } else { tw };
+            let select_w = if self.tabs.len() > 1 { (tw - close_pad).max(24) } else { tw };
             self.chrome_hits.push(ChromeRect {
                 rect: Rect::new(tr.x, tr.y, select_w as u32, tr.h),
                 action: ChromeAction::SelectTab(i),
             });
 
             if self.tabs.len() > 1 {
-                let xr = Rect::new(tr.x + tw - 24, tr.y + ((tr.h as i32 - 20) / 2), 20, 20);
+                let xsz = self.sc(20).min(tr.h as i32 - 4).max(16);
+                let xr = Rect::new(tr.x + tw - xsz - 4, tr.y + ((tr.h as i32 - xsz) / 2), xsz as u32, xsz as u32);
                 let xhov = point_in(self.hover_x, self.hover_y, xr);
                 if xhov {
                     c.fill_rounded_rect(full, xr, 5, bg_chrome, 0);
@@ -1714,18 +2003,20 @@ impl Browser {
             tx += max_tab_w;
         }
         if self.tabs.len() < MAX_TABS {
-            let nr = Rect::new(tx + 2, (TAB_BAR_H - 26) / 2 + 1, 26, 26);
+            let nsz = self.sc(26).min(tab_h - 6).max(20);
+            let nr = Rect::new(tx + 2, (tab_h - nsz) / 2 + 1, nsz as u32, nsz as u32);
             let nhov = point_in(self.hover_x, self.hover_y, nr);
             c.fill_rounded_rect(full, nr, 7, if nhov { bg_bar } else { bg_chrome }, if nhov { border } else { 0 });
             draw_icon_plus(c, full, nr, if nhov { fg } else { muted });
             self.chrome_hits.push(ChromeRect { rect: nr, action: ChromeAction::NewTab });
         }
 
-        // 2. Clean Address Bar Row (42 px): Back, Forward, Refresh, Omnibox, Search Engine
-        let ny = TAB_BAR_H;
-        c.fill_rect(full, Rect::new(0, ny, w as u32, NAV_BAR_H as u32), bg_bar);
+        // 2. Clean Address Bar Row: Back, Forward, Refresh, Omnibox (+ Security dot + Bookmark star), Search Engine, Downloads
+        let ny = tab_h;
+        c.fill_rect(full, Rect::new(0, ny, w as u32, nav_h as u32), bg_bar);
         let mut nx = 10i32;
-        let btn_y = ny + (NAV_BAR_H - 28) / 2;
+        let btn_sz = self.sc(28).min(nav_h - 8).max(24);
+        let btn_y = ny + (nav_h - btn_sz) / 2;
 
         let can_back = self.tab().hist_idx > 0;
         let can_fwd = self.tab().hist_idx + 1 < self.tab().history.len();
@@ -1734,7 +2025,7 @@ impl Browser {
             (1u8, ChromeAction::Forward, can_fwd),
             (2u8, ChromeAction::Reload, true),
         ] {
-            let r = Rect::new(nx, btn_y, 28, 28);
+            let r = Rect::new(nx, btn_y, btn_sz as u32, btn_sz as u32);
             let hov = enabled && point_in(self.hover_x, self.hover_y, r);
             if hov {
                 c.fill_rounded_rect(full, r, 7, bg_chrome, border);
@@ -1748,46 +2039,67 @@ impl Browser {
             if enabled {
                 self.chrome_hits.push(ChromeRect { rect: r, action: act });
             }
-            nx += 32;
+            nx += btn_sz + 4;
         }
         nx += 4;
 
-        // Right-side Search Engine switcher (+ Downloads pill only if user has downloads)
         let se_lbl = self.search_engine.label();
-        let se_w = (font.measure(FontStyle::px(Face::SansMedium, 13), se_lbl) as i32 + 22).clamp(64, 116);
-        let dl_w = if self.downloads.is_empty() { 0 } else { 78 };
+        let se_w = (font.measure(FontStyle::px(Face::SansMedium, u32::from(fs_tab)), se_lbl) as i32 + 22).clamp(64, 148);
+        let dl_w = if self.downloads.is_empty() { 0 } else { self.sc(82).clamp(74, 128) };
         let right_reserve = se_w + (if dl_w > 0 { dl_w + 8 } else { 0 }) + 16;
 
+        let omni_h = (nav_h - 10).clamp(28, 46);
         let omni_w = (w - nx - right_reserve).max(160);
-        let omni_r = Rect::new(nx, ny + 6, omni_w as u32, 30);
+        let omni_r = Rect::new(nx, ny + (nav_h - omni_h) / 2, omni_w as u32, omni_h as u32);
         self.omni_rect = omni_r;
         let omni_focused = self.focus == FocusTarget::Omnibox;
         c.fill_rounded_rect(
             full,
             omni_r,
-            15,
+            (omni_h / 2) as u32,
             bg_chrome,
             if omni_focused { accent } else { border },
         );
 
-        // Subtle 7px security dot inside left edge of address bar (no noisy text badge).
+        // Clickable security dot inside left edge of address bar -> opens Security & Privacy popover.
         let dot_col = match self.tab().security {
             SecurityState::Tls13 => 0xFF22_C55E,
             SecurityState::HttpPlain => 0xFFF5_9E0B,
             SecurityState::Error => 0xFFEF_4444,
             SecurityState::Local => muted,
         };
-        c.fill_rounded_rect(full, Rect::new(omni_r.x + 11, omni_r.y + 11, 8, 8), 4, dot_col, 0);
+        let sec_hit = Rect::new(omni_r.x + 2, omni_r.y + 2, 24, (omni_h - 4).max(16) as u32);
+        if self.show_security || point_in(self.hover_x, self.hover_y, sec_hit) {
+            c.fill_rounded_rect(full, sec_hit, ((omni_h - 4) / 2) as u32, bg_bar, 0);
+        }
+        c.fill_rounded_rect(full, Rect::new(omni_r.x + 10, omni_r.y + (omni_h - 8) / 2, 8, 8), 4, dot_col, 0);
+        self.chrome_hits.push(ChromeRect { rect: sec_hit, action: ChromeAction::ToggleSecurity });
 
-        let text_x = omni_r.x + 26;
-        let text_max_x = omni_r.x + omni_w - 12;
+        // Clickable Bookmark star inside right edge of omnibox (when visiting a URL).
+        let has_url = self.tab().current_url.is_some();
+        let star_w = if has_url { 28 } else { 0 };
+        if has_url {
+            let sr = Rect::new(omni_r.x + omni_w - 28, omni_r.y + 2, 24, (omni_h - 4).max(16) as u32);
+            let shov = point_in(self.hover_x, self.hover_y, sr);
+            if shov {
+                c.fill_rounded_rect(full, sr, ((omni_h - 4) / 2) as u32, bg_bar, 0);
+            }
+            let bm = self.is_bookmarked();
+            let star_glyph = if bm { "★" } else { "☆" };
+            let star_col = if bm { accent } else if shov { fg } else { muted };
+            draw_text_vcenter(c, font, sr, sr.x + 6, fs_omni, bm, false, star_col, star_glyph, sr.x + 22);
+            self.chrome_hits.push(ChromeRect { rect: sr, action: ChromeAction::ToggleBookmark });
+        }
+
+        let text_x = omni_r.x + 28;
+        let text_max_x = omni_r.x + omni_w - 10 - star_w;
         let text_box_w = (text_max_x - text_x).max(40);
         let text_clip = Rect::new(text_x, omni_r.y, text_box_w as u32, omni_r.h);
 
         let addr_empty = self.tab().addr.is_empty();
         if addr_empty && !omni_focused {
             let ph = format!("Search with {} or enter URL", self.search_engine.label());
-            draw_text_vcenter(c, font, text_clip, text_x, 14, false, false, muted, &ph, text_max_x);
+            draw_text_vcenter(c, font, text_clip, text_x, fs_omni, false, false, muted, &ph, text_max_x);
         } else {
             let addr = self.tab().addr.clone();
             let mut caret_pos = self.caret.min(addr.len());
@@ -1795,41 +2107,45 @@ impl Browser {
                 caret_pos -= 1;
             }
             self.caret = caret_pos;
-            let caret_px = font.measure(FontStyle::px(Face::Sans, 14), &addr[..caret_pos]) as i32;
+            let caret_px = font.measure(FontStyle::px(Face::Sans, u32::from(fs_omni)), &addr[..caret_pos]) as i32;
             let scroll_x = if caret_px > text_box_w - 6 {
                 caret_px - (text_box_w - 6)
             } else {
                 0
             };
             if omni_focused && self.omni_selected && !addr.is_empty() {
-                let aw = (font.measure(FontStyle::px(Face::Sans, 14), &addr) as i32).min(text_box_w);
+                let aw = (font.measure(FontStyle::px(Face::Sans, u32::from(fs_omni)), &addr) as i32).min(text_box_w);
                 c.fill_rounded_rect(
                     text_clip,
-                    Rect::new(text_x - 2, omni_r.y + 5, (aw + 4) as u32, 20),
+                    Rect::new(text_x - 2, omni_r.y + 5, (aw + 4) as u32, (omni_h - 10).max(14) as u32),
                     4,
                     blend_tint(bg_chrome, accent, 90),
                     0,
                 );
             }
-            draw_text_vcenter(c, font, text_clip, text_x - scroll_x, 14, false, false, fg, &addr, text_max_x);
+            draw_text_vcenter(c, font, text_clip, text_x - scroll_x, fs_omni, false, false, fg, &addr, text_max_x);
             if omni_focused && !self.omni_selected {
                 let cx = (text_x + caret_px - scroll_x).clamp(text_x, text_max_x - 2);
-                c.fill_rect(full, Rect::new(cx, omni_r.y + 6, 2, 18), accent);
+                c.fill_rect(full, Rect::new(cx, omni_r.y + 6, 2, (omni_h - 12).max(14) as u32), accent);
             }
         }
-        self.chrome_hits.push(ChromeRect { rect: omni_r, action: ChromeAction::Omnibox });
+        // Omnibox text area hit (excludes left security dot and right bookmark star)
+        self.chrome_hits.push(ChromeRect {
+            rect: Rect::new(text_x - 2, omni_r.y, (text_box_w + 4).max(20) as u32, omni_r.h),
+            action: ChromeAction::Omnibox,
+        });
 
         let mut rx = nx + omni_w + 8;
-        let se_r = Rect::new(rx, btn_y, se_w as u32, 28);
+        let se_r = Rect::new(rx, btn_y, se_w as u32, btn_sz as u32);
         let se_hov = point_in(self.hover_x, self.hover_y, se_r);
         c.fill_rounded_rect(full, se_r, 8, if se_hov { bg_chrome } else { bg_bar }, border);
-        let se_tw = font.measure(FontStyle::px(Face::SansMedium, 13), se_lbl) as i32;
-        draw_text_vcenter(c, font, se_r, se_r.x + (se_w - se_tw) / 2, 13, true, false, fg, se_lbl, se_r.x + se_w - 4);
+        let se_tw = font.measure(FontStyle::px(Face::SansMedium, u32::from(fs_tab)), se_lbl) as i32;
+        draw_text_vcenter(c, font, se_r, se_r.x + (se_w - se_tw) / 2, fs_tab, true, false, fg, se_lbl, se_r.x + se_w - 4);
         self.chrome_hits.push(ChromeRect { rect: se_r, action: ChromeAction::CycleSearch });
         rx += se_w + 8;
 
         if dl_w > 0 {
-            let dl_r = Rect::new(rx, btn_y, dl_w as u32, 28);
+            let dl_r = Rect::new(rx, btn_y, dl_w as u32, btn_sz as u32);
             let dl_hov = point_in(self.hover_x, self.hover_y, dl_r);
             c.fill_rounded_rect(
                 full,
@@ -1839,17 +2155,17 @@ impl Browser {
                 if self.show_downloads { accent } else { border },
             );
             let dl_lbl = format!("Files ({})", self.downloads.len());
-            let tw = font.measure(FontStyle::px(Face::SansMedium, 12), &dl_lbl) as i32;
-            draw_text_vcenter(c, font, dl_r, dl_r.x + (dl_w - tw) / 2, 12, true, false, fg, &dl_lbl, dl_r.x + dl_w - 4);
+            let tw = font.measure(FontStyle::px(Face::SansMedium, u32::from(fs_small)), &dl_lbl) as i32;
+            draw_text_vcenter(c, font, dl_r, dl_r.x + (dl_w - tw) / 2, fs_small, true, false, fg, &dl_lbl, dl_r.x + dl_w - 4);
             self.chrome_hits.push(ChromeRect { rect: dl_r, action: ChromeAction::ToggleDownloads });
         }
 
-        c.fill_rect(full, Rect::new(0, CHROME_TOP - 1, w as u32, 1), border);
+        c.fill_rect(full, Rect::new(0, chrome_top - 1, w as u32, 1), border);
 
-        // 3. Full-Height Webpage Viewport (zero bottom status bar clutter!)
-        let vp_y = CHROME_TOP;
-        let vp_h = (h - CHROME_TOP).max(60);
-        let vp_w = w - 10; // slim 10px scrollbar
+        // 3. Full-Height Webpage Viewport
+        let vp_y = chrome_top;
+        let vp_h = (h - chrome_top).max(60);
+        let vp_w = w - 10;
         let vp_rect = Rect::new(0, vp_y, w as u32, vp_h as u32);
 
         if self.show_downloads {
@@ -1858,14 +2174,83 @@ impl Browser {
             self.ensure_layout(vp_w, font);
             self.paint_viewport(c, font, vp_rect, vp_w, vp_h);
 
-            // Subtle floating URL preview pill ONLY while hovering a link.
             if let Some(ref hu) = self.hover_url {
                 let shown: String = hu.chars().take(72).collect();
-                let pw = (font.measure(FontStyle::px(Face::Sans, 12), &shown) as i32 + 18).min(vp_w - 16);
-                let pr = Rect::new(8, h - 28, pw.max(40) as u32, 22);
+                let pw = (font.measure(FontStyle::px(Face::Sans, u32::from(fs_small)), &shown) as i32 + 18).min(vp_w - 16);
+                let ph = self.sc(22).max(20);
+                let pr = Rect::new(8, h - ph - 6, pw.max(40) as u32, ph as u32);
                 c.fill_rounded_rect(vp_rect, pr, 6, bg_chrome, border);
-                draw_text_vcenter(c, font, pr, pr.x + 9, 12, false, false, muted, &shown, pr.x + pw - 6);
+                draw_text_vcenter(c, font, pr, pr.x + 9, fs_small, false, false, muted, &shown, pr.x + pw - 6);
             }
+        }
+
+        // 4. Floating Find-in-Page bar (top-right of viewport)
+        if self.find_open && !self.show_downloads {
+            let fw = self.sc(310).min(w - 24).max(200);
+            let fh = self.sc(36).max(32);
+            let fr = Rect::new(w - fw - 16, chrome_top + 8, fw as u32, fh as u32);
+            c.fill_rounded_rect(full, fr, 8, bg_chrome, accent);
+            let q_lbl = if self.find_query.is_empty() {
+                String::from("Find in page...")
+            } else {
+                self.find_query.clone()
+            };
+            let q_col = if self.find_query.is_empty() { muted } else { fg };
+            let in_r = Rect::new(fr.x + 6, fr.y + 4, (fw - 130).max(60) as u32, (fh - 8) as u32);
+            c.fill_rounded_rect(full, in_r, 5, bg_bar, if self.focus == FocusTarget::FindBox { accent } else { border });
+            draw_text_vcenter(c, font, in_r, in_r.x + 8, fs_small, false, false, q_col, &q_lbl, in_r.x + in_r.w as i32 - 6);
+            self.chrome_hits.push(ChromeRect { rect: in_r, action: ChromeAction::FindInput });
+
+            let cnt = if self.find_matches.is_empty() {
+                String::from("0/0")
+            } else {
+                format!("{}/{}", self.find_idx + 1, self.find_matches.len())
+            };
+            let cnt_r = Rect::new(in_r.x + in_r.w as i32 + 6, fr.y, 44, fh as u32);
+            draw_text_vcenter(c, font, cnt_r, cnt_r.x, fs_small, false, true, muted, &cnt, cnt_r.x + 44);
+
+            let nxt_r = Rect::new(fr.x + fw - 66, fr.y + 5, 36, (fh - 10) as u32);
+            c.fill_rounded_rect(full, nxt_r, 5, bg_bar, border);
+            draw_text_vcenter(c, font, nxt_r, nxt_r.x + 5, fs_small, true, false, fg, "Next", nxt_r.x + 34);
+            self.chrome_hits.push(ChromeRect { rect: nxt_r, action: ChromeAction::FindNext });
+
+            let cls_r = Rect::new(fr.x + fw - 26, fr.y + 5, 20, (fh - 10) as u32);
+            draw_icon_close(c, full, cls_r, muted);
+            self.chrome_hits.push(ChromeRect { rect: cls_r, action: ChromeAction::CloseFind });
+        }
+
+        // 5. Floating Security & Privacy Popover (anchored under security dot)
+        if self.show_security {
+            let pw = self.sc(290).min(w - 24).max(220);
+            let ph = self.sc(132).max(118);
+            let px = omni_r.x.min(w - pw - 10).max(8);
+            let py = chrome_top + 6;
+            let pr = Rect::new(px, py, pw as u32, ph as u32);
+            c.fill_rounded_rect(full, pr, 10, bg_chrome, accent);
+
+            let (sec_title, sec_sub) = match self.tab().security {
+                SecurityState::Tls13 => ("Connection Secure (TLS 1.3)", "X25519MLKEM768 • Verified root CA"),
+                SecurityState::HttpPlain => ("Not Secure (HTTP)", "Traffic is unencrypted"),
+                SecurityState::Error => ("Connection Failed", "Could not establish trusted link"),
+                SecurityState::Local => ("Local Browser Page", "Rendered locally on D-OS"),
+            };
+            draw_text_clip(c, font, pr, pr.x + 12, pr.y + 10, fs_tab, true, false, fg, sec_title, pr.x + pw - 10);
+            draw_text_clip(c, font, pr, pr.x + 12, pr.y + 30, fs_small, false, false, muted, sec_sub, pr.x + pw - 10);
+            let host = self.tab().current_url.as_ref().map_or("internal", |u| u.host.as_str());
+            draw_text_clip(c, font, pr, pr.x + 12, pr.y + 48, fs_small, false, true, accent, host, pr.x + pw - 10);
+
+            let by = pr.y + ph - self.sc(40).max(36);
+            let bh = self.sc(28).max(24);
+            let js_r = Rect::new(pr.x + 12, by, ((pw - 32) / 2) as u32, bh as u32);
+            c.fill_rounded_rect(full, js_r, 6, bg_bar, if self.js_enabled { accent } else { border });
+            let js_lbl = if self.js_enabled { "JS: On" } else { "JS: Off" };
+            draw_text_vcenter(c, font, js_r, js_r.x + 10, fs_small, true, false, fg, js_lbl, js_r.x + js_r.w as i32 - 6);
+            self.chrome_hits.push(ChromeRect { rect: js_r, action: ChromeAction::ToggleJs });
+
+            let ck_r = Rect::new(js_r.x + js_r.w as i32 + 8, by, ((pw - 32) / 2) as u32, bh as u32);
+            c.fill_rounded_rect(full, ck_r, 6, bg_bar, border);
+            draw_text_vcenter(c, font, ck_r, ck_r.x + 10, fs_small, true, false, fg, "Clear Cookies", ck_r.x + ck_r.w as i32 - 6);
+            self.chrome_hits.push(ChromeRect { rect: ck_r, action: ChromeAction::ClearCookies });
         }
     }
 
@@ -1903,6 +2288,20 @@ impl Browser {
         };
         let accent = 0xFF25_63EB;
 
+        let zoom = tab.zoom_pct;
+        let base_url = tab.current_url.clone();
+        // Paint inline Find-in-Page highlight boxes behind matching text.
+        if self.find_open && !self.find_matches.is_empty() {
+            for (mi, &(mx, my, mw, mh)) in self.find_matches.iter().enumerate() {
+                if my + mh < vis_top || my > vis_bot {
+                    continue;
+                }
+                let sy = vp_rect.y + my - scroll_y;
+                let col = if mi == self.find_idx { 0xFFFB_BF24 } else { 0xFFFE_F08A };
+                c.fill_rounded_rect(vp_rect, Rect::new(mx - 2, sy - 1, (mw + 4).max(16) as u32, mh.max(12) as u32), 3, col, 0);
+            }
+        }
+
         for cmd in &layout.cmds {
             match cmd {
                 PaintCmd::FillRect { x, y, w, h, color, radius } => {
@@ -1934,15 +2333,16 @@ impl Browser {
                     c.fill_rect(vp_rect, Rect::new(*x, vp_rect.y + *y - scroll_y, *w as u32, 1), *color);
                 }
                 PaintCmd::Text { x, y, text, size_px, color, bold, mono, underline } => {
-                    if *y + i32::from(*size_px) + 8 < vis_top || *y > vis_bot {
+                    let eff_sz = (u32::from(*size_px) * u32::from(zoom) / 100).clamp(8, 72) as u16;
+                    if *y + i32::from(eff_sz) + 8 < vis_top || *y > vis_bot {
                         continue;
                     }
                     let sy = vp_rect.y + *y - scroll_y;
-                    let adv = draw_text_clip(c, font, vp_rect, *x, sy, *size_px, *bold, *mono, *color, text, vp_w);
+                    let adv = draw_text_clip(c, font, vp_rect, *x, sy, eff_sz, *bold, *mono, *color, text, vp_w);
                     if *underline && adv > 0 {
                         c.fill_rect(
                             vp_rect,
-                            Rect::new(*x, sy + i32::from(*size_px) + 2, adv, 1),
+                            Rect::new(*x, sy + i32::from(eff_sz) + 2, adv, 1),
                             *color,
                         );
                     }
@@ -1952,7 +2352,11 @@ impl Browser {
                         continue;
                     }
                     let sy = vp_rect.y + *y - scroll_y;
-                    if let Some(ci) = self.image_cache.iter().find(|im| im.url == *src) {
+                    let abs = base_url
+                        .as_ref()
+                        .and_then(|u| u.resolve(src))
+                        .map_or_else(|| src.clone(), |u| u.to_string_url());
+                    if let Some(ci) = self.image_cache.iter().find(|im| im.url == abs || im.url == *src) {
                         blit_scaled(c, vp_rect, *x, sy, *w, *h, ci.width, ci.height, &ci.pixels);
                     } else if !alt.is_empty() {
                         let r = Rect::new(*x, sy, *w as u32, *h as u32);
@@ -2035,34 +2439,44 @@ impl Browser {
     fn paint_downloads(&mut self, c: &mut Canvas<'_>, font: &mut FontEngine<'_>, vp: Rect) {
         c.fill_rect(vp, vp, self.theme.client_bg);
         let x = vp.x + 28;
+        let header_h = 66i32;
         let mut y = vp.y + 22;
-        draw_text_clip(c, font, vp, x, y, 20, true, false, self.theme.text_primary, "Downloads", vp.x + vp.w as i32 - 120);
+        let heading_txt = format!("Downloads ({})", self.downloads.len());
+        draw_text_clip(c, font, vp, x, y, 20, true, false, self.theme.text_primary, &heading_txt, vp.x + vp.w as i32 - 120);
         let close_r = Rect::new(vp.x + vp.w as i32 - 108, y - 2, 80, 28);
         c.fill_rounded_rect(vp, close_r, 7, self.theme.surface_raised, self.theme.border_inactive);
         let tw = font.measure(FontStyle::px(Face::SansSemiBold, 13), "Close") as i32;
         draw_text_vcenter(c, font, close_r, close_r.x + (80 - tw) / 2, 13, true, false, self.theme.text_primary, "Close", close_r.x + 76);
         self.chrome_hits.push(ChromeRect { rect: close_r, action: ChromeAction::CloseDownloads });
-        y += 44;
 
-        for (i, d) in self.downloads.iter().enumerate().take(12) {
-            let card = Rect::new(x, y, (vp.w as i32 - 56).max(200) as u32, 56);
-            c.fill_rounded_rect(vp, card, 8, self.theme.surface_raised, self.theme.border_inactive);
-            draw_text_clip(c, font, card, x + 12, y + 8, 15, true, false, self.theme.text_primary, &d.filename, x + card.w as i32 - 200);
-            let meta = format!("{} ({} B, sha256:{})", d.full_path, d.bytes, d.sha256_short);
-            draw_text_clip(c, font, card, x + 12, y + 30, 12, false, true, self.theme.text_muted, &meta, x + card.w as i32 - 200);
-            if d.is_foreign_app {
-                let run_r = Rect::new(x + card.w as i32 - 186, y + 14, 72, 28);
-                c.fill_rounded_rect(vp, run_r, 6, self.theme.accent, 0);
-                let rtw = font.measure(FontStyle::px(Face::SansSemiBold, 13), "Run") as i32;
-                draw_text_vcenter(c, font, run_r, run_r.x + (72 - rtw) / 2, 13, true, false, 0xFFFF_FFFF, "Run", run_r.x + 70);
-                self.chrome_hits.push(ChromeRect { rect: run_r, action: ChromeAction::RunDownload(i) });
+        let list_clip = Rect::new(vp.x, vp.y + header_h, vp.w, (vp.h as i32 - header_h).max(1) as u32);
+        let total_h = (self.downloads.len() as i32) * 66;
+        let max_scroll = (total_h - list_clip.h as i32 + 16).max(0);
+        self.downloads_scroll = self.downloads_scroll.clamp(0, max_scroll);
+        y = list_clip.y - self.downloads_scroll;
 
-                let keep_r = Rect::new(x + card.w as i32 - 106, y + 14, 94, 28);
-                c.fill_rounded_rect(vp, keep_r, 6, self.theme.client_bg, self.theme.border_inactive);
-                let kl = if d.kept { "Kept" } else { "Keep App" };
-                let ktw = font.measure(FontStyle::px(Face::SansSemiBold, 13), kl) as i32;
-                draw_text_vcenter(c, font, keep_r, keep_r.x + (94 - ktw) / 2, 13, true, false, self.theme.text_primary, kl, keep_r.x + 90);
-                self.chrome_hits.push(ChromeRect { rect: keep_r, action: ChromeAction::KeepDownload(i) });
+        for (i, d) in self.downloads.iter().enumerate() {
+            if y + 56 >= list_clip.y && y < list_clip.y + list_clip.h as i32 {
+                let card = Rect::new(x, y, (vp.w as i32 - 56).max(200) as u32, 56);
+                c.fill_rounded_rect(list_clip, card, 8, self.theme.surface_raised, self.theme.border_inactive);
+                let clip_card = card.intersect(list_clip);
+                draw_text_clip(c, font, clip_card, x + 12, y + 8, 15, true, false, self.theme.text_primary, &d.filename, x + card.w as i32 - 200);
+                let meta = format!("{} ({} B, sha256:{})", d.full_path, d.bytes, d.sha256_short);
+                draw_text_clip(c, font, clip_card, x + 12, y + 30, 12, false, true, self.theme.text_muted, &meta, x + card.w as i32 - 200);
+                if d.is_foreign_app {
+                    let run_r = Rect::new(x + card.w as i32 - 186, y + 14, 72, 28);
+                    c.fill_rounded_rect(list_clip, run_r, 6, self.theme.accent, 0);
+                    let rtw = font.measure(FontStyle::px(Face::SansSemiBold, 13), "Run") as i32;
+                    draw_text_vcenter(c, font, run_r.intersect(list_clip), run_r.x + (72 - rtw) / 2, 13, true, false, self.theme.text_on_accent, "Run", run_r.x + 70);
+                    self.chrome_hits.push(ChromeRect { rect: run_r, action: ChromeAction::RunDownload(i) });
+
+                    let keep_r = Rect::new(x + card.w as i32 - 106, y + 14, 94, 28);
+                    c.fill_rounded_rect(list_clip, keep_r, 6, self.theme.client_bg, self.theme.border_inactive);
+                    let kl = if d.kept { "Kept" } else { "Keep App" };
+                    let ktw = font.measure(FontStyle::px(Face::SansSemiBold, 13), kl) as i32;
+                    draw_text_vcenter(c, font, keep_r.intersect(list_clip), keep_r.x + (94 - ktw) / 2, 13, true, false, self.theme.text_primary, kl, keep_r.x + 90);
+                    self.chrome_hits.push(ChromeRect { rect: keep_r, action: ChromeAction::KeepDownload(i) });
+                }
             }
             y += 66;
         }
@@ -2087,13 +2501,20 @@ impl Browser {
         self.hover_x = x;
         self.hover_y = y;
 
-        let vp_h = (win_h - CHROME_TOP).max(60);
+        let chrome_top = self.chrome_top();
+        let vp_h = (win_h - chrome_top).max(60);
         let vp_w = win_w - 10;
 
-        if wheel != 0 && y >= CHROME_TOP && !self.show_downloads {
-            let tab = self.tab_mut();
-            let max_s = tab.layout.as_ref().map_or(0, |l| (l.doc_height - vp_h).max(0));
-            tab.scroll_y = (tab.scroll_y - i32::from(wheel) * 48).clamp(0, max_s);
+        if wheel != 0 && y >= chrome_top {
+            if self.show_downloads {
+                let total_h = (self.downloads.len() as i32) * 66;
+                let max_s = (total_h - (vp_h - 66) + 16).max(0);
+                self.downloads_scroll = (self.downloads_scroll - i32::from(wheel) * 48).clamp(0, max_s);
+            } else {
+                let tab = self.tab_mut();
+                let max_s = tab.layout.as_ref().map_or(0, |l| (l.doc_height - vp_h).max(0));
+                tab.scroll_y = (tab.scroll_y - i32::from(wheel) * 48).clamp(0, max_s);
+            }
             self.dirty = true;
             return;
         }
@@ -2113,7 +2534,7 @@ impl Browser {
                 HitKind::Link(u) => Some(unwrap_search_redirect(&u).unwrap_or(u)),
                 _ => None,
             });
-            if prev != self.hover_url || y < CHROME_TOP {
+            if prev != self.hover_url || y < chrome_top || self.show_security || self.find_open {
                 self.dirty = true;
             }
             return;
@@ -2123,9 +2544,11 @@ impl Browser {
         self.prev_buttons = buttons;
 
         if kind == wire::PTR_BUTTON && left_down {
-            for ch in self.chrome_hits.clone() {
+            // Check in reverse order so floating overlays (security popover, find bar) take priority.
+            for ch in self.chrome_hits.clone().into_iter().rev() {
                 if point_in(x, y, ch.rect) {
                     if matches!(ch.action, ChromeAction::Omnibox) {
+                        self.show_security = false;
                         if self.focus != FocusTarget::Omnibox {
                             self.focus = FocusTarget::Omnibox;
                             self.caret = self.tab().addr.len();
@@ -2137,29 +2560,34 @@ impl Browser {
                             while caret_pos > 0 && !addr.is_char_boundary(caret_pos) {
                                 caret_pos -= 1;
                             }
+                            let fs_omni = (14 * u32::from(self.text_scale) / 100).clamp(10, 28);
                             let text_box_w = (self.omni_rect.w as i32 - 38).max(40);
-                            let caret_px = font.measure(FontStyle::px(Face::Sans, 14), &addr[..caret_pos]) as i32;
+                            let caret_px = font.measure(FontStyle::px(Face::Sans, fs_omni), &addr[..caret_pos]) as i32;
                             let scroll_x = if caret_px > text_box_w - 6 {
                                 caret_px - (text_box_w - 6)
                             } else {
                                 0
                             };
-                            let rel_x = (x - (self.omni_rect.x + 26) + scroll_x).max(0);
-                            self.caret = font.index_at(FontStyle::px(Face::Sans, 14), addr, rel_x);
+                            let rel_x = (x - (self.omni_rect.x + 28) + scroll_x).max(0);
+                            self.caret = font.index_at(FontStyle::px(Face::Sans, fs_omni), addr, rel_x);
                         }
                         self.dirty = true;
                         return;
                     }
-                    self.handle_chrome_action(ch.action);
+                    self.handle_chrome_action(ch.action, vp_h);
                     return;
                 }
             }
-            if y >= CHROME_TOP && x >= vp_w && !self.show_downloads {
+            if self.show_security {
+                self.show_security = false;
+                self.dirty = true;
+            }
+            if y >= chrome_top && x >= vp_w && !self.show_downloads {
                 self.scrollbar_drag = true;
                 self.scroll_to_thumb(y, vp_h);
                 return;
             }
-            if y >= CHROME_TOP && !self.show_downloads {
+            if y >= chrome_top && !self.show_downloads {
                 self.omni_selected = false;
                 if let Some(hb) = self.hit_test_viewport(x, y, vp_w) {
                     match hb.kind {
@@ -2206,24 +2634,26 @@ impl Browser {
     }
 
     fn scroll_to_thumb(&mut self, y: i32, vp_h: i32) {
+        let chrome_top = self.chrome_top();
         let tab = self.tab_mut();
         let Some(ref layout) = tab.layout else { return };
         let max_s = (layout.doc_height - vp_h).max(0);
         if max_s <= 0 {
             return;
         }
-        let frac = ((y - CHROME_TOP).clamp(0, vp_h) as i64 * max_s as i64) / vp_h.max(1) as i64;
+        let frac = ((y - chrome_top).clamp(0, vp_h) as i64 * max_s as i64) / vp_h.max(1) as i64;
         tab.scroll_y = (frac as i32).clamp(0, max_s);
         self.dirty = true;
     }
 
     fn hit_test_viewport(&self, x: i32, y: i32, vp_w: i32) -> Option<HitBox> {
-        if y < CHROME_TOP || x >= vp_w || self.show_downloads {
+        let chrome_top = self.chrome_top();
+        if y < chrome_top || x >= vp_w || self.show_downloads {
             return None;
         }
         let tab = self.tab();
         let layout = tab.layout.as_ref()?;
-        let doc_y = (y - CHROME_TOP) + tab.scroll_y;
+        let doc_y = (y - chrome_top) + tab.scroll_y;
         layout
             .hits
             .iter()
@@ -2232,15 +2662,19 @@ impl Browser {
             .cloned()
     }
 
-    fn handle_chrome_action(&mut self, act: ChromeAction) {
+    fn handle_chrome_action(&mut self, act: ChromeAction, vp_h: i32) {
         self.omni_selected = false;
         match act {
             ChromeAction::SelectTab(i) => {
                 if i < self.tabs.len() {
                     self.active_tab = i;
                     self.show_downloads = false;
+                    self.show_security = false;
                     self.focus = FocusTarget::None;
                     self.caret = self.tab().addr.len();
+                    if self.find_open {
+                        self.recompute_find_matches();
+                    }
                 }
             }
             ChromeAction::CloseTab(i) => {
@@ -2252,13 +2686,16 @@ impl Browser {
                         self.active_tab = self.tabs.len() - 1;
                     }
                     self.caret = self.tab().addr.len();
+                    self.show_security = false;
                 }
             }
             ChromeAction::NewTab => {
                 if self.tabs.len() < MAX_TABS {
-                    self.tabs.push(Tab::new_home(self.search_engine));
+                    let t = Tab::new_home(self.search_engine, &self.bookmarks);
+                    self.tabs.push(t);
                     self.active_tab = self.tabs.len() - 1;
                     self.show_downloads = false;
+                    self.show_security = false;
                     self.focus = FocusTarget::Omnibox;
                     self.caret = 0;
                 }
@@ -2269,8 +2706,22 @@ impl Browser {
                 if let Some(u) = self.tab().current_url.clone() {
                     self.navigate_url(u, Method::Get, None, false, false);
                 } else {
-                    self.tabs[self.active_tab] = Tab::new_home(self.search_engine);
+                    self.load_home_into_active();
                 }
+            }
+            ChromeAction::ToggleSecurity => {
+                self.show_security = !self.show_security;
+            }
+            ChromeAction::ToggleJs => {
+                self.js_enabled = !self.js_enabled;
+                save_browser_prefs(self.search_engine, self.js_enabled, &self.bookmarks);
+            }
+            ChromeAction::ClearCookies => {
+                self.cookies = CookieJar::new();
+                self.show_security = false;
+            }
+            ChromeAction::ToggleBookmark => {
+                self.toggle_bookmark();
             }
             ChromeAction::Omnibox => {
                 self.focus = FocusTarget::Omnibox;
@@ -2279,15 +2730,33 @@ impl Browser {
             }
             ChromeAction::CycleSearch => {
                 self.search_engine = self.search_engine.next();
+                save_browser_prefs(self.search_engine, self.js_enabled, &self.bookmarks);
                 if self.tab().current_url.is_none() {
-                    self.tabs[self.active_tab] = Tab::new_home(self.search_engine);
+                    self.load_home_into_active();
                 }
             }
             ChromeAction::ToggleDownloads => {
                 self.show_downloads = !self.show_downloads;
+                self.show_security = false;
             }
             ChromeAction::CloseDownloads => {
                 self.show_downloads = false;
+            }
+            ChromeAction::FindInput => {
+                self.focus = FocusTarget::FindBox;
+            }
+            ChromeAction::FindNext => {
+                if !self.find_matches.is_empty() {
+                    self.find_idx = (self.find_idx + 1) % self.find_matches.len();
+                    self.jump_to_find_match(vp_h);
+                }
+            }
+            ChromeAction::CloseFind => {
+                self.find_open = false;
+                self.find_matches.clear();
+                if self.focus == FocusTarget::FindBox {
+                    self.focus = FocusTarget::None;
+                }
             }
             ChromeAction::RunDownload(idx) => {
                 if let Some(d) = self.downloads.get(idx).cloned()
@@ -2328,37 +2797,168 @@ impl Browser {
         }
         let code = raw & key::MASK;
         let ctrl = raw & key::CTRL != 0;
+        let alt = raw & key::ALT != 0;
+        let vp_h = (win_h - self.chrome_top()).max(60);
+        let is_ctrl = |ch: u8, ctl: u32| code == ctl || (ctrl && (code == u32::from(ch) || code == u32::from(ch.to_ascii_uppercase())));
 
-        if code == 0x0C || (ctrl && (code == b'l' as u32 || code == b'L' as u32)) {
+        if is_ctrl(b'l', 0x0C) {
             self.focus = FocusTarget::Omnibox;
             self.caret = self.tab().addr.len();
             self.omni_selected = !self.tab().addr.is_empty();
+            self.show_security = false;
             self.dirty = true;
             return;
         }
-        if code == 0x14 || (ctrl && (code == b't' as u32 || code == b'T' as u32)) {
-            self.handle_chrome_action(ChromeAction::NewTab);
+        if is_ctrl(b't', 0x14) {
+            self.handle_chrome_action(ChromeAction::NewTab, vp_h);
             return;
         }
-        if code == 0x12 || (ctrl && (code == b'r' as u32 || code == b'R' as u32)) {
-            self.handle_chrome_action(ChromeAction::Reload);
+        if is_ctrl(b'w', 0x17) {
+            let cur = self.active_tab;
+            self.handle_chrome_action(ChromeAction::CloseTab(cur), vp_h);
+            return;
+        }
+        if is_ctrl(b'r', 0x12) || code == key::F5 {
+            self.handle_chrome_action(ChromeAction::Reload, vp_h);
+            return;
+        }
+        if is_ctrl(b'f', 0x06) {
+            self.find_open = true;
+            self.show_downloads = false;
+            self.show_security = false;
+            self.focus = FocusTarget::FindBox;
+            self.recompute_find_matches();
+            self.dirty = true;
+            return;
+        }
+        if is_ctrl(b'd', 0x04) {
+            self.toggle_bookmark();
+            return;
+        }
+        if is_ctrl(b'j', 0x0A) && ctrl {
+            self.handle_chrome_action(ChromeAction::ToggleDownloads, vp_h);
+            return;
+        }
+        if ctrl && code == 0x09 {
+            let next = (self.active_tab + 1) % self.tabs.len().max(1);
+            self.handle_chrome_action(ChromeAction::SelectTab(next), vp_h);
+            return;
+        }
+        if ctrl && (u32::from(b'1')..=u32::from(b'8')).contains(&code) {
+            let idx = (code - u32::from(b'1')) as usize;
+            if idx < self.tabs.len() {
+                self.handle_chrome_action(ChromeAction::SelectTab(idx), vp_h);
+            }
+            return;
+        }
+        if ctrl && (code == u32::from(b'=') || code == u32::from(b'+')) {
+            let t = self.tab_mut();
+            t.zoom_pct = (t.zoom_pct + 10).min(175);
+            t.invalidate_layout();
+            self.dirty = true;
+            return;
+        }
+        if ctrl && (code == u32::from(b'-') || code == u32::from(b'_')) {
+            let t = self.tab_mut();
+            t.zoom_pct = t.zoom_pct.saturating_sub(10).max(75);
+            t.invalidate_layout();
+            self.dirty = true;
+            return;
+        }
+        if ctrl && code == u32::from(b'0') {
+            let t = self.tab_mut();
+            t.zoom_pct = 100;
+            t.invalidate_layout();
+            self.dirty = true;
+            return;
+        }
+        if alt && code == key::LEFT {
+            self.go_back();
+            return;
+        }
+        if alt && code == key::RIGHT {
+            self.go_forward();
             return;
         }
         if code == 0x1B {
             self.focus = FocusTarget::None;
             self.omni_selected = false;
             self.show_downloads = false;
+            self.show_security = false;
+            self.find_open = false;
+            self.find_matches.clear();
             self.dirty = true;
             return;
         }
 
         match self.focus {
+            FocusTarget::FindBox => {
+                match code {
+                    0x0A | 0x0D => {
+                        if !self.find_matches.is_empty() {
+                            self.find_idx = (self.find_idx + 1) % self.find_matches.len();
+                            self.jump_to_find_match(vp_h);
+                        }
+                    }
+                    0x08 | 0x7F => {
+                        self.find_query.pop();
+                        self.find_idx = 0;
+                        self.recompute_find_matches();
+                        self.jump_to_find_match(vp_h);
+                    }
+                    c if (0x20..=0x7E).contains(&c) || (0xA0..=0xFF).contains(&c) => {
+                        if let Some(ch) = char::from_u32(c)
+                            && self.find_query.len() < 64
+                        {
+                            self.find_query.push(ch);
+                            self.find_idx = 0;
+                            self.recompute_find_matches();
+                            self.jump_to_find_match(vp_h);
+                        }
+                    }
+                    _ => return,
+                }
+                self.dirty = true;
+            }
             FocusTarget::Omnibox => {
                 let mut addr = self.tab().addr.clone();
                 self.caret = self.caret.min(addr.len());
+                if is_ctrl(b'c', 0x03) {
+                    if !addr.is_empty() {
+                        let _ = wire::clipboard_set(self.win_ep, addr.as_bytes());
+                    }
+                    return;
+                }
+                if is_ctrl(b'x', 0x18) {
+                    if !addr.is_empty() {
+                        let _ = wire::clipboard_set(self.win_ep, addr.as_bytes());
+                        addr.clear();
+                        self.caret = 0;
+                        self.omni_selected = false;
+                        self.tab_mut().addr = addr;
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                if is_ctrl(b'v', 0x16) {
+                    if let Ok(bytes) = wire::clipboard_get(self.win_ep)
+                        && let Ok(s) = core::str::from_utf8(&bytes)
+                    {
+                        let clean: String = s.chars().filter(|&c| c != '\n' && c != '\r').take(1024).collect();
+                        if self.omni_selected {
+                            addr.clear();
+                            self.caret = 0;
+                            self.omni_selected = false;
+                        }
+                        addr.insert_str(self.caret, &clean);
+                        self.caret += clean.len();
+                        self.tab_mut().addr = addr;
+                        self.dirty = true;
+                    }
+                    return;
+                }
                 match code {
                     0x01 => {
-                        // Ctrl+A select all
                         self.omni_selected = !addr.is_empty();
                         self.caret = addr.len();
                     }
@@ -2409,15 +3009,16 @@ impl Browser {
                         self.caret = 0;
                         self.omni_selected = false;
                     }
-                    c if (0x20..0x7F).contains(&c) => {
+                    c if (0x20..=0x7E).contains(&c) || (0xA0..=0xFF).contains(&c) => {
                         if self.omni_selected {
                             addr.clear();
                             self.caret = 0;
                             self.omni_selected = false;
                         }
-                        let ch = c as u8 as char;
-                        addr.insert(self.caret, ch);
-                        self.caret += ch.len_utf8();
+                        if let Some(ch) = char::from_u32(c) {
+                            addr.insert(self.caret, ch);
+                            self.caret += ch.len_utf8();
+                        }
                     }
                     _ => return,
                 }
@@ -2426,6 +3027,26 @@ impl Browser {
             }
             FocusTarget::PageInput(nid) => {
                 let mut val = self.tab().dom.get_value(nid);
+                if is_ctrl(b'c', 0x03) {
+                    if !val.is_empty() {
+                        let _ = wire::clipboard_set(self.win_ep, val.as_bytes());
+                    }
+                    return;
+                }
+                if is_ctrl(b'v', 0x16) {
+                    if let Ok(bytes) = wire::clipboard_get(self.win_ep)
+                        && let Ok(s) = core::str::from_utf8(&bytes)
+                    {
+                        for ch in s.chars().filter(|&c| c != '\n' && c != '\r').take(512) {
+                            val.push(ch);
+                        }
+                        self.tab_mut().dom.set_value(nid, &val);
+                        self.tab_mut().invalidate_layout();
+                        self.dirty = true;
+                        let _ = self.dispatch_tab_event(nid as i64, "input", Some(&val));
+                    }
+                    return;
+                }
                 match code {
                     0x0A | 0x0D => {
                         if let Some(fid) = self.tab().dom.find_form(nid) {
@@ -2439,8 +3060,10 @@ impl Browser {
                     0x15 => {
                         val.clear();
                     }
-                    c if (0x20..0x7F).contains(&c) => {
-                        val.push(c as u8 as char);
+                    c if (0x20..=0x7E).contains(&c) || (0xA0..=0xFF).contains(&c) => {
+                        if let Some(ch) = char::from_u32(c) {
+                            val.push(ch);
+                        }
                     }
                     _ => return,
                 }
@@ -2450,7 +3073,6 @@ impl Browser {
                 let _ = self.dispatch_tab_event(nid as i64, "input", Some(&val));
             }
             FocusTarget::None => {
-                let vp_h = (win_h - CHROME_TOP).max(60);
                 let tab = self.tab_mut();
                 let max_s = tab.layout.as_ref().map_or(0, |l| (l.doc_height - vp_h).max(0));
                 let delta = match code {
@@ -2705,22 +3327,36 @@ fn run_browser() -> i32 {
     };
     let mut theme = Theme::DARK_SLATE;
     let mut settings = UiSettings::DEFAULT;
+    let mut out_bounds: Option<(u32, u32)> = None;
     while let Ok(Some(ev)) = wire::next_event(ep, 0) {
-        if let Event::Settings { settings: s, theme: th } = ev {
-            settings = UiSettings::unpack(s);
-            theme = Theme::decode(&th).unwrap_or(settings.theme.builtin());
+        match ev {
+            Event::Settings { settings: s, theme: th } => {
+                settings = UiSettings::unpack(s);
+                theme = Theme::decode(&th).unwrap_or(settings.theme.builtin());
+            }
+            Event::Session { active: true, width, height, .. } if width >= 480 && height >= 320 => {
+                out_bounds = Some((width, height));
+            }
+            _ => {}
         }
     }
 
     let sc = u32::from(settings.text_scale);
-    let mut win = match Window::new(ep, 1080 * sc / 100, 720 * sc / 100, wire::FLAGS_DEFAULT, b"Browser") {
+    let (max_w, max_h) = match out_bounds {
+        Some((ow, oh)) => (ow.saturating_sub(48).max(480), oh.saturating_sub(110).max(320)),
+        None => (1440, 880),
+    };
+    let init_w = (1080 * sc / 100).clamp(480, max_w);
+    let init_h = (720 * sc / 100).clamp(320, max_h);
+    let mut win = match Window::new(ep, init_w, init_h, wire::FLAGS_DEFAULT, b"Browser") {
         Ok(w) => w,
         Err(e) => {
             println!("browse: cannot open window ({})", sys::status(e));
             return 1;
         }
     };
-    let mut app = Browser::new(theme);
+    let mut app = Browser::new(ep, theme, settings.text_scale);
+    let mut last_title = String::from("Browser");
     let mut back: Vec<u32> = vec![theme.client_bg; (win.width as usize) * (win.height as usize)];
     let mut in_flight = false;
 
@@ -2728,7 +3364,13 @@ fn run_browser() -> i32 {
                    back: &mut Vec<u32>,
                    app: &mut Browser,
                    font: &mut FontEngine<'_>,
-                   in_flight: &mut bool| {
+                   in_flight: &mut bool,
+                   last_title: &mut String| {
+        let wt = app.tab().window_title();
+        if wt != *last_title {
+            *last_title = wt;
+            let _ = win.set_title(last_title.as_bytes());
+        }
         if !app.dirty || *in_flight {
             return;
         }
@@ -2748,7 +3390,7 @@ fn run_browser() -> i32 {
         }
     };
 
-    present(&mut win, &mut back, &mut app, &mut font, &mut in_flight);
+    present(&mut win, &mut back, &mut app, &mut font, &mut in_flight, &mut last_title);
     println!("browse: window {} open", win.id);
 
     port.arm(ep, sys::READABLE | sys::PEER_CLOSED, KEY_WIN);
@@ -2769,16 +3411,20 @@ fn run_browser() -> i32 {
         if k == KEY_TICK {
             timer_armed = false;
             if app.tick_js_timers() {
-                present(&mut win, &mut back, &mut app, &mut font, &mut in_flight);
+                present(&mut win, &mut back, &mut app, &mut font, &mut in_flight, &mut last_title);
             }
             continue;
         }
 
+        let mut pending_move: Option<(i32, i32, u8)> = None;
         loop {
             let ev = match wire::next_event(ep, 0) {
                 Ok(Some(e)) => e,
                 Ok(None) => {
-                    present(&mut win, &mut back, &mut app, &mut font, &mut in_flight);
+                    if let Some((mx, my, mb)) = pending_move.take() {
+                        app.on_pointer(wire::PTR_MOVE, mx, my, mb, 0, win.width as i32, win.height as i32, &font);
+                    }
+                    present(&mut win, &mut back, &mut app, &mut font, &mut in_flight, &mut last_title);
                     port.arm(ep, sys::READABLE | sys::PEER_CLOSED, KEY_WIN);
                     break;
                 }
@@ -2788,6 +3434,7 @@ fn run_browser() -> i32 {
                 Event::Settings { settings: s, theme: th } => {
                     settings = UiSettings::unpack(s);
                     app.theme = Theme::decode(&th).unwrap_or(settings.theme.builtin());
+                    app.text_scale = settings.text_scale.clamp(100, 200);
                     app.dirty = true;
                 }
                 Event::Session { active: false, .. } => return 0,
@@ -2800,15 +3447,25 @@ fn run_browser() -> i32 {
                     }
                 }
                 Event::Key { window, key } if window == win.id => {
+                    if let Some((mx, my, mb)) = pending_move.take() {
+                        app.on_pointer(wire::PTR_MOVE, mx, my, mb, 0, win.width as i32, win.height as i32, &font);
+                    }
                     app.on_key(key, win.height as i32);
                 }
                 Event::Pointer { window, kind, x, y, buttons, wheel } if window == win.id => {
-                    app.on_pointer(kind, x, y, buttons, wheel, win.width as i32, win.height as i32, &font);
+                    if kind == wire::PTR_MOVE && wheel == 0 && !app.scrollbar_drag {
+                        pending_move = Some((x, y, buttons));
+                    } else {
+                        if let Some((mx, my, mb)) = pending_move.take() {
+                            app.on_pointer(wire::PTR_MOVE, mx, my, mb, 0, win.width as i32, win.height as i32, &font);
+                        }
+                        app.on_pointer(kind, x, y, buttons, wheel, win.width as i32, win.height as i32, &font);
+                    }
                 }
                 Event::FrameDone { window, .. } if window == win.id => {
                     in_flight = false;
                     if app.dirty {
-                        present(&mut win, &mut back, &mut app, &mut font, &mut in_flight);
+                        present(&mut win, &mut back, &mut app, &mut font, &mut in_flight, &mut last_title);
                     }
                 }
                 _ => {}

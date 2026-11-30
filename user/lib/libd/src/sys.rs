@@ -1,4 +1,4 @@
-//! D-OS user ABI v16 (docs/abi.md): every raw syscall and structure. Mirrors user/include/dos.h;
+//! D-OS user ABI v17 (docs/abi.md): every raw syscall and structure. Mirrors user/include/dos.h;
 //! numbers and layouts never change meaning. Results: `Ok(value)` or `Err(status)` (< 0).
 //! Programs built on libd need a kernel of at least `ABI_VERSION` (checked by `init`).
 
@@ -83,7 +83,7 @@ pub const TAG_POWER_BUTTON: u32 = 13;
 pub const TAG_TPM_SEAL: u32 = 14;
 pub const TAG_USER: u32 = 0x1_0000;
 pub const STARTUP_MAGIC: u32 = 0x5353_4F44;
-pub const ABI_VERSION: u32 = 16;
+pub const ABI_VERSION: u32 = 17;
 pub const PAGE: u64 = 4096;
 
 pub const DEV_KIND_PCI: u32 = 1;
@@ -189,8 +189,9 @@ pub mod nr {
     pub const DEVICE_BAR_ADDR: u64 = 74;
     pub const TPM_SEAL: u64 = 75;
     pub const TPM_UNSEAL: u64 = 76;
+    pub const VMO_CLONE: u64 = 77;
     /// Syscalls this ABI version defines (numbers below it).
-    pub const COUNT: u64 = 77;
+    pub const COUNT: u64 = 78;
 }
 
 /// One raw syscall. Prefer the typed wrappers; this is for port submissions and tests.
@@ -252,6 +253,11 @@ pub fn vmo_allow_unsigned(vmo: Handle, vmex: Handle) -> i64 {
 }
 pub fn vmo_size(h: Handle) -> R {
     res(sc(nr::VMO_SIZE, u64::from(h), 0, 0, 0, 0, 0))
+}
+/// ABI v17: a new writable VMO holding a copy of `[off, off + len)` of `h` (page aligned; only
+/// committed pages are copied). Needs READ on `h`.
+pub fn vmo_clone(h: Handle, off: u64, len: u64) -> Result<Handle, i64> {
+    hres(sc(nr::VMO_CLONE, u64::from(h), off, len, 0, 0, 0))
 }
 pub fn vmar_unmap(vmar: Handle, addr: u64, len: u64) -> i64 {
     sc(nr::VMAR_UNMAP, u64::from(vmar), addr, len, 0, 0, 0)

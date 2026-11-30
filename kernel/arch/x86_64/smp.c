@@ -434,7 +434,10 @@ NORETURN void smp_ap_park(struct percpu *pc)
     cpu_cli();
     timer_cancel(&pc->wd_timer);
     timer_cancel(&pc->slice_timer);
+    timer_cancel(&pc->balance_timer);
     timer_program(TIMER_NONE);
+    heap_drain_cpu(pc->cpu_id);
+    pmm_drain_cpu(pc->cpu_id);
     uint64_t f = spin_lock_irqsave(&tlb_lk);
     __atomic_fetch_and(&online_mask, ~THREAD_CPU(pc->cpu_id), __ATOMIC_RELEASE);
     __atomic_sub_fetch(&online_count, 1, __ATOMIC_RELEASE);
@@ -451,6 +454,7 @@ NORETURN void smp_ap_park(struct percpu *pc)
 bool smp_suspend(void)
 {
     timer_cancel(&bsp_percpu.wd_timer);
+    timer_cancel(&bsp_percpu.balance_timer);
     uint64_t mask = smp_online_mask() & ~1ull;
     suspended_ap_mask = mask;
     if (!mask)
@@ -510,6 +514,9 @@ static struct percpu *ap_alloc(uint32_t apic_id)
     pc->self = pc;
     pc->cpu_id = cpu_slots;
     pc->apic_id = apic_id;
+    pc->numa_node = acpi_numa_node_for_apic(apic_id);
+    if (pc->numa_node >= pmm_numa_nodes())
+        pc->numa_node = 0;
     pc->rq.lock = (spinlock_t)SPINLOCK_INIT("sched", LOCK_RANK_SCHED);
     pc->timers = (struct timer_base)TIMER_BASE_INIT;
     for (int i = 0; i < IST_COUNT; i++) {

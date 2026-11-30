@@ -46,7 +46,7 @@ static void fill(uint8_t *sh, uint64_t off, uint64_t len, uint8_t v)
         sh[g] = v;
 }
 
-#define SLAB_HEADER 64u               /* heap.c */
+#define SLAB_HEADER HEAP_SLAB_HEADER  /* shared with heap.c */
 #define SH_OBJ_SIZE 512u              /* offset of the object size in a shadow frame */
 
 void kasan_slab_new(void *page, size_t obj_size)
@@ -62,7 +62,18 @@ void kasan_slab_new(void *page, size_t obj_size)
     fill(sh, 0, PAGE_SIZE, SHADOW_FREED);
     fill(sh, 0, SLAB_HEADER, SHADOW_REDZONE);
     *(uint16_t *)(sh + SH_OBJ_SIZE) = (uint16_t)obj_size;
-    shadow_of[pa >> 12] = (uint32_t)(sp >> 12);
+    __atomic_store_n(&shadow_of[pa >> 12], (uint32_t)(sp >> 12), __ATOMIC_RELEASE);
+}
+
+void kasan_slab_free(void *page)
+{
+    uint64_t va = (uint64_t)(uintptr_t)page;
+    uint64_t pa = va - PHYSMAP_BASE;
+    if (!shadow_of || pa >> 12 >= MAX_FRAMES)
+        return;
+    uint32_t sp = __atomic_exchange_n(&shadow_of[pa >> 12], 0u, __ATOMIC_SEQ_CST);
+    if (sp)
+        pmm_free((uint64_t)sp << 12);
 }
 
 void kasan_alloc(void *obj, size_t size, size_t slot)

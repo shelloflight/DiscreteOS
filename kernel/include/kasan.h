@@ -17,14 +17,18 @@
 
 #include <stddef.h>
 
+#define HEAP_SLAB_HEADER 80u   /* shared between heap.c and kasan.c (16-byte aligned) */
+
 #ifdef KTEST_KASAN
 void kasan_init(void);                                /* after the heap: prints the status line */
 void kasan_slab_new(void *page, size_t obj_size);     /* a new slab page: everything poisoned */
+void kasan_slab_free(void *page);                     /* slab page returned to PMM: drop shadow */
 void kasan_alloc(void *obj, size_t size, size_t slot);/* [obj, obj+size) usable, the slot rest not */
 void kasan_free(void *obj, size_t slot);              /* the whole slot: freed */
 #else
 static inline void kasan_init(void) {}
 static inline void kasan_slab_new(void *page, size_t obj_size) { (void)page; (void)obj_size; }
+static inline void kasan_slab_free(void *page) { (void)page; }
 static inline void kasan_alloc(void *obj, size_t size, size_t slot) { (void)obj; (void)size; (void)slot; }
 static inline void kasan_free(void *obj, size_t slot) { (void)obj; (void)slot; }
 #endif

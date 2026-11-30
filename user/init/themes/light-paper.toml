@@ -1,0 +1,43 @@
+# D-OS theme: Light Paper. Installed as sys:/themes/light-paper.toml; docs/ui.md.
+# Clean daylight neutral surfaces, crisp hairlines, high-legibility dark ink, and Discrete Blue.
+name = "Light Paper"
+
+[colors]
+desktop_bg = "#E4E8F0"
+desktop_subtle = "#D8DEE9"
+title_active = "#F6F7FA"
+title_inactive = "#ECEFF5"
+client_bg = "#FFFFFF"
+surface_raised = "#F3F5F9"
+input_bg = "#FFFFFF"
+border_active = "#7E89A8"
+border_inactive = "#CBD2E0"
+border_sandbox = "#B4690E"
+accent = "#424C72"
+accent_hover = "#4E5985"
+accent_pressed = "#363F60"
+accent_ring = "#3B4670"
+accent_strong = "#2A3356"
+snap_preview_fill = "#30424C72"
+snap_preview_border = "#CC3B4670"
+dock_bg = "#E8F4F6FA"
+dock_border = "#E0C0C8DA"
+dock_pill_active = "#F0DDE3F0"
+dock_pill_idle = "#A0E7EBF4"
+text_primary = "#151822"
+text_muted = "#4E556B"
+text_on_accent = "#FFFFFF"
+trust_system = "#3B4670"
+trust_native = "#4E556B"
+trust_sandbox = "#B4690E"
+ind_mic_live = "#0F8A5F"
+ind_alert_red = "#C82828"
+btn_hover = "#CCDDE2EE"
+btn_close_hover = "#D8D03838"
+status_ok = "#148058"
+status_off = "#7D859B"
+overlay_dim = "#52101420"
+
+[metrics]
+focus_ring = 1
+radius = 8

@@ -147,6 +147,24 @@ pub fn launch(ep: Handle, app: &str) -> Result<u64, i64> {
     call(ep, OP_LAUNCH, 0, 0, app.as_bytes(), &mut rep).map(|(h, _)| h.a)
 }
 
+/// Launch an installed `.dapp` by name with an optional UTF-8 argument (e.g. a file path).
+pub fn launch_with_arg(ep: Handle, app: &str, arg: &str) -> Result<u64, i64> {
+    if arg.is_empty() {
+        return launch(ep, app);
+    }
+    let mut payload = [0u8; 256];
+    let al = app.len();
+    let gl = arg.len();
+    if al + 1 + gl > payload.len() {
+        return Err(sys::ERR_INVALID_ARGS);
+    }
+    payload[..al].copy_from_slice(app.as_bytes());
+    payload[al] = 0;
+    payload[al + 1..al + 1 + gl].copy_from_slice(arg.as_bytes());
+    let mut rep = [0u8; HEADER];
+    call(ep, OP_LAUNCH, 0, 0, &payload[..al + 1 + gl], &mut rep).map(|(h, _)| h.a)
+}
+
 pub fn stop(ep: Handle, app: &str) -> Result<u64, i64> {
     let mut rep = [0u8; HEADER];
     call(ep, OP_STOP, 0, 0, app.as_bytes(), &mut rep).map(|(h, _)| h.a)

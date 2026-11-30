@@ -14,7 +14,7 @@ pub const PERM_ALLOW: u8 = 1;
 pub const PERM_DENY: u8 = 2;
 pub const PERM_CANCEL: u8 = 3;
 
-const PERM_LABELS: [&[u8]; 15] = [
+const PERM_LABELS: [&[u8]; 18] = [
     b"Display windows",
     b"Read files in your namespace",
     b"Create, edit, and delete files",
@@ -30,6 +30,9 @@ const PERM_LABELS: [&[u8]; 15] = [
     b"Manage identities & lock policy",
     b"List installed applications",
     b"Grant or revoke app permissions",
+    b"Connect to external networks (HTTP/TLS)",
+    b"Use hardware GPU rendering (Vulkan)",
+    b"Inspect and partition storage disks",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +130,7 @@ impl PermPrompt {
     }
 
     fn layout(&self, out_w: u32, out_h: u32, line_h: u32) -> PermRects {
-        let count = (self.perm_mask & 0x7FFF).count_ones().clamp(1, 6);
+        let count = (self.perm_mask & 0x3_FFFF).count_ones().clamp(1, 6);
         let card_w = 480u32.min(out_w.saturating_sub(32)).max(260.min(out_w));
         let row_h = (line_h + 8).max(22);
         let btn_h = (line_h + 16).max(34);
@@ -185,9 +188,23 @@ impl PermPrompt {
         if r.card.intersect(clip).is_empty() {
             return;
         }
-        canvas.fill_rounded_rect(clip, r.card, theme.radius + 4, theme.surface_raised, theme.accent_ring);
+        let rad = theme.radius + 4;
+        if theme.focus_ring < 2 {
+            canvas.draw_shadow(clip, r.card, rad, 5, 110);
+        }
+        canvas.fill_rounded_rect(clip, r.card, rad, theme.surface_raised, theme.accent_ring);
         let hdr_h = (line_h + 16).max(32);
-        canvas.fill_rect(clip, Rect::new(r.card.x + 1, r.card.y + 1, r.card.w.saturating_sub(2), hdr_h), theme.title_active);
+        canvas.fill_rounded_top_rect(
+            clip,
+            Rect::new(r.card.x + 1, r.card.y + 1, r.card.w.saturating_sub(2), hdr_h),
+            rad.saturating_sub(1),
+            theme.title_active,
+        );
+        canvas.fill_rect(
+            clip,
+            Rect::new(r.card.x + 1, r.card.y + hdr_h as i32, r.card.w.saturating_sub(2), 1),
+            theme.border_inactive,
+        );
         canvas.fill_circle(clip, r.card.x + 18, r.card.y + (hdr_h / 2) as i32, 4, theme.trust_native);
         text.draw(
             canvas,

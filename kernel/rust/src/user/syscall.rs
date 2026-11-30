@@ -116,7 +116,9 @@ pub mod nr {
     // ABI v16: TPM 2.0 credential sealing under the owner Storage Root Key
     pub const TPM_SEAL: u64 = 75;
     pub const TPM_UNSEAL: u64 = 76;
-    pub const COUNT: u64 = 77;
+    // ABI v17: a copy of a VMO's committed pages (D-CMPL's Linux `fork`)
+    pub const VMO_CLONE: u64 = 77;
+    pub const COUNT: u64 = 78;
     /// Test builds only: make the kernel touch / execute user memory without permission.
     pub const KTEST_SMAP: u64 = 0xF000;
     pub const KTEST_SMEP: u64 = 0xF001;
@@ -1217,6 +1219,7 @@ fn sys_frame(u: &UserThread, n: u64, a: [u64; 6], f: Option<&mut Frame>) -> KRes
         nr::DEVICE_BAR_ADDR => device_bar_addr(u, a[0], a[1]),
         nr::TPM_SEAL => tpm_seal_op(u, a[0], a[1], false),
         nr::TPM_UNSEAL => tpm_seal_op(u, a[0], a[1], true),
+        nr::VMO_CLONE => p.vmo_clone(h(a[0]), a[1], a[2]).map(|x| i64::from(x.0)),
         #[cfg(ktest)]
         nr::KTEST_SMAP => {
             // SAFETY: test builds only: makes the kernel fault on purpose (SMAP).

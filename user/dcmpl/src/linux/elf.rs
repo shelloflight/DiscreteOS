@@ -196,12 +196,6 @@ pub fn parse(data: &[u8]) -> Result<Elf64, &'static str> {
     Ok(Elf64 { dynamic, entry, phdr_vaddr, phnum: phnum as u64, lo, hi, segs, nseg, interp, has_tls, has_dynamic })
 }
 
-/// Does this ELF require D-CMPL's user-space loader (has `PT_INTERP`, `PT_TLS`, or `PT_DYNAMIC`
-/// with dynamic linking)? Static ELFs like L1/L2 can be spawned directly by the kernel.
-pub fn needs_userspace_loader(elf: &Elf64) -> bool {
-    elf.interp.is_some() || elf.has_tls || (elf.dynamic && elf.has_dynamic)
-}
-
 /// Build a minimal valid 4 KiB static `ET_DYN` ELF64 bootstrap stub (1 `PT_LOAD` RX page with a
 /// `ud2` at entry 0x100). Spawned with `SPAWN_FORWARD | SPAWN_START_EXCEPTION` so D-CMPL maps the
 /// real dynamic executable and its `PT_INTERP` interpreter before any instruction runs.

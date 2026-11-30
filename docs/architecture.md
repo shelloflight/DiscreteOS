@@ -53,11 +53,11 @@ tools, PCI GPU drivers, firmware blobs, and `.dapp` bundles live signed on the `
 | Path | Language | Contents |
 |---|---|---|
 | `boot/` | NASM, C | BIOS stages 1-3, El Torito `isoboot.asm`, UEFI loader, shared signature verifier and KASLR code ([boot.md](boot.md)) |
-| `kernel/arch/x86_64/` | C, NASM | CPU setup, GDT/IDT, APIC, SMP, syscall entry, context switch, CET, speculation mitigations, power/S3/CPPC |
-| `kernel/mm/` | C | physical memory, page tables, heap, KASLR, KPTI |
-| `kernel/sched/` | C | scheduler, per-CPU data, wait queues |
+| `kernel/arch/x86_64/` | C, NASM | CPU setup, GDT/IDT, APIC, ACPI (MADT/SRAT), TSC calibration (CPUID/HPET/PM-timer/PIT), SMP, syscall entry, context switch, CET, speculation mitigations, power/S3/CPPC |
+| `kernel/mm/` | C | NUMA-aware PMM with per-CPU caches, VMM (1 GiB/2 MiB/4 KiB pages), hardened slab/guard-paged heap (per-CPU magazines + empty slab return), KASLR, KPTI |
+| `kernel/sched/` | C | tickless preemptive SMP scheduler with idle stealing and periodic busy-CPU load balancing, per-CPU data, wait queues |
 | `kernel/lib/` | C | printf, strings, spinlocks, KASAN, profiler, benchmarks, fault injection |
-| `kernel/drivers/` | C | early console only: serial, VGA text, framebuffer |
+| `kernel/drivers/` | C | early console only: interrupt-driven buffered COM1 serial, VGA text, framebuffer |
 | `kernel/rust/src/object/` | Rust | kernel objects, handles, rights, quotas, IPC ([objects.md](objects.md)) |
 | `kernel/rust/src/user/` | Rust | syscalls, ELF loader, user threads, exceptions ([abi.md](abi.md)) |
 | `kernel/rust/src/dev/` | Rust | PCI, IOMMU (VT-d, AMD-Vi), interrupt delivery for user-space drivers, ACPI (SCI, power button, CPPC) |

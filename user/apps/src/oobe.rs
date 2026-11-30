@@ -2,15 +2,13 @@
 //!
 //! One guided window covering the entire live-media installation and first-boot setup flow:
 //! 1. Welcome menu (Install DiscreteOS or Try Live Desktop)
-//! 2. Installation prompts (target drive, partition manager, Dual Boot / Whole Disk / Wipe & Repartition, execute)
+//! 2. Installation prompts (target drive, partition manager, Dual Boot / Whole Disk / Wipe & Repartition,
+//!    non-blocking background execution with live progress feedback)
 //! 3. Language & Keyboard layout (live-applied across all keyboard drivers & UI, with interactive test box)
-//! 4. Timezone (live-applied to desktop clock)
-//! 5. Optional Network Setup (Set Up Later / Automatic DHCP / Static IPv4 + DNS)
-//! 6. Optional Local Account Creation (no root; TPM 2.0 SRK or software AEAD sealing; optional passphrase)
-//! 7. Unplug USB & Reboot (persists config directly to target disk with always-on login screen + Reboot Now button)
-//!
-//! When launched on a CLI-installed disk whose `/config/oobe.toml` still has `completed = false`,
-//! starts directly at Step 3 (Language & Keyboard) and persists to `/config/oobe.toml`.
+//! 4. Timezone (searchable list, live-applied to desktop clock)
+//! 5. Optional Network Setup (Set Up Later / Automatic DHCP / Static IPv4 + DNS presets)
+//! 6. Optional Local Account Creation (no root; passphrase confirmation; TPM 2.0 SRK or software AEAD)
+//! 7. Unplug USB & Reboot (persists config directly to target disk with always-on login screen + Reboot Now)
 
 use alloc::format;
 use alloc::string::String;
@@ -21,8 +19,8 @@ use dosid::{
     timezone_offset_minutes,
 };
 use dosui::{
-    Length, Node, Tone, button, caption, column, divider, heading, input, item, label, mono, panel,
-    row, scroll, spacer, text, toggle,
+    Length, Node, Tone, badge, button, caption, column, divider, heading, input, item, label, mono,
+    panel, progress, row, scroll, spacer, text, toggle,
 };
 use libd::awmi;
 use libd::fs::{self as fp, Namespace};
@@ -33,6 +31,7 @@ use libd::install::{
 use libd::net::{self, NetConfig, NetStatus};
 use libd::proto::{HEADER, Header};
 use libd::sys::{self, Handle};
+use libd::thread::{Builder as ThreadBuilder, JoinHandle};
 use libd::{Startup, println, svc, tool};
 
 use crate::common::{App, run_app};
@@ -54,6 +53,16 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     (n == 4).then_some(out)
 }
 
+fn wipe_string(s: &mut String) {
+    // SAFETY: zeroing bytes inside a `String` leaves valid UTF-8 (all NULs) before `clear()`.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Welcome,
@@ -63,6 +72,30 @@ enum Step {
     Network,
     Account,
     Finish,
+}
+
+impl Step {
+    fn index(self, installed_mode: bool) -> usize {
+        if installed_mode {
+            match self {
+                Self::Locale => 0,
+                Self::Timezone => 1,
+                Self::Network => 2,
+                Self::Account => 3,
+                _ => 0,
+            }
+        } else {
+            match self {
+                Self::Install => 0,
+                Self::Locale => 1,
+                Self::Timezone => 2,
+                Self::Network => 3,
+                Self::Account => 4,
+                Self::Finish => 5,
+                Self::Welcome => 0,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,15 +121,19 @@ enum Msg {
     SelectLang(usize),
     SelectKbd(usize),
     KbdTest(String),
+    TzFilter(String),
     SelectTz(usize),
     SelectNet(NetChoice),
     NetIp(String),
     NetMask(String),
     NetGw(String),
     NetDns(String),
+    NetDns2(String),
+    PresetDns(&'static str, &'static str),
     UserName(String),
     DisplayName(String),
     Passphrase(String),
+    PassConfirm(String),
     ToggleOperator,
     Back,
     Next,
@@ -105,8 +142,13 @@ enum Msg {
     RebootNow,
 }
 
+struct InstallJob {
+    disk: String,
+    handle: JoinHandle<Result<String, String>>,
+    ticks: u32,
+}
+
 struct SetupApp {
-    /// True when booted from an already-installed disk (writable `/config` mounted by `appmgr`).
     installed_mode: bool,
     step: Step,
 
@@ -120,6 +162,7 @@ struct SetupApp {
     confirm_wipe: bool,
     plan_text: String,
     plan_ok: bool,
+    install_job: Option<InstallJob>,
     installed_disk: Option<String>,
     install_summary: String,
 
@@ -128,6 +171,7 @@ struct SetupApp {
     kbd_idx: usize,
     kbd_test: String,
     tz_idx: usize,
+    tz_filter: String,
 
     // Network state
     net_choice: NetChoice,
@@ -135,16 +179,19 @@ struct SetupApp {
     net_mask: String,
     net_gw: String,
     net_dns: String,
+    net_dns2: String,
     net_status: Option<NetStatus>,
 
     // Account state
     username: String,
     display_name: String,
     passphrase: String,
+    pass_confirm: String,
     is_operator: bool,
 
     // General & capabilities
     status: String,
+    status_tone: Tone,
     done: bool,
     rebooting: bool,
     awmi_admin: Handle,
@@ -229,23 +276,28 @@ impl SetupApp {
             confirm_wipe: false,
             plan_text: String::new(),
             plan_ok: false,
+            install_job: None,
             installed_disk: None,
             install_summary: String::new(),
             lang_idx,
             kbd_idx,
             kbd_test: String::new(),
             tz_idx,
+            tz_filter: String::new(),
             net_choice: NetChoice::Skip,
             net_ip: String::new(),
             net_mask: String::from("255.255.255.0"),
             net_gw: String::new(),
             net_dns: String::from("1.1.1.1"),
+            net_dns2: String::new(),
             net_status,
             username: String::new(),
             display_name: String::new(),
             passphrase: String::new(),
+            pass_confirm: String::new(),
             is_operator: true,
             status: String::new(),
+            status_tone: Tone::Muted,
             done: false,
             rebooting: false,
             awmi_admin,
@@ -258,6 +310,11 @@ impl SetupApp {
             app.refresh_disks();
         }
         app
+    }
+
+    fn set_status(&mut self, msg: String, tone: Tone) {
+        self.status = msg;
+        self.status_tone = tone;
     }
 
     fn lang(&self) -> Language {
@@ -315,7 +372,7 @@ impl SetupApp {
                 self.refresh_plan();
             }
             Err(e) => {
-                self.status = format!("Failed to list disks: {}", sys::status(e));
+                self.set_status(format!("Failed to list disks: {}", sys::status(e)), Tone::Danger);
             }
         }
     }
@@ -374,7 +431,7 @@ impl SetupApp {
             net_mask: self.net_mask.clone(),
             net_gw: self.net_gw.clone(),
             net_dns1: self.net_dns.clone(),
-            net_dns2: String::new(),
+            net_dns2: self.net_dns2.clone(),
         }
     }
 
@@ -385,7 +442,12 @@ impl SetupApp {
         let dns1 = if self.net_dns.trim().is_empty() {
             [0; 4]
         } else {
-            parse_ipv4(&self.net_dns).ok_or_else(|| String::from("Invalid DNS IPv4 address"))?
+            parse_ipv4(&self.net_dns).ok_or_else(|| String::from("Invalid Primary DNS IPv4 address"))?
+        };
+        let dns2 = if self.net_dns2.trim().is_empty() {
+            [0; 4]
+        } else {
+            parse_ipv4(&self.net_dns2).ok_or_else(|| String::from("Invalid Secondary DNS IPv4 address"))?
         };
         let cfg = match self.net_choice {
             NetChoice::Dhcp => NetworkSettings {
@@ -394,7 +456,7 @@ impl SetupApp {
                 netmask: [0; 4],
                 gateway: [0; 4],
                 dns1,
-                dns2: [0; 4],
+                dns2,
                 dns_port: 53,
                 dns_fallback: true,
             },
@@ -416,7 +478,7 @@ impl SetupApp {
                     netmask,
                     gateway,
                     dns1,
-                    dns2: [0; 4],
+                    dns2,
                     dns_port: 53,
                     dns_fallback: true,
                 }
@@ -448,14 +510,24 @@ impl SetupApp {
     }
 
     fn apply_account(&mut self, skip_create: bool) -> Result<String, String> {
-        let mut pass = self.passphrase.as_bytes().to_vec();
-        // SAFETY: zeroing bytes inside `self.passphrase` preserves valid UTF-8 before clear().
-        unsafe {
-            for b in self.passphrase.as_bytes_mut() {
-                core::ptr::write_volatile(b, 0);
+        let uname = if skip_create { "" } else { self.username.trim() };
+
+        // Validate inputs BEFORE wiping the passphrase so validation failures let the user fix typos cleanly.
+        if !skip_create {
+            if uname.eq_ignore_ascii_case("root") {
+                return Err(String::from("Refused: D-OS has no root user. Choose a personal account name."));
+            }
+            if !self.passphrase.is_empty() && self.passphrase != self.pass_confirm {
+                return Err(String::from("Passphrases do not match."));
+            }
+            if !uname.is_empty() && self.id_admin == 0 {
+                return Err(String::from("identity:admin permission not granted."));
             }
         }
-        self.passphrase.clear();
+
+        let mut pass = self.passphrase.as_bytes().to_vec();
+        wipe_string(&mut self.passphrase);
+        wipe_string(&mut self.pass_confirm);
         let wipe = |buf: &mut Vec<u8>| {
             for b in buf.iter_mut() {
                 // SAFETY: valid mutable reference to zeroize passphrase bytes.
@@ -463,9 +535,7 @@ impl SetupApp {
             }
             core::hint::black_box(&*buf);
         };
-        let uname = if skip_create { "" } else { self.username.trim() };
 
-        // Always enable boot login screen regardless of whether a personal account was created.
         let enable_boot_login = |id_admin: Handle| {
             if id_admin != 0 {
                 let pol = identity::policy(id_admin).unwrap_or_default();
@@ -483,14 +553,6 @@ impl SetupApp {
             }
             enable_boot_login(self.id_admin);
             return Ok(String::new());
-        }
-        if uname.eq_ignore_ascii_case("root") {
-            wipe(&mut pass);
-            return Err(String::from("Refused: D-OS has no root user. Choose a personal account name."));
-        }
-        if self.id_admin == 0 {
-            wipe(&mut pass);
-            return Err(String::from("identity:admin permission not granted."));
         }
         let disp = if self.display_name.trim().is_empty() { uname } else { self.display_name.trim() };
         let role = if self.is_operator { identity::ROLE_OPERATOR } else { identity::ROLE_STANDARD };
@@ -521,14 +583,14 @@ impl SetupApp {
         let net_settings = match self.apply_network() {
             Ok(ns) => ns,
             Err(e) => {
-                self.status = e;
+                self.set_status(e, Tone::Danger);
                 return;
             }
         };
         let extra_user = match self.apply_account(skip_account) {
             Ok(u) => u,
             Err(e) => {
-                self.status = e;
+                self.set_status(e, Tone::Danger);
                 return;
             }
         };
@@ -554,7 +616,7 @@ impl SetupApp {
                 &id_toml,
                 &extra_user,
             ) {
-                self.status = format!("Failed to save setup onto {}: {}", target_disk, sys::status(e));
+                self.set_status(format!("Failed to save setup onto {}: {}", target_disk, sys::status(e)), Tone::Danger);
                 return;
             }
             println!(
@@ -566,7 +628,7 @@ impl SetupApp {
                 oobe_cfg.net_mode,
                 if extra_user.is_empty() { "default" } else { &extra_user }
             );
-            self.status = String::new();
+            self.set_status(String::new(), Tone::Ok);
             self.step = Step::Finish;
         } else {
             match save_oobe_config_local(&oobe_cfg) {
@@ -578,7 +640,7 @@ impl SetupApp {
                     self.done = true;
                 }
                 Err(e) => {
-                    self.status = format!("Could not save setup state: {}", fp::message(e));
+                    self.set_status(format!("Could not save setup state: {}", fp::message(e)), Tone::Danger);
                 }
             }
         }
@@ -586,18 +648,44 @@ impl SetupApp {
 
     fn trigger_reboot(&mut self) {
         if self.power_mgr == 0 {
-            self.status = String::from("Please reboot manually (or run 'power restart' in Terminal).");
+            self.set_status(String::from("Please reboot manually (or run 'power restart' in Terminal)."), Tone::Muted);
             return;
         }
         self.rebooting = true;
-        self.status = String::from("Syncing disks and restarting...");
+        self.set_status(String::from("Syncing disks and restarting..."), Tone::Ok);
         let mut req = [0u8; HEADER];
         Header { txid: 0, op: svc::MGR_POWER, status: 0, a: sys::POWER_REBOOT, b: 0 }.put(&mut req);
         let mut rep = [0u8; HEADER + 64];
         if let Err(e) = sys::channel_call(self.power_mgr, &req, &mut rep, 10_000_000_000) {
             self.rebooting = false;
-            self.status = format!("Reboot request failed: {}", sys::status(e));
+            self.set_status(format!("Reboot request failed: {}", sys::status(e)), Tone::Danger);
         }
+    }
+
+    fn view_stepper(&self) -> Node<Msg> {
+        let cur = self.step.index(self.installed_mode);
+        let labels: &[&str] = if self.installed_mode {
+            &["1. Locale", "2. Timezone", "3. Network", "4. Account"]
+        } else {
+            &["1. Disk", "2. Locale", "3. Timezone", "4. Network", "5. Account", "6. Finish"]
+        };
+        let mut pills: Vec<Node<Msg>> = Vec::new();
+        for (i, &lbl) in labels.iter().enumerate() {
+            let tone = if i < cur {
+                Tone::Ok
+            } else if i == cur {
+                Tone::Accent
+            } else {
+                Tone::Muted
+            };
+            pills.push(badge(lbl, tone));
+        }
+        let pct = (((cur + 1) * 1000) / labels.len()).min(1000) as u16;
+        column([
+            row(pills).gap(6),
+            progress(pct).width(Length::Fill),
+        ])
+        .gap(6)
     }
 
     fn view_welcome(&self) -> Node<Msg> {
@@ -606,7 +694,7 @@ impl SetupApp {
             .iter()
             .enumerate()
             .map(|(i, (code, _))| {
-                let b = if i == self.lang_idx { button(*code).primary() } else { button(*code) };
+                let b = if i == self.lang_idx { button(*code).primary() } else { button(*code).ghost() };
                 b.on_press(Msg::SelectLang(i))
             })
             .collect();
@@ -617,6 +705,7 @@ impl SetupApp {
             divider(),
             row([
                 panel([
+                    badge("Recommended", Tone::Accent),
                     heading(l.welcome_install_btn),
                     text(l.welcome_install_desc).wrap(),
                     spacer(),
@@ -625,6 +714,7 @@ impl SetupApp {
                 .width(Length::Fill)
                 .height(Length::Fill),
                 panel([
+                    badge("Live Session", Tone::Muted),
                     heading(l.welcome_live_btn),
                     text(l.welcome_live_desc).wrap(),
                     spacer(),
@@ -644,6 +734,20 @@ impl SetupApp {
 
     fn view_install(&self) -> Node<Msg> {
         let l = self.l10n();
+        if let Some(ref job) = self.install_job {
+            let anim = ((job.ticks * 45) % 900 + 80).min(980) as u16;
+            return panel([
+                badge("Installing", Tone::Accent),
+                heading(format!("Installing DiscreteOS onto {}...", job.disk)),
+                caption("Writing system image, bootloader, and verifying checksums. Do not power off.").wrap(),
+                progress(anim).width(Length::Fill),
+                spacer(),
+                caption("The desktop stays responsive while installation runs in the background."),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill);
+        }
+
         let mut disk_items: Vec<Node<Msg>> = Vec::new();
         for (i, d) in self.disks.iter().enumerate() {
             let tag = if d.is_live_boot() {
@@ -769,7 +873,7 @@ impl SetupApp {
             rows.push(panel(mode_nodes));
 
             let mut plan_nodes: Vec<Node<Msg>> = alloc::vec![
-                row([label(l.install_plan), spacer(), button("Re-check").on_press(Msg::PreviewPlan)]).gap(8),
+                row([label(l.install_plan), spacer(), button("Re-check").ghost().on_press(Msg::PreviewPlan)]).gap(8),
             ];
             let shown = if !self.install_summary.is_empty() { &self.install_summary } else { &self.plan_text };
             for line in shown.lines() {
@@ -837,13 +941,25 @@ impl SetupApp {
 
     fn view_timezone(&self) -> Node<Msg> {
         let l = self.l10n();
+        let q = self.tz_filter.trim().to_ascii_lowercase();
         let tz_items: Vec<Node<Msg>> = TIMEZONES
             .iter()
             .enumerate()
-            .map(|(i, (_, tz_label))| item(*tz_label, i == self.tz_idx).on_select(Msg::SelectTz(i)))
+            .filter(|(_, (id, tz_label))| {
+                q.is_empty() || id.to_ascii_lowercase().contains(&q) || tz_label.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, (id, tz_label))| item(*tz_label, i == self.tz_idx).detail(*id).on_select(Msg::SelectTz(i)))
             .collect();
         panel([
-            label(l.tz_heading),
+            row([
+                label(l.tz_heading),
+                spacer(),
+                input(&self.tz_filter)
+                    .placeholder("Filter city or UTC offset...")
+                    .width(Length::Px(230))
+                    .on_change(Msg::TzFilter),
+            ])
+            .gap(8),
             caption(l.tz_caption),
             divider(),
             scroll(column(tz_items).gap(4)).height(Length::Fill),
@@ -876,12 +992,23 @@ impl SetupApp {
         }
         if self.net_choice == NetChoice::Static {
             nodes.push(divider());
-            nodes.push(row([caption("IPv4 Address").width(Length::Px(120)), input(&self.net_ip).placeholder("192.168.1.50").width(Length::Fill).on_change(Msg::NetIp)]).gap(8));
-            nodes.push(row([caption("Subnet Mask").width(Length::Px(120)), input(&self.net_mask).placeholder("255.255.255.0").width(Length::Fill).on_change(Msg::NetMask)]).gap(8));
-            nodes.push(row([caption("Gateway").width(Length::Px(120)), input(&self.net_gw).placeholder("192.168.1.1").width(Length::Fill).on_change(Msg::NetGw)]).gap(8));
+            nodes.push(row([caption("IPv4 Address").width(Length::Px(130)), input(&self.net_ip).placeholder("192.168.1.50").width(Length::Fill).on_change(Msg::NetIp)]).gap(8));
+            nodes.push(row([caption("Subnet Mask").width(Length::Px(130)), input(&self.net_mask).placeholder("255.255.255.0").width(Length::Fill).on_change(Msg::NetMask)]).gap(8));
+            nodes.push(row([caption("Gateway").width(Length::Px(130)), input(&self.net_gw).placeholder("192.168.1.1").width(Length::Fill).on_change(Msg::NetGw)]).gap(8));
         }
         if self.net_choice != NetChoice::Skip {
-            nodes.push(row([caption("Primary DNS").width(Length::Px(120)), input(&self.net_dns).placeholder("1.1.1.1").width(Length::Fill).on_change(Msg::NetDns)]).gap(8));
+            nodes.push(divider());
+            nodes.push(row([caption("Primary DNS").width(Length::Px(130)), input(&self.net_dns).placeholder("1.1.1.1").width(Length::Fill).on_change(Msg::NetDns)]).gap(8));
+            nodes.push(row([caption("Secondary DNS").width(Length::Px(130)), input(&self.net_dns2).placeholder("optional, e.g. 1.0.0.1").width(Length::Fill).on_change(Msg::NetDns2)]).gap(8));
+            nodes.push(
+                row([
+                    caption("DNS Presets:").width(Length::Px(130)),
+                    button("Cloudflare").ghost().on_press(Msg::PresetDns("1.1.1.1", "1.0.0.1")),
+                    button("Google").ghost().on_press(Msg::PresetDns("8.8.8.8", "8.8.4.4")),
+                    button("Quad9").ghost().on_press(Msg::PresetDns("9.9.9.9", "149.112.112.112")),
+                ])
+                .gap(6),
+            );
         }
         panel(nodes).width(Length::Fill).height(Length::Fill)
     }
@@ -893,9 +1020,10 @@ impl SetupApp {
             caption(l.acct_caption),
             caption(l.acct_optional_hint),
             divider(),
-            row([caption(l.acct_username).width(Length::Px(130)), input(&self.username).placeholder("e.g. alice (lowercase, no 'root')").width(Length::Fill).on_change(Msg::UserName)]).gap(8),
-            row([caption(l.acct_display).width(Length::Px(130)), input(&self.display_name).placeholder("e.g. Alice").width(Length::Fill).on_change(Msg::DisplayName)]).gap(8),
-            row([caption(l.acct_passphrase).width(Length::Px(130)), input(&self.passphrase).secret().placeholder("Optional — sealed by TPM 2.0 SRK or software AEAD").width(Length::Fill).on_change(Msg::Passphrase)]).gap(8),
+            row([caption(l.acct_username).width(Length::Px(145)), input(&self.username).placeholder("e.g. alice (lowercase, no 'root')").width(Length::Fill).on_change(Msg::UserName)]).gap(8),
+            row([caption(l.acct_display).width(Length::Px(145)), input(&self.display_name).placeholder("e.g. Alice").width(Length::Fill).on_change(Msg::DisplayName)]).gap(8),
+            row([caption(l.acct_passphrase).width(Length::Px(145)), input(&self.passphrase).secret().placeholder("Optional — sealed by TPM 2.0 SRK or software AEAD").width(Length::Fill).on_change(Msg::Passphrase)]).gap(8),
+            row([caption("Confirm Passphrase").width(Length::Px(145)), input(&self.pass_confirm).secret().placeholder("Re-enter passphrase to confirm").width(Length::Fill).on_change(Msg::PassConfirm)]).gap(8),
             toggle(l.acct_operator, self.is_operator).on_toggle(Msg::ToggleOperator),
         ])
         .width(Length::Fill)
@@ -911,6 +1039,7 @@ impl SetupApp {
             button(l.reboot_now).primary().on_press(Msg::RebootNow)
         };
         panel([
+            badge("Ready to Boot", Tone::Ok),
             heading(l.finish_heading),
             divider(),
             text(l.finish_unplug).wrap(),
@@ -923,7 +1052,7 @@ impl SetupApp {
                 TIMEZONES[self.tz_idx].0
             )),
             spacer(),
-            row([text(&self.status).tone(Tone::Muted), spacer(), reboot_btn]).gap(8),
+            row([text(&self.status).tone(self.status_tone), spacer(), reboot_btn]).gap(8),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -938,11 +1067,43 @@ impl App for SetupApp {
     }
 
     fn size(&self) -> (u32, u32) {
-        (880, 620)
+        (900, 640)
     }
 
     fn should_exit(&self) -> bool {
         self.done
+    }
+
+    fn tick(&mut self) -> bool {
+        let Some(job) = self.install_job.as_mut() else {
+            return false;
+        };
+        job.ticks = job.ticks.saturating_add(1);
+        if !job.handle.is_finished() {
+            return true;
+        }
+        let Some(done_job) = self.install_job.take() else {
+            return true;
+        };
+        match done_job.handle.join() {
+            Ok(Ok(summary)) => {
+                println!("oobe: {}", summary);
+                self.install_summary = summary;
+                self.installed_disk = Some(done_job.disk);
+                self.set_status(String::from("Installed & verified! Proceed to Language & Keyboard."), Tone::Ok);
+                self.step = Step::Locale;
+            }
+            Ok(Err(err_msg)) => {
+                println!("oobe: install error: {}", err_msg);
+                self.set_status(err_msg, Tone::Danger);
+            }
+            Err(code) => {
+                let msg = format!("Installer worker exited unexpectedly (code {})", code);
+                println!("oobe: {}", msg);
+                self.set_status(msg, Tone::Danger);
+            }
+        }
+        true
     }
 
     fn view(&self) -> Node<Msg> {
@@ -971,8 +1132,8 @@ impl App for SetupApp {
 
         if self.step == Step::Finish {
             return column([
-                heading(l.app_title),
-                label(step_title),
+                row([heading(l.app_title), spacer(), caption(step_title)]).gap(12),
+                self.view_stepper(),
                 divider(),
                 body,
             ])
@@ -982,12 +1143,14 @@ impl App for SetupApp {
             .height(Length::Fill);
         }
 
-        let can_back = match self.step {
-            Step::Install => !self.installed_mode && self.installed_disk.is_none(),
-            Step::Locale => !self.installed_mode && self.installed_disk.is_none(),
-            Step::Timezone | Step::Network | Step::Account => true,
-            _ => false,
-        };
+        let busy = self.install_job.is_some();
+        let can_back = !busy
+            && match self.step {
+                Step::Install => !self.installed_mode && self.installed_disk.is_none(),
+                Step::Locale => !self.installed_mode && self.installed_disk.is_none(),
+                Step::Timezone | Step::Network | Step::Account => true,
+                _ => false,
+            };
         let back_btn = if can_back {
             button(l.back).on_press(Msg::Back)
         } else {
@@ -996,7 +1159,7 @@ impl App for SetupApp {
 
         let nav_right: Node<Msg> = match self.step {
             Step::Install => {
-                if self.installed_disk.is_some() {
+                if !busy && self.installed_disk.is_some() {
                     button(l.next).primary().on_press(Msg::Next)
                 } else {
                     button(l.next).primary()
@@ -1012,12 +1175,13 @@ impl App for SetupApp {
 
         column([
             row([heading(l.app_title), spacer(), caption(step_title)]).gap(12),
+            self.view_stepper(),
             divider(),
             body,
             divider(),
             row([
                 back_btn,
-                text(&self.status).tone(if self.installed_disk.is_some() { Tone::Ok } else { Tone::Muted }),
+                text(&self.status).tone(self.status_tone),
                 spacer(),
                 nav_right,
             ])
@@ -1030,6 +1194,9 @@ impl App for SetupApp {
     }
 
     fn update(&mut self, msg: Msg) {
+        if self.install_job.is_some() {
+            return;
+        }
         match msg {
             Msg::StartInstall => {
                 self.step = Step::Install;
@@ -1039,7 +1206,7 @@ impl App for SetupApp {
                 self.done = true;
             }
             Msg::RefreshDisks => {
-                self.status = String::from("Refreshed drive list.");
+                self.set_status(String::from("Refreshed drive list."), Tone::Muted);
                 self.refresh_disks();
             }
             Msg::SelectDisk(i) => {
@@ -1072,17 +1239,18 @@ impl App for SetupApp {
                 let mut out = [0u8; 4096];
                 match install::delete_part(self.install_ep, &dname, pidx, true, &mut out) {
                     Ok(n) => {
-                        self.status = String::from_utf8_lossy(&out[..n]).into_owned();
+                        self.set_status(String::from_utf8_lossy(&out[..n]).into_owned(), Tone::Ok);
                         self.confirm_delete = false;
                         self.sel_part = None;
                         self.refresh_disks();
                     }
                     Err((e, n)) => {
-                        self.status = if n > 0 {
+                        let msg = if n > 0 {
                             String::from_utf8_lossy(&out[..n]).into_owned()
                         } else {
                             format!("Delete partition failed: {}", sys::status(e))
                         };
+                        self.set_status(msg, Tone::Danger);
                     }
                 }
             }
@@ -1094,31 +1262,33 @@ impl App for SetupApp {
             Msg::RunInstall => {
                 let Some(d) = self.selected_disk() else { return };
                 let dname = String::from(d.name_str());
-                self.status = format!("Installing DiscreteOS to {}...", dname);
-                println!("oobe: starting install to {} (mode={})", dname, self.mode);
-                let mut out = [0u8; 4096];
-                match install::execute(self.install_ep, &dname, self.mode, self.confirm_wipe, &mut out) {
-                    Ok(n) => {
-                        let summary = String::from_utf8_lossy(&out[..n]).into_owned();
-                        println!("oobe: {}", summary);
-                        self.install_summary = summary;
-                        self.installed_disk = Some(dname);
-                        self.status = String::from("Installed & verified! Proceed to Language & Keyboard.");
-                        self.step = Step::Locale;
-                    }
-                    Err((e, n)) => {
-                        self.status = if n > 0 {
+                let ep = self.install_ep;
+                let mode = self.mode;
+                let wipe = self.confirm_wipe;
+                let worker_disk = dname.clone();
+                println!("oobe: starting install to {} (mode={})", dname, mode);
+                self.set_status(format!("Installing DiscreteOS to {}...", dname), Tone::Accent);
+                match ThreadBuilder::new().stack_size(128 * 1024).spawn(move || {
+                    let mut out = [0u8; 4096];
+                    match install::execute(ep, &worker_disk, mode, wipe, &mut out) {
+                        Ok(n) => Ok(String::from_utf8_lossy(&out[..n]).into_owned()),
+                        Err((e, n)) => Err(if n > 0 {
                             String::from_utf8_lossy(&out[..n]).into_owned()
                         } else {
                             format!("Install failed: {}", sys::status(e))
-                        };
-                        println!("oobe: install error: {}", self.status);
+                        }),
+                    }
+                }) {
+                    Ok(handle) => {
+                        self.install_job = Some(InstallJob { disk: dname, handle, ticks: 0 });
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Could not start installer worker: {}", sys::status(e)), Tone::Danger);
                     }
                 }
             }
             Msg::SelectLang(i) => {
                 self.lang_idx = i.min(LANGUAGES.len() - 1);
-                // Match suggested keyboard layout for convenience (user can override freely).
                 self.kbd_idx = self.lang().default_keyboard().id() as usize;
                 self.apply_locale_live();
             }
@@ -1127,6 +1297,7 @@ impl App for SetupApp {
                 self.apply_locale_live();
             }
             Msg::KbdTest(s) => self.kbd_test = s,
+            Msg::TzFilter(s) => self.tz_filter = s,
             Msg::SelectTz(i) => {
                 self.tz_idx = i.min(TIMEZONES.len() - 1);
                 self.apply_locale_live();
@@ -1141,9 +1312,15 @@ impl App for SetupApp {
             Msg::NetMask(s) => self.net_mask = s,
             Msg::NetGw(s) => self.net_gw = s,
             Msg::NetDns(s) => self.net_dns = s,
+            Msg::NetDns2(s) => self.net_dns2 = s,
+            Msg::PresetDns(d1, d2) => {
+                self.net_dns = String::from(d1);
+                self.net_dns2 = String::from(d2);
+            }
             Msg::UserName(s) => self.username = s,
             Msg::DisplayName(s) => self.display_name = s,
             Msg::Passphrase(s) => self.passphrase = s,
+            Msg::PassConfirm(s) => self.pass_confirm = s,
             Msg::ToggleOperator => self.is_operator = !self.is_operator,
             Msg::Back => {
                 self.step = match self.step {
@@ -1188,5 +1365,5 @@ pub fn main(s: *const Startup) -> i32 {
     if !unsafe { libd::init(s, "oobe") } {
         return 1;
     }
-    run_app("oobe", SetupApp::new(), 0)
+    run_app("oobe", SetupApp::new(), 250)
 }

@@ -235,6 +235,65 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draw a soft layered drop shadow around `rect` (fast integer concentric shells, zero blur).
+    pub fn draw_shadow(&mut self, clip: Rect, rect: Rect, radius: u32, spread: u32, max_alpha: u8) {
+        if spread == 0 || max_alpha == 0 || rect.is_empty() {
+            return;
+        }
+        let layers = spread.min(6);
+        for i in (1..=layers).rev() {
+            let expand = (i * 2) as i32;
+            let dy = i as i32;
+            let sr = Rect::new(
+                rect.x - expand,
+                rect.y - expand + dy,
+                rect.w.saturating_add((expand * 2) as u32),
+                rect.h.saturating_add((expand * 2) as u32),
+            );
+            if sr.intersect(clip).is_empty() {
+                continue;
+            }
+            // Smooth quadratic falloff from innermost to outermost layer.
+            let t = layers + 1 - i;
+            let a = ((u32::from(max_alpha) * t * t) / (layers * layers * 2)).clamp(1, 255) as u8;
+            let col = u32::from(a) << 24;
+            self.fill_rounded_rect(clip, sr, radius.saturating_add(i * 2), col, 0);
+        }
+    }
+
+    /// Fill a rectangle with rounded top corners only (flat bottom edge, e.g. card headers & titlebars).
+    pub fn fill_rounded_top_rect(&mut self, clip: Rect, rect: Rect, radius: u32, fill: u32) {
+        let vis = rect.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() || (fill >> 24) == 0 {
+            return;
+        }
+        let rad = radius.min(rect.w / 2).min(rect.h);
+        if rad == 0 {
+            self.fill_rect(clip, rect, fill);
+            return;
+        }
+        // Clip a slightly taller rounded rect to `rect` so the bottom corners stay sharp.
+        let tall = Rect::new(rect.x, rect.y, rect.w, rect.h.saturating_add(rad));
+        self.fill_rounded_rect(clip.intersect(rect), tall, rad, fill, 0);
+    }
+
+    /// Blit a cached opaque per-output backdrop buffer onto `clip` with zero per-frame generation cost.
+    pub fn blit_backdrop(&mut self, clip: Rect, bg: &[u32], bg_w: u32, bg_h: u32) {
+        let vis = clip.intersect(self.bounds()).intersect(Rect::new(0, 0, bg_w, bg_h));
+        if vis.is_empty() || bg.len() < (bg_w as usize).saturating_mul(bg_h as usize) {
+            return;
+        }
+        let dst_stride = self.stride_px as usize;
+        let src_stride = bg_w as usize;
+        let x0 = vis.x as usize;
+        let cols = vis.w as usize;
+        for y in (vis.y as usize)..(vis.y as usize + vis.h as usize) {
+            let d = y * dst_stride + x0;
+            let s = y * src_stride + x0;
+            self.pixels[d..d + cols].copy_from_slice(&bg[s..s + cols]);
+        }
+    }
+
     /// Draw an anti-aliased filled circle centred on pixel `(cx, cy)` (trust dots, status
     /// indicators, slider knobs).
     pub fn fill_circle(&mut self, clip: Rect, cx: i32, cy: i32, radius: i32, color: u32) {
@@ -626,4 +685,103 @@ pub fn write_hw_cursor_64x64_kind(kind: CursorKind, out: &mut [u8]) -> (u32, u32
 /// Populate a 64x64 ARGB8888 hardware cursor image (`64 * 64 * 4 = 16384` bytes, hotspot `(0, 0)`).
 pub fn write_hw_cursor_64x64(out: &mut [u8]) {
     let _ = write_hw_cursor_64x64_kind(CursorKind::Default, out);
+}
+
+/// Render a procedural minimal desktop backdrop into `out` (`w * h` XRGB8888 pixels).
+/// Called only on output resize or theme/accent/backdrop change, so per-frame compositing stays
+/// a fast dirty-rect span copy.
+pub fn render_backdrop(out: &mut [u32], w: u32, h: u32, theme: &crate::theme::Theme, style: crate::theme::BackdropStyle) {
+    let total = (w as usize).saturating_mul(h as usize);
+    if w == 0 || h == 0 || out.len() < total {
+        return;
+    }
+    let base = theme.desktop_bg | 0xFF00_0000;
+    // High-contrast mode always stays flat for accessibility.
+    if theme.focus_ring >= 2 || matches!(style, crate::theme::BackdropStyle::Flat) {
+        out[..total].fill(base);
+        return;
+    }
+    let br = ((base >> 16) & 0xFF) as i32;
+    let bg_c = ((base >> 8) & 0xFF) as i32;
+    let bb = (base & 0xFF) as i32;
+    let ac = theme.accent;
+    let ar = ((ac >> 16) & 0xFF) as i32;
+    let ag = ((ac >> 8) & 0xFF) as i32;
+    let ab = (ac & 0xFF) as i32;
+    let light = theme.is_light();
+
+    let wi = w as i64;
+    let hi = h as i64;
+    let cx = wi / 2;
+    let cy_glow = hi * 72 / 100;
+    let max_r2 = ((wi * wi) / 3 + (hi * hi) / 3).max(1);
+
+    let mix_rgb = |r0: i32, g0: i32, b0: i32, r1: i32, g1: i32, b1: i32, t: i32| -> u32 {
+        let t = t.clamp(0, 255);
+        let inv = 255 - t;
+        let r = ((r0 * inv + r1 * t) / 255).clamp(0, 255) as u32;
+        let g = ((g0 * inv + g1 * t) / 255).clamp(0, 255) as u32;
+        let b = ((b0 * inv + b1 * t) / 255).clamp(0, 255) as u32;
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    };
+
+    // Integer triangle wave in -128..=127 for contour bands (zero floats).
+    let tri = |v: i64| -> i64 {
+        let p = v.rem_euclid(512);
+        if p < 256 { p - 128 } else { 383 - p }
+    };
+
+    for y in 0..h {
+        let yi = i64::from(y);
+        let dy = yi - cy_glow;
+        let dy2 = dy * dy;
+        let row_off = (y as usize) * (w as usize);
+        let y_grad = (yi * 255 / hi.max(1)) as i32;
+        for x in 0..w {
+            let xi = i64::from(x);
+            let dx = xi - cx;
+            let d2 = dx * dx + dy2;
+            let glow = ((max_r2.saturating_sub(d2)).max(0) * 255 / max_r2) as i32;
+            let glow_sq = (glow * glow) / 255;
+
+            let px = match style {
+                crate::theme::BackdropStyle::Flat => base,
+                crate::theme::BackdropStyle::HorizonGlow => {
+                    // Subtle ambient horizon bloom + gentle vertical depth shift.
+                    let tint = if light { glow_sq * 22 / 255 } else { glow_sq * 46 / 255 };
+                    let vshift = if light { -(y_grad * 10 / 255) } else { (y_grad - 128) * 6 / 255 };
+                    let tr = (br + vshift).clamp(0, 255);
+                    let tg = (bg_c + vshift).clamp(0, 255);
+                    let tb = (bb + vshift).clamp(0, 255);
+                    mix_rgb(tr, tg, tb, ar, ag, ab, tint)
+                }
+                crate::theme::BackdropStyle::DotGrid => {
+                    let tint = if light { glow_sq * 16 / 255 } else { glow_sq * 28 / 255 };
+                    let mut p = mix_rgb(br, bg_c, bb, ar, ag, ab, tint);
+                    if (x % 28 == 14) && (y % 28 == 14) {
+                        let dot_col = if light { theme.border_active } else { theme.accent_ring };
+                        let da = if light { 54 } else { 42 };
+                        p = blend_over(p, (da << 24) | (dot_col & 0x00FF_FFFF));
+                    }
+                    p
+                }
+                crate::theme::BackdropStyle::ContourMesh => {
+                    // Subtle minimal topographic elevation isolines.
+                    let w1 = tri((xi * 512) / wi.max(1) + (yi * 256) / hi.max(1));
+                    let w2 = tri((xi * 256) / wi.max(1) - (yi * 512) / hi.max(1) + 96);
+                    let elev = (w1 + w2) + (glow_sq as i64 / 3);
+                    let band = elev.rem_euclid(42);
+                    let tint = if light { glow_sq * 18 / 255 } else { glow_sq * 34 / 255 };
+                    let mut p = mix_rgb(br, bg_c, bb, ar, ag, ab, tint);
+                    if band <= 1 {
+                        let line_col = if light { theme.border_active } else { theme.accent_ring };
+                        let la = if light { 38 } else { 30 };
+                        p = blend_over(p, (la << 24) | (line_col & 0x00FF_FFFF));
+                    }
+                    p
+                }
+            };
+            out[row_off + x as usize] = px;
+        }
+    }
 }

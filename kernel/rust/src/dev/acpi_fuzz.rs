@@ -20,6 +20,7 @@ use crate::security::tpm;
 
 unsafe extern "C" {
     fn acpi_madt_check(table: *const u8, len: u32) -> i32;
+    fn acpi_srat_check(table: *const u8, len: u32) -> i32;
     fn power_parse_s5(aml: *const u8, len: u32, a: *mut u8, b: *mut u8) -> i32;
     fn acpi_table_at(phys: u64, len: *mut u32) -> *const u8;
 }
@@ -136,6 +137,39 @@ fn synthetic() -> Vec<(&'static [u8; 4], Vec<u8>)> {
     t[40..48].copy_from_slice(&0xFED4_0040u64.to_le_bytes());
     t[48..52].copy_from_slice(&7u32.to_le_bytes());
     v.push((b"TPM2", t));
+    // SRAT: LAPIC affinity (node 0), Memory affinity (node 0 & 1), x2APIC affinity (node 1), unknown.
+    let mut sr = header(b"SRAT", 48);
+    sr[36..40].copy_from_slice(&1u32.to_le_bytes());
+    // Type 0: LAPIC (domain 0, apic 0, enabled)
+    sr.extend_from_slice(&[0, 16, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Type 1: Memory (domain 0, 0x0 .. 0x4000_0000, enabled)
+    let mut mem0 = [0u8; 40];
+    mem0[0] = 1;
+    mem0[1] = 40;
+    mem0[16..24].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+    mem0[28..32].copy_from_slice(&1u32.to_le_bytes());
+    sr.extend_from_slice(&mem0);
+    // Type 1: Memory (domain 2, 0x1_0000_0000 .. +0x4000_0000, enabled)
+    let mut mem1 = [0u8; 40];
+    mem1[0] = 1;
+    mem1[1] = 40;
+    mem1[2..6].copy_from_slice(&2u32.to_le_bytes());
+    mem1[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+    mem1[16..24].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+    mem1[28..32].copy_from_slice(&1u32.to_le_bytes());
+    sr.extend_from_slice(&mem1);
+    // Type 2: x2APIC (domain 2, apic 1, enabled)
+    let mut x2 = [0u8; 24];
+    x2[0] = 2;
+    x2[1] = 24;
+    x2[4..8].copy_from_slice(&2u32.to_le_bytes());
+    x2[8..12].copy_from_slice(&1u32.to_le_bytes());
+    x2[12..16].copy_from_slice(&1u32.to_le_bytes());
+    sr.extend_from_slice(&x2);
+    sr.extend_from_slice(&[0x7F, 4, 0, 0]);
+    let n = sr.len() as u32;
+    sr[4..8].copy_from_slice(&n.to_le_bytes());
+    v.push((b"SRAT", sr));
     v
 }
 
@@ -191,6 +225,12 @@ fn check(sig: &[u8; 4], b: &[u8]) -> u32 {
     let madt = unsafe { acpi_madt_check(b.as_ptr(), b.len() as u32) };
     if madt != 0 {
         crate::kprintln!("  FAIL acpi fuzz: MADT parser broke invariant {} on a {} table", madt, sig_str(sig));
+        return 1;
+    }
+    // SAFETY: `b` is a live allocation of exactly b.len() bytes.
+    let srat = unsafe { acpi_srat_check(b.as_ptr(), b.len() as u32) };
+    if srat != 0 {
+        crate::kprintln!("  FAIL acpi fuzz: SRAT parser broke invariant {} on a {} table", srat, sig_str(sig));
         return 1;
     }
     if let Some((base, start, end)) = pci::parse_mcfg_bytes(b)
@@ -251,7 +291,7 @@ pub extern "C" fn rust_acpi_fuzz() -> u32 {
     let mut rng = Rng(0xA5A5_0000_1234_5678 ^ ffi::now_ns() | 1);
     let mut seeds = synthetic();
     let mut found = 0;
-    for sig in [b"APIC", b"MCFG", b"DMAR", b"IVRS", b"TPM2", b"FACP", b"HPET"] {
+    for sig in [b"APIC", b"SRAT", b"MCFG", b"DMAR", b"IVRS", b"TPM2", b"FACP", b"HPET"] {
         if let Some(t) = real(sig) {
             seeds.push((sig, t));
             found += 1;

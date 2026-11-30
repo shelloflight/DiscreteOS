@@ -429,6 +429,43 @@ impl Vmo {
 }
 
 impl Vmo {
+    /// A new VMO of `len` bytes holding a copy of `[off, off + len)` (both page aligned), charged
+    /// to `acct`. `off` must lie inside the source; the copy may extend past the source's end
+    /// (those pages read as zero), which grows a shared-memory file without copying it. Only
+    /// committed source pages are copied (uncommitted ones stay uncommitted, reading as zero), so
+    /// cloning a sparse VMO costs only its touched pages. The copy is an independent, writable RAM
+    /// VMO: never executable, sealed or trusted, whatever the source was. Device memory is
+    /// refused. Concurrent writers to the source may be seen page by page (no snapshot atomicity
+    /// across pages, as with a process forked while other threads run).
+    pub fn clone_range(&self, acct: &KRef<Account>, off: u64, len: u64) -> KResult<KRef<Vmo>> {
+        if self.device {
+            return Err(Status::NotSupported);
+        }
+        if !off.is_multiple_of(PAGE) || len == 0 || !len.is_multiple_of(PAGE) {
+            return Err(Status::InvalidArgs);
+        }
+        if off >= self.size {
+            return Err(Status::OutOfRange);
+        }
+        off.checked_add(len).ok_or(Status::OutOfRange)?;
+        let copy = Vmo::create_named(acct, len, self.name())?;
+        let first = (off / PAGE) as usize;
+        let avail = ((self.size - off) / PAGE).min(len / PAGE) as usize;
+        for i in 0..avail {
+            let src = self.frames[first + i].load(Ordering::Acquire);
+            if src == 0 {
+                continue;
+            }
+            let dst = copy.ensure_page(i)?;
+            let base = ffi::physmap_base();
+            // SAFETY: `src` is a committed frame of this VMO (frames stay owned until drop and we
+            // hold a reference) and `dst` a frame just committed for `copy`; both are whole pages
+            // reached through the direct map, and they are distinct frames.
+            unsafe { core::ptr::copy_nonoverlapping((base + src) as *const u8, (base + dst) as *mut u8, PAGE as usize) };
+        }
+        Ok(copy)
+    }
+
     /// Copy [off, off+len) to user memory at `user` (syscalls: no bounce buffer).
     pub fn read_to_user(&self, off: u64, user: u64, len: u64) -> KResult<()> {
         let n = usize::try_from(len).map_err(|_| Status::OutOfRange)?;

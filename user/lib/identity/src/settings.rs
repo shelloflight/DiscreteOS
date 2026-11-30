@@ -54,8 +54,18 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 /// Persisted desktop, appearance, display, and taskbar settings (`/home/.dos/settings.toml`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopSettings {
-    /// Theme name: `"dark-slate"` or `"high-contrast"`.
+    /// Theme name: `"dark-slate"`, `"midnight-obsidian"`, `"light-paper"`, or `"high-contrast"`.
     pub theme: String,
+    /// Accent palette slug (`"discrete-blue"`, `"glacier-cyan"`, `"sage-emerald"`, `"warm-amber"`, `"soft-violet"`, `"slate-mono"`).
+    pub accent: String,
+    /// Desktop backdrop style (`"horizon-glow"`, `"flat"`, `"dot-grid"`, `"contour-mesh"`).
+    pub backdrop: String,
+    /// Optional tiling/snapping window gap in pixels (`0`, `6`, `10`, `14`).
+    pub window_gaps: u16,
+    /// Compact floating dock density.
+    pub dock_compact: bool,
+    /// Auto-hide floating dock when pointer moves away.
+    pub dock_autohide: bool,
     /// Explicitly chosen text scale percentage (`100..=200` in 25% steps), or `None` for auto.
     pub text_scale: Option<u16>,
     /// Reduce compositor animations.
@@ -76,6 +86,11 @@ impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
             theme: "dark-slate".to_string(),
+            accent: "discrete-blue".to_string(),
+            backdrop: "horizon-glow".to_string(),
+            window_gaps: 0,
+            dock_compact: false,
+            dock_autohide: false,
             text_scale: None,
             reduce_motion: false,
             output_scale: 0,
@@ -92,8 +107,24 @@ impl DesktopSettings {
         let mut out = String::new();
         out.push_str("# D-OS desktop and display settings\n");
         out.push_str("version = 1\n");
-        let theme = if self.theme == "high-contrast" { "high-contrast" } else { "dark-slate" };
+        let theme = match self.theme.as_str() {
+            "high-contrast" | "midnight-obsidian" | "light-paper" => self.theme.as_str(),
+            _ => "dark-slate",
+        };
         out.push_str(&format!("theme = \"{}\"\n", theme));
+        let accent = match self.accent.as_str() {
+            "glacier-cyan" | "sage-emerald" | "warm-amber" | "soft-violet" | "slate-mono" => self.accent.as_str(),
+            _ => "discrete-blue",
+        };
+        out.push_str(&format!("accent = \"{}\"\n", accent));
+        let backdrop = match self.backdrop.as_str() {
+            "flat" | "dot-grid" | "contour-mesh" => self.backdrop.as_str(),
+            _ => "horizon-glow",
+        };
+        out.push_str(&format!("backdrop = \"{}\"\n", backdrop));
+        out.push_str(&format!("window-gaps = {}\n", self.window_gaps.min(14)));
+        out.push_str(&format!("dock-compact = {}\n", self.dock_compact));
+        out.push_str(&format!("dock-autohide = {}\n", self.dock_autohide));
         if let Some(sc) = self.text_scale {
             out.push_str(&format!("text-scale = {}\n", sc));
         }
@@ -134,9 +165,29 @@ impl DesktopSettings {
         for e in &doc.entries {
             match (e.table.as_str(), e.key.as_str(), &e.value) {
                 ("", "version", Value::Int(v)) => version = *v,
-                ("", "theme", Value::Str(s)) if matches!(s.as_str(), "dark-slate" | "high-contrast") => {
+                ("", "theme", Value::Str(s))
+                    if matches!(s.as_str(), "dark-slate" | "high-contrast" | "midnight-obsidian" | "light-paper") =>
+                {
                     cfg.theme = s.clone();
                 }
+                ("", "accent", Value::Str(s))
+                    if matches!(
+                        s.as_str(),
+                        "discrete-blue" | "glacier-cyan" | "sage-emerald" | "warm-amber" | "soft-violet" | "slate-mono"
+                    ) =>
+                {
+                    cfg.accent = s.clone();
+                }
+                ("", "backdrop", Value::Str(s))
+                    if matches!(s.as_str(), "horizon-glow" | "flat" | "dot-grid" | "contour-mesh") =>
+                {
+                    cfg.backdrop = s.clone();
+                }
+                ("", "window-gaps", Value::Int(v)) if matches!(*v, 0 | 6 | 10 | 14) => {
+                    cfg.window_gaps = *v as u16;
+                }
+                ("", "dock-compact", Value::Bool(b)) => cfg.dock_compact = *b,
+                ("", "dock-autohide", Value::Bool(b)) => cfg.dock_autohide = *b,
                 ("", "text-scale", Value::Int(v)) if u16::try_from(*v).is_ok_and(|s| VALID_SCALES.contains(&s)) => {
                     cfg.text_scale = Some(*v as u16);
                 }
@@ -330,6 +381,11 @@ mod tests {
     fn desktop_settings_roundtrip_and_fail_closed() {
         let s = DesktopSettings {
             theme: "high-contrast".into(),
+            accent: "glacier-cyan".into(),
+            backdrop: "dot-grid".into(),
+            window_gaps: 6,
+            dock_compact: true,
+            dock_autohide: false,
             text_scale: Some(125),
             reduce_motion: true,
             output_scale: 150,

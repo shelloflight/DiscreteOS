@@ -25,7 +25,13 @@ void vga_set_base(void *base);   /* re-point the text buffer after the VMM switc
 /* drivers/serial.c */
 bool serial_init(void);           /* false if no UART answered the loopback test */
 bool serial_present(void);
+bool serial_tx_init(void);        /* enable interrupt-driven buffered TX on IRQ 4 */
+bool serial_tx_buffered(void);    /* true once interrupt-driven TX is active */
+uint64_t serial_tx_irqs(void);    /* TX refill interrupts handled */
 void serial_write(const char *s, size_t n);
+void serial_flush(void);          /* drain TX ring + wait for shift register idle */
+void serial_suspend(void);        /* S3: flush and disable UART interrupts */
+void serial_resume(void);         /* S3: reprogram UART and restore interrupts */
 bool serial_input_init(void);     /* receive interrupts (IRQ 4) on; false without a UART */
 int  serial_getc(void);           /* next received byte, or -1 */
 void serial_wait(void);           /* block the calling thread until input may be available */

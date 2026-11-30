@@ -23,6 +23,7 @@ dependencies = [
  "dosfont",
  "dosid",
  "dosnet",
+ "dospkg",
  "dosui",
  "dosweb",
  "libd",
@@ -123,6 +124,13 @@ dependencies = [
 
 [[package]]
 name = "dosnet"
+version = "0.1.0"
+dependencies = [
+ "doscrypt",
+]
+
+[[package]]
+name = "dospkg"
 version = "0.1.0"
 dependencies = [
  "doscrypt",

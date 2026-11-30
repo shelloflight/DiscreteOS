@@ -505,7 +505,14 @@ impl Shell {
         if let Ok(l) = sys::handle_duplicate(libd::startup_handle(sys::TAG_LOG), sys::RIGHTS_SAME) {
             hs.push(SpawnHandle { handle: l, rights: sys::RIGHTS_SAME, tag: sys::TAG_LOG, reserved: 0 });
         }
-        let now = libd::time::now();
+        let mut now = libd::time::now();
+        if now.0 == 0
+            && self.clock != 0
+            && let Some(base) = libd::time::query(self.clock)
+        {
+            libd::time::set_base(&base);
+            now = libd::time::now();
+        }
         if now.0 != 0
             && let Ok(v) = sys::vmo_create(16)
         {

@@ -57,6 +57,7 @@ enum HostTest {
     App,
     Vk,
     Web,
+    Pkg,
     Aml,
     Kaslr,
     Static,
@@ -410,6 +411,16 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
         "L4: epoll+eventfd ok",
         "L4: wayland ok:",
         "L4: 0 checks failed",
+        "Hello from Linux (L5): processes, pipes and descriptor passing on D-CMPL",
+        "L5: fork ok",
+        "L5: pipe ok",
+        "L5: fdpass ok",
+        "L5: exec child running",
+        "L5: exec ok",
+        "L5: spawn ok",
+        "L5: kill ok",
+        "L5: echild ok",
+        "L5: 0 checks failed",
         "dcmpl: pe fuzz:",
         "utest: compat: PASSED",
         "init: utest compat exited with code 0",
@@ -871,6 +882,25 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
             .cpu("max,-x2apic")
             .timeout(30)
             .expect(&["SMP: 4 CPUs online (xAPIC)", "KTEST smp: PASSED"])
+            .forbid(&["KERNEL PANIC", "FAIL"]),
+
+        TestCase::boot("smp-numa")
+            .def("SMP")
+            .qemu(&[
+                "-m", "2560M",
+                "-object", "memory-backend-ram,size=1280M,id=m0",
+                "-object", "memory-backend-ram,size=1280M,id=m1",
+                "-numa", "node,nodeid=0,cpus=0-1,memdev=m0",
+                "-numa", "node,nodeid=1,cpus=2-3,memdev=m1",
+            ])
+            .timeout(30)
+            .expect(&[
+                "1 x 1 GiB +",
+                "ACPI: SRAT: 2 NUMA node(s)",
+                "PMM: NUMA-aware allocation enabled (2 nodes from SRAT",
+                "busy-CPU balance:",
+                "KTEST smp: PASSED",
+            ])
             .forbid(&["KERNEL PANIC", "FAIL"]),
 
         TestCase::boot("uniproc")
@@ -1468,6 +1498,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
         TestCase::host_case("app-host", HostTest::App),
         TestCase::host_case("vk-host", HostTest::Vk),
         TestCase::host_case("web-host", HostTest::Web),
+        TestCase::host_case("pkg-host", HostTest::Pkg),
         TestCase::host_case("aml-host", HostTest::Aml),
 
         TestCase::boot("audio-hda")
@@ -1870,7 +1901,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
             .timeout(150)
             .must_exit()
             .expect(&[
-                "appmgr: ready, 7 verified .dapp bundle(s)",
+                "appmgr: ready, 8 verified .dapp bundle(s)",
                 "svc-app-ungranted: PASSED (no appmgr or awmi.launcher endpoints)",
                 "svc-app-full: 6 core .dapp bundles verified",
                 "svc-app-full: .dapp signature enforcement OK",
@@ -2005,7 +2036,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
                 "ATAPI CD-ROM, read-only",
                 "init: sys volume:",
                 "shell: ready:",
-                "appmgr: ready, 7 verified .dapp bundle(s)",
+                "appmgr: ready, 8 verified .dapp bundle(s)",
             ])
             .forbid(&["KERNEL PANIC", "FAIL", "blocked DMA", "user fault", "PANIC"]),
 
@@ -2020,7 +2051,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
                 "ATAPI CD-ROM, read-only",
                 "init: sys volume:",
                 "shell: ready:",
-                "appmgr: ready, 7 verified .dapp bundle(s)",
+                "appmgr: ready, 8 verified .dapp bundle(s)",
             ])
             .forbid(&["KERNEL PANIC", "FAIL", "blocked DMA", "user fault", "PANIC"]),
 
@@ -3393,6 +3424,7 @@ fn run_host_test(env: &Env, test: HostTest) -> Result<bool, String> {
         HostTest::App => host_cargo_test(env, "user/lib/app", &["--", "--nocapture"], &["test result", "FAILED", "panicked"]),
         HostTest::Vk => host_cargo_test(env, "user/lib/vk", &["--", "--nocapture"], &["test result", "FAILED", "panicked"]),
         HostTest::Web => host_web_test(env),
+        HostTest::Pkg => host_cargo_test(env, "user/lib/pkg", &["--", "--nocapture"], &["test result", "FAILED", "panicked", "dospkg:"]),
         HostTest::Aml => host_aml_test(env),
         HostTest::Crypto => host_crypto_test(env),
         HostTest::Kaslr => host_kaslr_test(env),
@@ -4057,7 +4089,7 @@ fn host_static_analysis(env: &Env) -> Result<bool, String> {
     let cargo = env.cargo()?;
     let clippy_dir = env.build.join("clippy");
     let cargo_env = env.cargo_env_pairs();
-    let standalone: [(&str, &[&str]); 16] = [
+    let standalone: [(&str, &[&str]); 17] = [
         ("kernel/rust", &[]),
         ("kernel/aml", &["--all-targets"]),
         ("user/lib/audio", &["--all-targets"]),
@@ -4070,6 +4102,7 @@ fn host_static_analysis(env: &Env) -> Result<bool, String> {
         ("user/lib/app", &["--all-targets"]),
         ("user/lib/vk", &["--all-targets"]),
         ("user/lib/web", &["--all-targets"]),
+        ("user/lib/pkg", &["--all-targets"]),
         ("user/lib/crypto", &["--all-targets"]),
         ("user/lib/fs", &["--all-targets"]),
         ("user/lib/dman", &["--all-targets"]),

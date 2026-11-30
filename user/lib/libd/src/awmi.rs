@@ -50,6 +50,11 @@ pub const OP_APP_REGISTER: u32 = 906;
 pub const APP_FLAG_PINNED: u64 = 1;
 /// Set when a pin/unpin came from an explicit user action (Settings / taskbar) rather than manifest defaults.
 pub const APP_FLAG_USER_PIN: u64 = 2;
+/// `awmi.window` (focused window only): set UTF-8 system clipboard text (up to `MAX_CLIPBOARD` bytes).
+pub const OP_CLIPBOARD_SET: u32 = 907;
+/// `awmi.window` (focused window only): read UTF-8 system clipboard text.
+pub const OP_CLIPBOARD_GET: u32 = 908;
+pub const MAX_CLIPBOARD: usize = 16 * 1024;
 
 // ---- compositor -> window client (events, txid 0) -----------------------------------------------
 
@@ -104,6 +109,10 @@ pub const OP_SETTINGS: u32 = 934;
 pub const SET_THEME: u64 = 1;
 pub const SET_TEXT_SCALE: u64 = 2;
 pub const SET_MOTION: u64 = 4;
+pub const SET_ACCENT: u64 = 8;
+pub const SET_BACKDROP: u64 = 16;
+pub const SET_GAPS: u64 = 32;
+pub const SET_DOCK: u64 = 64;
 /// `awmi.admin`: configure display mode, VRR, HDR, confirmation, or per-output scale on an output:
 /// `a` = adapter_id | (subop `DISPLAY_SET_*` << 32).
 pub const OP_SET_DISPLAY: u32 = 936;
@@ -268,6 +277,42 @@ pub fn set_title(ep: Handle, id: u32, title: &[u8]) -> Result<(), i64> {
 
 pub fn destroy(ep: Handle, id: u32) -> Result<(), i64> {
     simple(ep, OP_DESTROY, u64::from(id), 0, &[]).map(|_| ())
+}
+
+/// Set the system UTF-8 clipboard from the currently focused window (`awmi.window`).
+#[cfg(feature = "alloc")]
+pub fn clipboard_set(ep: Handle, text: &[u8]) -> Result<(), i64> {
+    if ep == 0 {
+        return Err(sys::ERR_BAD_HANDLE);
+    }
+    let len = text.len().min(MAX_CLIPBOARD);
+    let mut req = alloc::vec![0u8; HEADER + len];
+    Header { txid: 0, op: OP_CLIPBOARD_SET, status: 0, a: len as u64, b: 0 }.put(&mut req);
+    req[HEADER..].copy_from_slice(&text[..len]);
+    let mut rep = [0u8; HEADER];
+    let n = sys::channel_call(ep, &req, &mut rep, CALL_TIMEOUT_NS)? as usize;
+    let h = Header::get(&rep[..n]).ok_or(sys::ERR_INVALID_ARGS)?;
+    if h.status != 0 {
+        return Err(i64::from(h.status));
+    }
+    Ok(())
+}
+
+/// Read the system UTF-8 clipboard from the currently focused window (`awmi.window`).
+#[cfg(feature = "alloc")]
+pub fn clipboard_get(ep: Handle) -> Result<alloc::vec::Vec<u8>, i64> {
+    if ep == 0 {
+        return Err(sys::ERR_BAD_HANDLE);
+    }
+    let mut req = [0u8; HEADER];
+    Header { txid: 0, op: OP_CLIPBOARD_GET, status: 0, a: 0, b: 0 }.put(&mut req);
+    let mut rep = alloc::vec![0u8; HEADER + MAX_CLIPBOARD];
+    let n = sys::channel_call(ep, &req, &mut rep, CALL_TIMEOUT_NS)? as usize;
+    let h = Header::get(&rep[..n]).ok_or(sys::ERR_INVALID_ARGS)?;
+    if h.status != 0 {
+        return Err(i64::from(h.status));
+    }
+    Ok(rep[HEADER..n].to_vec())
 }
 
 /// The shipped fonts: a read-only mapping of the font pack (programs keep it for their life).
@@ -458,6 +503,8 @@ pub struct Status {
     pub input_pointer: u32,
     /// Theme | text scale << 8 | reduce motion << 24 (as `EVT_SETTINGS`).
     pub settings: u32,
+    /// Full 64-bit packed `UiSettings` (accent, backdrop, window gaps, dock options).
+    pub settings_u64: u64,
     pub launcher_open: bool,
     /// The vector fonts are loaded.
     pub fonts: bool,
@@ -491,6 +538,7 @@ impl Status {
             input_keys: u32_at(48),
             input_pointer: u32_at(52),
             settings: u32_at(56),
+            settings_u64: u64::from(u32_at(56)),
             launcher_open: b[60] != 0,
             fonts: b[61] != 0,
             apps: b[62],
@@ -501,8 +549,12 @@ impl Status {
 
 pub fn status(ep: Handle) -> Result<Status, i64> {
     let mut rep = [0u8; HEADER + STATUS_BYTES];
-    let (_, n) = call(ep, OP_STATUS, 0, 0, &[], None, &mut rep)?;
-    Status::decode(&rep[HEADER..n]).ok_or(sys::ERR_INVALID_ARGS)
+    let (h, n) = call(ep, OP_STATUS, 0, 0, &[], None, &mut rep)?;
+    let mut st = Status::decode(&rep[HEADER..n]).ok_or(sys::ERR_INVALID_ARGS)?;
+    if h.b != 0 {
+        st.settings_u64 = h.b;
+    }
+    Ok(st)
 }
 
 /// One window as the test hook reports it (`OP_TEST_WINDOWS`; 128 bytes on the wire).

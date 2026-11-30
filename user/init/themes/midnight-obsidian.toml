@@ -1,0 +1,43 @@
+# D-OS theme: Midnight Obsidian. Installed as sys:/themes/midnight-obsidian.toml; docs/ui.md.
+# True deep obsidian surfaces with crisp hairlines and Discrete Blue accent.
+name = "Midnight Obsidian"
+
+[colors]
+desktop_bg = "#07080C"
+desktop_subtle = "#0B0D13"
+title_active = "#11131B"
+title_inactive = "#0C0E14"
+client_bg = "#0A0C12"
+surface_raised = "#151822"
+input_bg = "#080A0F"
+border_active = "#363D57"
+border_inactive = "#1D2130"
+border_sandbox = "#B87E24"
+accent = "#566087"
+accent_hover = "#616C98"
+accent_pressed = "#485070"
+accent_ring = "#838EB9"
+accent_strong = "#A7B0D2"
+snap_preview_fill = "#38566087"
+snap_preview_border = "#CC838EB9"
+dock_bg = "#E20D0F16"
+dock_border = "#E0262B3D"
+dock_pill_active = "#EC1E2334"
+dock_pill_idle = "#96141722"
+text_primary = "#E8EAF2"
+text_muted = "#8C92A8"
+text_on_accent = "#FFFFFF"
+trust_system = "#838EB9"
+trust_native = "#A8ADBA"
+trust_sandbox = "#E5A93B"
+ind_mic_live = "#34D399"
+ind_alert_red = "#EF4444"
+btn_hover = "#CC23283A"
+btn_close_hover = "#D8C03939"
+status_ok = "#7CC69D"
+status_off = "#585E73"
+overlay_dim = "#78040508"
+
+[metrics]
+focus_ring = 1
+radius = 8

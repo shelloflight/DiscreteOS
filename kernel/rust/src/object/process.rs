@@ -470,6 +470,15 @@ impl Process {
         self.get_vmo(h, Rights::WRITE)?.0.write(off, data)
     }
 
+    /// A copy of `[off, off + len)` of a VMO (only its committed pages are copied), charged to
+    /// this process. Needs `READ` on the source. The copy is a fresh writable RAM VMO.
+    pub fn vmo_clone(&self, h: Handle, off: u64, len: u64) -> KResult<Handle> {
+        self.check_alive()?;
+        let (src, _) = self.get_vmo(h, Rights::READ)?;
+        let v = src.clone_range(&self.acct, off, len)?;
+        self.add(Object::Vmo(v), default_rights(ObjType::Vmo))
+    }
+
     pub fn vmo_size(&self, h: Handle) -> KResult<u64> {
         Ok(self.get_vmo(h, Rights::NONE)?.0.size())
     }

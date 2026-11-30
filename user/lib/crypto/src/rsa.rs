@@ -228,6 +228,29 @@ pub fn verify_pkcs1(key: &PublicKey, hash: Hash, msg: &[u8], sig: &[u8]) -> bool
     em[0] == 0 && em[1] == 1 && em[2..2 + ps].iter().all(|&b| b == 0xFF) && em[2 + ps] == 0 && &em[3 + ps..3 + ps + prefix.len()] == prefix && &em[k - digest.len()..] == digest
 }
 
+const DIGEST_INFO_SHA1: &[u8] = &[0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14];
+
+/// PKCS #1 v1.5 verification of `sig` over a SHA-1 `digest` computed by the caller (streamed).
+/// Only for legacy formats signed that way (Alpine package indexes); never for new signatures.
+pub fn verify_pkcs1_sha1_digest(key: &PublicKey, digest: &[u8; 20], sig: &[u8]) -> bool {
+    let k = key.size();
+    if sig.len() != k {
+        return false;
+    }
+    let mut em = [0u8; MAX_BYTES];
+    if key.public_op(sig, &mut em[..k]).is_none() {
+        return false;
+    }
+    let prefix = DIGEST_INFO_SHA1;
+    let t = prefix.len() + digest.len();
+    if k < t + 11 {
+        return false;
+    }
+    let ps = k - t - 3;
+    let em = &em[..k];
+    em[0] == 0 && em[1] == 1 && em[2..2 + ps].iter().all(|&b| b == 0xFF) && em[2 + ps] == 0 && &em[3 + ps..3 + ps + prefix.len()] == prefix && &em[k - 20..] == digest
+}
+
 /// MGF1 with SHA-256: xor the mask into `out`.
 fn mgf1_xor(seed: &[u8], out: &mut [u8]) {
     mgf1_xor_hash(Hash::Sha256, seed, out);

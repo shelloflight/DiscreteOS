@@ -1,0 +1,15 @@
+kind = "app"
+name = "compat"
+title = "Compatible Apps"
+version = "1.0.0"
+binary = "compat.dx"
+description = "Install and run Linux programs (verified Alpine Linux packages) in one step"
+pinned = false
+
+[permissions]
+required = ["window", "net:client", "files:read", "files:write", "apps:admin"]
+
+[quota]
+memory = "192M"
+handles = 256
+threads = 8

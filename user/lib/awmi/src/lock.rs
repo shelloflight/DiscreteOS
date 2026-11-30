@@ -6,6 +6,7 @@
 
 use crate::dock::DockTrayState;
 use crate::geom::{Point, Rect};
+use crate::launcher::PowerAction;
 use crate::pixel::Canvas;
 use crate::proto::sanitize_label;
 use crate::text::{TextRender, TextRole};
@@ -106,6 +107,19 @@ pub enum LockOutcome {
     Changed,
     /// User pressed Enter or clicked Unlock for `identity_id`.
     Submit { identity_id: u32 },
+    /// User clicked the keyboard layout pill to cycle layouts.
+    CycleKeyboard,
+    /// User clicked a corner power control (Sleep / Reboot / Power Off).
+    Power(PowerAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockHover {
+    None,
+    Unlock,
+    Identity(usize),
+    KbdPill,
+    Power(usize),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -115,6 +129,8 @@ struct LockRects {
     unlock_btn: Rect,
     id_pills: [Rect; MAX_LOCK_IDENTITIES],
     id_count: usize,
+    kbd_pill: Rect,
+    power_btns: [Rect; 3],
 }
 
 /// Compositor lock/login screen state (zero heap allocation, zero unsafe).
@@ -131,6 +147,8 @@ pub struct LockScreen {
     error_len: usize,
     pub tpm_present: bool,
     pub lang_id: u8,
+    pub kbd_id: u8,
+    hover: LockHover,
 }
 
 impl Default for LockScreen {
@@ -154,11 +172,27 @@ impl LockScreen {
             error_len: 0,
             tpm_present: false,
             lang_id: 0,
+            kbd_id: 0,
+            hover: LockHover::None,
         }
     }
 
     pub fn set_language(&mut self, lang_id: u8) {
         self.lang_id = lang_id.min(4);
+    }
+
+    pub fn set_keyboard(&mut self, kbd_id: u8) {
+        self.kbd_id = kbd_id.min(4);
+    }
+
+    pub const fn kbd_code(kbd_id: u8) -> &'static [u8] {
+        match kbd_id {
+            1 => b"UK",
+            2 => b"DE",
+            3 => b"FR",
+            4 => b"ES",
+            _ => b"US",
+        }
     }
 
     /// Replace the identity list shown on the lock/login screen and select `active_id`.
@@ -288,15 +322,18 @@ impl LockScreen {
     }
 
     fn layout(&self, out_w: u32, out_h: u32, line_h: u32) -> LockRects {
-        let card_w = 440u32.min(out_w.saturating_sub(32)).max(240.min(out_w));
+        let card_w = 420u32.min(out_w.saturating_sub(32)).max(240.min(out_w));
         let show_switcher = self.mode == LockMode::Login && self.count > 1;
         let switcher_h = if show_switcher { line_h + 18 } else { 0 };
-        let field_h = (line_h + 22).max(38);
-        let btn_h = (line_h + 18).max(36);
-        let foot_h = if self.error_len > 0 { 30 } else { 0 };
-        let card_h = (122 + switcher_h + field_h + btn_h + foot_h).min(out_h.saturating_sub(64).max(160));
+        let field_h = (line_h + 22).max(40);
+        let btn_h = (line_h + 18).max(38);
+        let foot_h = if self.error_len > 0 { 28 } else { 0 };
+        // Place the passphrase field cleanly across vertical center (out_h / 2) with room above for the ambient clock.
+        let header_h = 88 + switcher_h;
+        let card_h = (header_h + field_h + btn_h + 38 + foot_h).min(out_h.saturating_sub(64).max(180));
         let cx = (out_w.saturating_sub(card_w) / 2) as i32;
-        let cy = (out_h.saturating_sub(card_h) / 2) as i32;
+        let cy = ((out_h as i32) / 2 - header_h as i32 - (field_h as i32) / 2)
+            .clamp(56, (out_h.saturating_sub(card_h + 48)) as i32);
         let card = Rect::new(cx, cy, card_w, card_h);
 
         let mut id_pills = [Rect::EMPTY; MAX_LOCK_IDENTITIES];
@@ -307,37 +344,72 @@ impl LockScreen {
             let total_w = card_w.saturating_sub(48);
             let pw = (total_w.saturating_sub(gap * (n as u32).saturating_sub(1))) / n.max(1) as u32;
             for (i, slot) in id_pills.iter_mut().enumerate().take(n) {
-                *slot = Rect::new(cx + 24 + (i as u32 * (pw + gap)) as i32, cy + 72, pw, line_h + 12);
+                *slot = Rect::new(cx + 24 + (i as u32 * (pw + gap)) as i32, cy + 78, pw, line_h + 12);
             }
             id_count = n;
         }
-        let fy = cy + 80 + switcher_h as i32;
+        let fy = cy + header_h as i32;
         let field = Rect::new(cx + 24, fy, card_w.saturating_sub(48), field_h);
-        let unlock_btn = Rect::new(cx + 24, fy + field_h as i32 + 16, card_w.saturating_sub(48), btn_h);
-        LockRects { card, field, unlock_btn, id_pills, id_count }
+        let unlock_btn = Rect::new(cx + 24, fy + field_h as i32 + 14, card_w.saturating_sub(48), btn_h);
+
+        // Top-right keyboard layout pill (to the left of TPM badge).
+        let pill_h = (line_h + 10).max(26);
+        let kbd_w = 48u32;
+        let kbd_pill = Rect::new(out_w as i32 - 122 - kbd_w as i32, 18, kbd_w, pill_h);
+
+        // Bottom-right corner power controls: Rest / Reboot / Off.
+        let p_h = (line_h + 12).max(28);
+        let p_y = out_h as i32 - p_h as i32 - 20;
+        let mut rx = out_w as i32 - 20;
+        let widths = [58u32, 68, 56]; // Off, Reboot, Rest (right to left)
+        let mut power_btns = [Rect::EMPTY; 3];
+        // Index 0 = Sleep (Rest), 1 = Reboot, 2 = Off (left to right)
+        rx -= widths[0] as i32;
+        power_btns[2] = Rect::new(rx, p_y, widths[0], p_h);
+        rx -= 8 + widths[1] as i32;
+        power_btns[1] = Rect::new(rx, p_y, widths[1], p_h);
+        rx -= 8 + widths[2] as i32;
+        power_btns[0] = Rect::new(rx, p_y, widths[2], p_h);
+
+        LockRects { card, field, unlock_btn, id_pills, id_count, kbd_pill, power_btns }
     }
 
-    /// Process a left click in primary-output coordinates while locked.
+    /// Process pointer movement and left clicks in primary-output coordinates while locked.
     pub fn pointer(&mut self, local: Point, left_pressed: bool, out_w: u32, out_h: u32, line_h: u32) -> LockOutcome {
-        if !left_pressed {
-            return LockOutcome::None;
-        }
         let r = self.layout(out_w, out_h, line_h);
-        for (i, pill) in r.id_pills.iter().enumerate().take(r.id_count) {
-            if pill.contains_point(local) {
+        let mut next_hover = LockHover::None;
+        if r.unlock_btn.contains_point(local) {
+            next_hover = LockHover::Unlock;
+        } else if r.kbd_pill.contains_point(local) {
+            next_hover = LockHover::KbdPill;
+        } else if let Some(i) = r.id_pills[..r.id_count].iter().position(|p| p.contains_point(local)) {
+            next_hover = LockHover::Identity(i);
+        } else if let Some(i) = r.power_btns.iter().position(|p| p.contains_point(local)) {
+            next_hover = LockHover::Power(i);
+        }
+        let hover_changed = next_hover != self.hover;
+        self.hover = next_hover;
+
+        if !left_pressed {
+            return if hover_changed { LockOutcome::Changed } else { LockOutcome::None };
+        }
+        match next_hover {
+            LockHover::Identity(i) => {
                 if self.selected != i {
                     self.selected = i;
                     self.clear_passphrase();
                     self.error_len = 0;
                     return LockOutcome::Changed;
                 }
-                return LockOutcome::None;
+                LockOutcome::None
             }
+            LockHover::Unlock => LockOutcome::Submit { identity_id: self.current_id() },
+            LockHover::KbdPill => LockOutcome::CycleKeyboard,
+            LockHover::Power(0) => LockOutcome::Power(PowerAction::Sleep),
+            LockHover::Power(1) => LockOutcome::Power(PowerAction::Reboot),
+            LockHover::Power(2) => LockOutcome::Power(PowerAction::Off),
+            _ => if hover_changed { LockOutcome::Changed } else { LockOutcome::None },
         }
-        if r.unlock_btn.contains_point(local) {
-            return LockOutcome::Submit { identity_id: self.current_id() };
-        }
-        LockOutcome::None
     }
 
     /// Context-aware cursor shape for primary-output local position `local` while locked.
@@ -347,7 +419,9 @@ impl LockScreen {
             return crate::pixel::CursorKind::Text;
         }
         if r.unlock_btn.contains_point(local)
+            || r.kbd_pill.contains_point(local)
             || r.id_pills[..r.id_count].iter().any(|p| p.contains_point(local))
+            || r.power_btns.iter().any(|p| p.contains_point(local))
         {
             return crate::pixel::CursorKind::Pointer;
         }
@@ -368,7 +442,7 @@ impl LockScreen {
         }
     }
 
-    /// Render the unforgeable lock/login screen covering 100% of `output`.
+    /// Render the unforgeable Minimal Ambient Greeter covering 100% of `output`.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
@@ -380,25 +454,68 @@ impl LockScreen {
         is_primary: bool,
         line_h: u32,
     ) {
+        self.render_with_backdrop(canvas, clip, theme, text, tray, is_primary, line_h, None);
+    }
+
+    /// Render the unforgeable Minimal Ambient Greeter with an optional cached procedural backdrop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_backdrop(
+        &self,
+        canvas: &mut Canvas<'_>,
+        clip: Rect,
+        theme: &Theme,
+        text: &mut dyn TextRender,
+        tray: &DockTrayState,
+        is_primary: bool,
+        line_h: u32,
+        backdrop: Option<(&[u32], u32, u32)>,
+    ) {
         let out = canvas.bounds();
-        // Opaque desktop background across 100% of the output: zero window pixels can ever show through.
-        canvas.fill_rect(clip, out, theme.desktop_bg);
+        // Opaque backdrop across 100% of the output: zero client window pixels can ever show through.
+        if let Some((bg, bw, bh)) = backdrop
+            && bw == out.w
+            && bh == out.h
+        {
+            canvas.blit_backdrop(clip, bg, bw, bh);
+            // Subtle dim veil for clean contrast behind ambient clock and auth card.
+            if theme.focus_ring < 2 {
+                canvas.fill_rect(clip, out, (0x34 << 24) | (theme.desktop_bg & 0x00FF_FFFF));
+            }
+        } else {
+            canvas.fill_rect(clip, out, theme.desktop_bg);
+        }
 
-        // Top unforgeable compositor security banner.
-        let bar_h = (line_h + 18).max(36);
-        let bar = Rect::new(0, 0, out.w, bar_h);
-        canvas.fill_rect(clip, bar, theme.title_active);
-        canvas.fill_rect(clip, Rect::new(0, bar_h as i32 - 1, out.w, 1), theme.accent_ring);
-        let mid_y = (bar_h / 2) as i32;
-        canvas.fill_circle(clip, 18, mid_y, 5, theme.trust_system);
-        text.draw(canvas, clip, 32, mid_y, b"D-OS", TextRole::Title, theme.text_primary, out.w / 2);
+        // Minimal corner header: D-OS trust mark top-left; Keyboard + TPM 2.0 pills top-right.
+        let r = self.layout(out.w, out.h, line_h);
+        let top_mid = r.kbd_pill.y + (r.kbd_pill.h / 2) as i32;
+        canvas.fill_circle(clip, 24, top_mid, 4, theme.trust_system);
+        text.draw(canvas, clip, 36, top_mid, b"D-OS", TextRole::Title, theme.text_primary, 120);
 
-        // TPM 2.0 status badge (colour-coded by hardware & sealing state) + UTC clock on the right.
         let tpm_label = b"TPM 2.0";
         let tpm_color = self.tpm_badge_color(theme);
-        let badge_w = text.measure(tpm_label, TextRole::Small);
-        let mut right_x = out.w as i32 - 16;
-        if tray.clock_valid {
+        let tpm_pill = Rect::new(out.w as i32 - 110, r.kbd_pill.y, 92, r.kbd_pill.h);
+        let pill_bg = if theme.focus_ring >= 2 { theme.surface_raised } else { theme.dock_bg };
+        canvas.fill_rounded_rect(clip, tpm_pill, tpm_pill.h / 2, pill_bg, theme.dock_border);
+        canvas.fill_circle(clip, tpm_pill.x + 12, top_mid, 3, tpm_color);
+        text.draw(canvas, clip, tpm_pill.x + 22, top_mid, tpm_label, TextRole::Small, tpm_color, tpm_pill.w.saturating_sub(26));
+
+        if !is_primary {
+            let msg = b"Display locked";
+            let mw = text.measure(msg, TextRole::Body);
+            text.draw(canvas, clip, (out.w.saturating_sub(mw) / 2) as i32, (out.h / 2) as i32, msg, TextRole::Body, theme.text_muted, out.w);
+            return;
+        }
+
+        // Clickable keyboard layout pill.
+        let kbd_fill = if self.hover == LockHover::KbdPill { theme.btn_hover } else { pill_bg };
+        let kbd_border = if self.hover == LockHover::KbdPill { theme.accent_ring } else { theme.dock_border };
+        canvas.fill_rounded_rect(clip, r.kbd_pill, r.kbd_pill.h / 2, kbd_fill, kbd_border);
+        let klbl = Self::kbd_code(self.kbd_id);
+        let kw = text.measure(klbl, TextRole::Small);
+        text.draw(canvas, clip, r.kbd_pill.x + (r.kbd_pill.w.saturating_sub(kw) / 2) as i32, top_mid, klbl, TextRole::Small, theme.text_primary, r.kbd_pill.w);
+
+        // Oversized centered ambient clock above the auth card.
+        if tray.clock_valid && r.card.y > 90 {
             let clk = [
                 b'0' + (tray.hour / 10),
                 b'0' + (tray.hour % 10),
@@ -406,47 +523,57 @@ impl LockScreen {
                 b'0' + (tray.minute / 10),
                 b'0' + (tray.minute % 10),
             ];
-            let cw = text.measure(&clk, TextRole::Title);
-            right_x -= cw as i32;
-            text.draw(canvas, clip, right_x, mid_y, &clk, TextRole::Title, theme.text_primary, cw + 4);
-            right_x -= 16;
-        }
-        right_x -= badge_w as i32;
-        if right_x > 120 {
-            text.draw(canvas, clip, right_x, mid_y, tpm_label, TextRole::Small, tpm_color, badge_w + 4);
+            let cw = text.measure(&clk, TextRole::Hero);
+            let clk_y = (r.card.y - 52).max(58);
+            text.draw(canvas, clip, (out.w.saturating_sub(cw) / 2) as i32, clk_y, &clk, TextRole::Hero, theme.text_primary, out.w);
         }
 
-        if !is_primary {
-            let msg = b"Secondary display locked";
-            let mw = text.measure(msg, TextRole::Body);
-            text.draw(canvas, clip, (out.w.saturating_sub(mw) / 2) as i32, (out.h / 2) as i32, msg, TextRole::Body, theme.text_muted, out.w);
-            return;
+        // Centered floating authentication card with layered elevation shadow.
+        let card_r = theme.radius + 6;
+        if theme.focus_ring < 2 {
+            canvas.draw_shadow(clip, r.card, card_r, 5, 110);
         }
-
-        // Centered authentication card on the primary output.
-        let r = self.layout(out.w, out.h, line_h);
-        canvas.fill_rounded_rect(clip, r.card, theme.radius + 6, theme.surface_raised, theme.accent_ring);
+        let card_bg = if theme.focus_ring >= 2 { theme.surface_raised } else { theme.dock_bg };
+        canvas.fill_rounded_rect(clip, r.card, card_r, card_bg, theme.border_active);
         if theme.focus_ring > 1 {
-            canvas.fill_rounded_rect(clip, r.card.inset(1), theme.radius + 5, 0, theme.accent_ring);
+            canvas.fill_rounded_rect(clip, r.card.inset(1), card_r.saturating_sub(1), 0, theme.accent_ring);
         }
 
+        // User monogram avatar circle + Display name + localized reason subtitle.
         let id = self.selected_identity();
         let name_label = id.map_or(b"Local User".as_slice(), |i| i.display_bytes());
-        text.draw(canvas, clip, r.card.x + 24, r.card.y + 30, name_label, TextRole::Large, theme.text_primary, r.card.w.saturating_sub(48));
-        text.draw(canvas, clip, r.card.x + 24, r.card.y + 54, self.reason.label_for(self.lang_id), TextRole::Small, theme.text_muted, r.card.w.saturating_sub(48));
+        let av_cx = r.card.x + 42;
+        let av_cy = r.card.y + 42;
+        canvas.fill_circle(clip, av_cx, av_cy, 18, theme.accent);
+        let initial = [name_label.first().copied().unwrap_or(b'U').to_ascii_uppercase()];
+        let iw = text.measure(&initial, TextRole::Large);
+        text.draw(canvas, clip, av_cx - (iw as i32) / 2, av_cy, &initial, TextRole::Large, theme.text_on_accent, 24);
+
+        let text_x = r.card.x + 72;
+        let text_w = r.card.w.saturating_sub(96);
+        text.draw(canvas, clip, text_x, r.card.y + 33, name_label, TextRole::Large, theme.text_primary, text_w);
+        text.draw(canvas, clip, text_x, r.card.y + 55, self.reason.label_for(self.lang_id), TextRole::Small, theme.text_muted, text_w);
 
         // Optional identity selector pills in Login mode.
         for (i, pill) in r.id_pills.iter().enumerate().take(r.id_count) {
             let sel = i == self.selected;
-            let fill = if sel { theme.accent } else { theme.input_bg };
+            let hov = self.hover == LockHover::Identity(i);
+            let fill = if sel {
+                theme.accent
+            } else if hov {
+                theme.btn_hover
+            } else {
+                theme.input_bg
+            };
+            let border = if sel || hov { theme.accent_ring } else { theme.border_inactive };
             let fg = if sel { theme.text_on_accent } else { theme.text_primary };
-            canvas.fill_rounded_rect(clip, *pill, theme.radius, fill, theme.border_active);
+            canvas.fill_rounded_rect(clip, *pill, theme.radius, fill, border);
             let lbl = self.identities[i].name_bytes();
             let lw = text.measure(lbl, TextRole::Small).min(pill.w.saturating_sub(12));
             text.draw(canvas, clip, pill.x + (pill.w.saturating_sub(lw) / 2) as i32, pill.y + (pill.h / 2) as i32, lbl, TextRole::Small, fg, lw + 2);
         }
 
-        // Masked passphrase field.
+        // Masked passphrase field with crisp circular dots.
         canvas.fill_rounded_rect(clip, r.field, theme.radius, theme.input_bg, theme.accent_ring);
         let fy = r.field.y + (r.field.h / 2) as i32;
         if self.pass_len == 0 {
@@ -467,17 +594,26 @@ impl LockScreen {
             };
             text.draw(canvas, clip, r.field.x + 12, fy, ph, TextRole::Body, theme.text_muted, r.field.w.saturating_sub(24));
         } else {
-            let dots = [b'*'; 48];
             let shown = core::str::from_utf8(&self.pass[..self.pass_len])
                 .map_or(self.pass_len, |s| s.chars().count())
-                .min(dots.len());
-            let used = text.draw(canvas, clip, r.field.x + 12, fy, &dots[..shown], TextRole::Large, theme.text_primary, r.field.w.saturating_sub(28));
-            let cx = r.field.x + 14 + used as i32;
+                .min(28);
+            let step = 11i32;
+            let mut dx = r.field.x + 16;
+            let max_x = r.field.x + r.field.w as i32 - 20;
+            for _ in 0..shown {
+                if dx + 4 > max_x {
+                    break;
+                }
+                canvas.fill_circle(clip, dx, fy, 3, theme.text_primary);
+                dx += step;
+            }
+            let cx = dx.min(max_x);
             canvas.fill_rect(clip, Rect::new(cx, fy - (line_h as i32 / 2) + 2, 2, line_h.saturating_sub(4).max(6)), theme.accent_ring);
         }
 
-        // Primary Unlock / Sign In button.
-        canvas.fill_rounded_rect(clip, r.unlock_btn, theme.radius, theme.accent, 0);
+        // Primary Unlock / Sign In button with hover highlight.
+        let btn_fill = if self.hover == LockHover::Unlock { theme.accent_hover } else { theme.accent };
+        canvas.fill_rounded_rect(clip, r.unlock_btn, theme.radius, btn_fill, 0);
         let btn_lbl = if self.mode == LockMode::Login {
             match self.lang_id {
                 2 => b"Anmelden".as_slice(),
@@ -507,8 +643,24 @@ impl LockScreen {
 
         // Error message below button when authentication fails.
         if self.error_len > 0 {
-            let foot_y = r.unlock_btn.y + r.unlock_btn.h as i32 + 22;
+            let foot_y = r.unlock_btn.y + r.unlock_btn.h as i32 + 20;
             text.draw(canvas, clip, r.card.x + 24, foot_y, self.error_bytes(), TextRole::Small, theme.ind_alert_red, r.card.w.saturating_sub(48));
+        }
+
+        // Bottom-right corner power pills (Rest / Reboot / Off).
+        let p_labels: [&[u8]; 3] = [b"Rest", b"Reboot", b"Off"];
+        for (i, (&pb, &pl)) in r.power_btns.iter().zip(p_labels.iter()).enumerate() {
+            let hov = self.hover == LockHover::Power(i);
+            let fill = if hov {
+                if i == 2 { theme.btn_close_hover } else { theme.btn_hover }
+            } else {
+                pill_bg
+            };
+            let border = if hov { theme.accent_ring } else { theme.dock_border };
+            let fg = if hov && i == 2 { theme.text_on_accent } else { theme.text_muted };
+            canvas.fill_rounded_rect(clip, pb, pb.h / 2, fill, border);
+            let pw = text.measure(pl, TextRole::Small);
+            text.draw(canvas, clip, pb.x + (pb.w.saturating_sub(pw) / 2) as i32, pb.y + (pb.h / 2) as i32, pl, TextRole::Small, fg, pb.w);
         }
     }
 }

@@ -1,6 +1,7 @@
 # D-OS core native GUI applications (packaged as signed `.dapp` bundles):
 # File Manager (`files.dapp`), Text Editor (`editor.dapp`), Browser (`browse.dapp`),
-# Settings (`settings.dapp`), System Monitor (`sysmon.dapp`), and Install D-OS (`oobe.dapp`).
+# Settings (`settings.dapp`), System Monitor (`sysmon.dapp`), Install D-OS (`oobe.dapp`), and
+# Compatible Apps (`compat.dapp`).
 # Terminal (`terminal.dapp`) is built from `user/awmi`.
 [package]
 name = "apps"
@@ -10,7 +11,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [package.metadata.dos]
-dx = ["files", "editor", "settings", "sysmon", "oobe", "browse"]
+dx = ["files", "editor", "settings", "sysmon", "oobe", "browse", "compat"]
 vendor_libs = ["dosjs"]
 
 [lib]
@@ -30,6 +31,7 @@ dosaudio = { path = "../lib/audio" }
 dosnet = { path = "../lib/net" }
 doscrypt = { path = "../lib/crypto" }
 dosweb = { path = "../lib/web" }
+dospkg = { path = "../lib/pkg" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

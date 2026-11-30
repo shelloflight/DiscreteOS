@@ -9,12 +9,13 @@ capability: it can only execute binaries whose Ed25519 signature the kernel veri
 `DRES` resource pack codec, manifest parser, permission ledger), `user/lib/web` (`dosweb`: `no_std`, `#![forbid(unsafe_code)]` URL parser, DEFLATE/GZIP/zlib
 decompressor, HTTP/1.1 Keep-Alive GET/POST + session cookie jar, mutable DOM tree, box/flex CSS
 cascade with custom properties, 2D box/flex/table layout engine, PNG/BMP/GIF/JPEG image decoders),
+`user/lib/pkg` (`dospkg`: `no_std`, streaming GZIP/tar, Alpine `APKINDEX` resolver, and RSA/SHA-1/SHA-256 package trust-chain verifier),
 `vendor/dosjs/` (freestanding C17 strict-W^X ES6+ JavaScript engine with step and memory budgets),
 `user/appmgr/` (`appmgr.dsvc`), `user/init/services/appmgr.dman`,
 `user/lib/libd/src/appmgr.rs`, `user/lib/awmi/src/perm.rs` (compositor permission prompt),
-`user/apps/` (`files`, `editor`, `browse`, `settings`, `sysmon`, `oobe`, manifests in
+`user/apps/` (`files`, `editor`, `browse`, `settings`, `sysmon`, `oobe`, `compat`, manifests in
 `user/apps/manifests/`), `user/awmi/src/console.rs` (`terminal.dapp`).
-**Tests:** `app-host`, `web-host`, `apps-virtio`.
+**Tests:** `app-host`, `web-host`, `pkg-host`, `apps-virtio`.
 
 ## `.dapp` v1 bundle format
 
@@ -108,18 +109,19 @@ threads = 4
 
 ## Core native apps (`sys:/apps/*.dapp`)
 
-All seven shipped desktop applications are signed `.dapp` bundles built from in-tree `dosui` /
+All eight shipped desktop applications are signed `.dapp` bundles built from in-tree `dosui` /
 D-AWMI code and registered with the compositor launcher and dock via `awmi.launcher`:
 
 | Bundle | Title | Pinned / Autostart | Role & capabilities |
 |---|---|---|---|
-| `terminal.dapp` | **Terminal** | pinned, autostart | Graphical terminal (`console.dx`) attached to `terminal.view`; shares session history and scrollback with the text console. |
-| `files.dapp` | **Files** | pinned | File Manager (`files.dx`): browse `/home` (and `/data` for Operator) with double-click / Enter directory navigation, parent navigation, folder summary & scrollable file preview inspector, create folder/file, delete (requires `files:write`), live namespace indicator, and direct double-click **Run App** / **Keep in Launcher** support for Windows (`MZ`) and Linux (`\x7FELF`) executables via D-CMPL (`OP_RUN_FOREIGN` / `OP_KEEP_FOREIGN`). |
-| `editor.dapp` | **Text Editor** | launcher | Multiline monospace text editor (`editor.dx`, `dosui::textarea`): open/edit files in `/home`, save with `Ctrl+S` (prompts for `files:write` via compositor prompt; runs read-only if denied), unsaved indicator. |
-| `browse.dapp` | **Browser** | pinned | Native zero-`vmex` HTTPS/HTTP web browser and streaming file downloader (`browse.dx`, `dosweb` DOM/CSS/2D layout engine + sandboxed strict-W^X `vendor/dosjs` ES6+ JavaScript engine): uses a persistent HTTP/1.1 Keep-Alive + TLS 1.3 connection pool (ChaCha20-Poly1305 preferred, post-quantum `X25519MLKEM768`, shared `/sys/certs/roots.der`, 0 ms socket liveness probe and instant fresh-connection failover on stale pooled sockets, 1.8 s sub-resource budget), clean minimal 2-row tab + address-bar chrome over `dosawmi::Canvas` + `dosfont`, multi-tab browsing, search engine switcher (DuckDuckGo / Brave / Wikipedia), centered proportional page & table layout, session cookies, external + inline CSS, interactive JS DOM/events/timers/`fetch()`, inline PNG/JPEG/BMP/GIF images, GET/POST forms, and streaming downloads to `/home/Downloads` (fallback `/data/Downloads`) with SHA-256 verification and one-click **Run** / **Keep as App**. |
-| `settings.dapp` | **Settings** | pinned | 6-tab system settings (`settings.dx`): **Display** (output selector, mode/Hz switching, VRR, HDR10, per-output scale via `awmi.admin` `OP_SET_DISPLAY`), **Appearance** (Dark Slate / High Contrast theme, 100–200% text scale, reduce motion), **Audio** (output selection, volume, mute/unmute, microphone gate; persisted in `/home/.dos/audio.toml`), **Network** (link/IP/DNS status, DHCP/static IPv4 & DNS editing; persisted in `/home/.dos/network.toml`), **Identity & Lock** (active identity, lock now, enroll passphrase, create non-root identity, idle timeout & lock-on-sleep/boot policy; persisted in `/home/.dos/identities.toml`), **Apps & Permissions** (list bundles, pin/unpin on taskbar, live grant/revoke permission toggles). |
-| `sysmon.dapp` | **System Monitor** | launcher | 4-tab live monitor (`sysmon.dx`): **Overview** (system summary & memory/handle/thread totals), **Services** (live service table + read-only kernel handle inspector via `MGR_OBJECTS`), **Apps** (installed `.dapp` bundles, verified status, running counts, granted permissions), **System Log** (live `log.read` viewer with level filter). |
-| `oobe.dapp` | **Install D-OS** | pinned & auto-launched (live media only; hidden once installed) | Unified Installer & First-Boot Setup (`oobe.dx`, `storage:admin` + reboot-only `manager.power-reboot`): auto-launches on live media (with a *Try Live Desktop* dismiss option) and walks through disk installation (Dual Boot / Whole Disk / confirmed Wipe & Repartition with partition management), live-applied Language & Keyboard layout (`en-US`/`en-GB`/`de-DE`/`fr-FR`/`es-ES` and `us`/`uk`/`de`/`fr`/`es` with interactive test field), Timezone (live clock offset), optional Network setup, optional non-root Account creation, and *Unplug USB & Reboot* (`OP_COMMIT_OOBE` writes all choices directly onto the installed `home` volume and enables boot login). Completely hidden from the dock, launcher, and app list once setup completes on an installed disk. |
+| `terminal.dapp` | **Terminal** | pinned, autostart | Graphical terminal (`console.dx`) attached to `terminal.view`: theme-aware ANSI palettes (dark, light, high-contrast), smooth 3-line wheel scrollback (`VIEW_SCROLL`) with scrollback indicator pill, drag cell selection + `Ctrl+Shift+C`/`V` system clipboard, and per-window font zoom (`Ctrl+=`/`-`/`0`). |
+| `files.dapp` | **Files** | pinned | File Manager (`files.dx`): Places sidebar with volume capacity bars, clickable path breadcrumbs, Back/Forward history, live filter (`Ctrl+F`), Name/Size/Type sort, inline image preview (PNG/JPEG/BMP/GIF) and binary hex inspector, double-click open in Text Editor (`appmgr::launch_with_arg`), inline Rename (`F2`), two-step Delete confirmation, and **Run App** / **Keep in Launcher** for Windows (`MZ`) and Linux (`\x7FELF`) executables via D-CMPL. |
+| `editor.dapp` | **Text Editor** | launcher | Multi-tab monospace text editor (`editor.dx`, up to 6 tabs): line numbers, live `Ln, Col` status, bounded Undo/Redo (`Ctrl+Z`/`Y`), inline Find & Replace (`Ctrl+F`), system clipboard (`Ctrl+C`/`X`/`V`), unsaved-changes confirmation, and read-only protection for binary or oversized (> 256 KiB) files. |
+| `browse.dapp` | **Browser** | pinned | Native zero-`vmex` HTTPS/HTTP web browser (`browse.dx`): persistent HTTP/1.1 Keep-Alive + TLS 1.3 pool (`X25519MLKEM768`, ChaCha20-Poly1305), sandboxed `dosjs` ES6+ engine, text-scale-responsive chrome, multi-tab browsing (`Ctrl+T`/`W`/`Tab`/`1–8`), bookmarks persisted to `/home/.dos/browse.toml`, clickable security popover (TLS info, JS toggle, clear cookies), inline Find-in-Page (`Ctrl+F`), per-tab zoom (`Ctrl+=`/`-`/`0`), system clipboard, and scrollable deduplicated downloads to `/home/Downloads`. |
+| `settings.dapp` | **Settings** | pinned | 7-tab system settings (`settings.dx`, `Ctrl+1–7`): **Display** (KMS modes with live 12s revert countdown, VRR, HDR10, per-output scale), **Appearance** (4 themes, 6 accents, 4 backdrops, window gaps, compact/auto-hide dock, text scale, reduce motion), **Language & Time** (live language, keyboard layout + test box, searchable timezone), **Audio**, **Network** (live RX/TX, DHCP/static IPv4 + DNS presets), **Identity & Lock** (user list, confirmed passphrase enrollment, lock policy), and **Apps & Permissions** (launch, pin, live grant/revoke). |
+| `sysmon.dapp` | **System Monitor** | launcher | 4-tab live monitor (`sysmon.dx`, `Ctrl+1–4`, configurable 1s/2s/5s interval + Pause/Resume): **Overview** (uptime, live memory-history sparkline, top memory consumers), **Services** (searchable/sortable service list + full scrollable read-only handle inspector), **Apps**, and **System Log** (incremental cursor-tracked log ring with level & text filters). |
+| `oobe.dapp` | **Install D-OS** | pinned & auto-launched (live media only; hidden once installed) | Unified Installer & First-Boot Setup (`oobe.dx`): visual step progress bar, non-blocking background disk installation (Dual Boot / Whole Disk / Wipe & Repartition with partition management), live Language & Keyboard layout, searchable Timezone, Network setup with DNS presets, confirmed non-root Account creation, and *Unplug USB & Reboot* (`OP_COMMIT_OOBE`). Hidden once setup completes on an installed disk. |
+| `compat.dapp` | **Compatible Apps** | launcher | One-step Linux desktop application installer (`compat.dx`, also invocable via `apps launch compat install <id>`): downloads, verifies against pinned Alpine signing keys (`dospkg`), extracts into an isolated per-app prefix (`/home/apps/<id>`), writes declarative settings/MIME/loader/quota metadata into `<prefix>/.dcmpl/`, and registers the app in the Launcher via `OP_KEEP_FOREIGN` (starting with **Firefox ESR**). |
 
 ## Capability model (`grants.appmgr`)
 
@@ -163,8 +165,10 @@ appmgr = ["admin"]   # launch/stop apps, grant/revoke permissions, verify bundle
   chunked trailer decoding, mutable DOM + CSS flexbox/custom-properties + 2D layout engine) plus
   `vendor/dosjs` host C test suite (ES6+ closures, classes, arrays, JSON, DOM bridge, event
   bubbling, timers, and infinite-loop step-budget termination).
-- `apps-virtio` (QEMU with `virtio-gpu-pci`): verifies all 7 signed `.dapp` bundles (including
-  `browse.dapp`) load from `sys:/apps/`; proves tampered and unsigned `.dapp` fixtures are refused
+- `pkg-host`: `dospkg` unit tests covering streaming GZIP/DEFLATE, tar path cleaning, Alpine
+  `APKINDEX` dependency resolution, and full RSA/SHA-1/SHA-256 package trust-chain verification.
+- `apps-virtio` (QEMU with `virtio-gpu-pci`): verifies all 8 signed `.dapp` bundles (including
+  `browse.dapp` and `compat.dapp`) load from `sys:/apps/`; proves tampered and unsigned `.dapp` fixtures are refused
   by kernel `vmo_verify`; proves `appmgr` holds zero `vmex` handles; exercises compositor
   permission prompt flow, launches core apps (`terminal`, `files`, `editor`, `settings`, `sysmon`),
   verifies `sysmon` read-only handle inspection and `settings` live display/theme control, and

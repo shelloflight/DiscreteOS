@@ -61,6 +61,8 @@ pub enum ButtonKind {
     Secondary,
     /// Destructive actions: outlined, red text.
     Danger,
+    /// Minimal borderless toolbar/breadcrumb button with hover pill.
+    Ghost,
 }
 
 /// One styled inline text span inside a [`rich_text`] paragraph (optionally clickable).
@@ -91,11 +93,12 @@ pub(crate) enum Kind<M> {
     Toggle { label: String, on: bool, on_toggle: Option<M> },
     Slider { value: i32, min: i32, max: i32, step: i32, on_change: Option<Box<dyn Fn(i32) -> M>> },
     Input { value: String, placeholder: String, secret: bool, on_change: Option<Box<dyn Fn(String) -> M>>, on_submit: Option<M> },
-    TextArea { value: String, placeholder: String, on_change: Option<Box<dyn Fn(String) -> M>> },
-    Item { label: String, detail: String, selected: bool, on_select: Option<M>, on_activate: Option<M> },
+    TextArea { value: String, placeholder: String, line_numbers: bool, read_only: bool, on_change: Option<Box<dyn Fn(String) -> M>> },
+    Item { label: String, detail: String, selected: bool, on_select: Option<M>, on_activate: Option<M>, on_secondary: Option<M> },
     Progress { permille: u16 },
     Image { width: u32, height: u32, pixels: Arc<Vec<u32>> },
     RichText { spans: Vec<RichSpan<M>>, bg: Option<u32>, border: Option<u32> },
+    Badge { text: String, tone: Tone },
 }
 
 impl<M> Kind<M> {
@@ -118,6 +121,7 @@ impl<M> Kind<M> {
             Kind::TextArea { .. } => 15,
             Kind::Image { .. } => 16,
             Kind::RichText { .. } => 17,
+            Kind::Badge { .. } => 18,
         }
     }
 
@@ -128,8 +132,10 @@ impl<M> Kind<M> {
             Kind::Checkbox { on_toggle, .. } | Kind::Toggle { on_toggle, .. } => on_toggle.is_some(),
             Kind::Slider { on_change, .. } => on_change.is_some(),
             Kind::Input { on_change, .. } => on_change.is_some(),
-            Kind::TextArea { on_change, .. } => on_change.is_some(),
-            Kind::Item { on_select, on_activate, .. } => on_select.is_some() || on_activate.is_some(),
+            Kind::TextArea { on_change, read_only, .. } => on_change.is_some() || *read_only,
+            Kind::Item { on_select, on_activate, on_secondary, .. } => {
+                on_select.is_some() || on_activate.is_some() || on_secondary.is_some()
+            }
             Kind::RichText { spans, .. } => spans.iter().any(|s| s.on_click.is_some()),
             _ => false,
         }
@@ -168,7 +174,7 @@ pub fn row<M>(children: impl IntoIterator<Item = Node<M>>) -> Node<M> {
 
 /// A raised surface holding a column.
 pub fn panel<M>(children: impl IntoIterator<Item = Node<M>>) -> Node<M> {
-    Node { padding: 16, gap: 10, ..container(Kind::Panel, children, Align::Stretch) }
+    Node { padding: 12, gap: 8, ..container(Kind::Panel, children, Align::Stretch) }
 }
 
 /// A vertically scrolling area (give it `Length::Fill` or a fixed height).
@@ -236,14 +242,23 @@ pub fn input<M>(value: impl Into<String>) -> Node<M> {
     Node { width: Length::Px(260), ..node(Kind::Input { value: value.into(), placeholder: String::new(), secret: false, on_change: None, on_submit: None }) }
 }
 
-/// A multi-line monospace editor showing `value` (supports Enter, arrows, Home/End, scrolling).
+/// A multi-line monospace editor showing `value` (supports Enter, arrows, Home/End, scrolling, selection, clipboard).
 pub fn textarea<M>(value: impl Into<String>) -> Node<M> {
-    Node { width: Length::Fill, height: Length::Fill, ..node(Kind::TextArea { value: value.into(), placeholder: String::new(), on_change: None }) }
+    Node {
+        width: Length::Fill,
+        height: Length::Fill,
+        ..node(Kind::TextArea { value: value.into(), placeholder: String::new(), line_numbers: false, read_only: false, on_change: None })
+    }
 }
 
-/// A selectable row of a list (supports single-click `on_select` and double-click/Enter `on_activate`).
+/// A selectable row of a list (supports single-click `on_select`, double-click/Enter `on_activate`, and right-click `on_right_click`).
 pub fn item<M>(label: impl Into<String>, selected: bool) -> Node<M> {
-    node(Kind::Item { label: label.into(), detail: String::new(), selected, on_select: None, on_activate: None })
+    node(Kind::Item { label: label.into(), detail: String::new(), selected, on_select: None, on_activate: None, on_secondary: None })
+}
+
+/// A compact rounded status/metadata badge pill.
+pub fn badge<M>(label: impl Into<String>, tone: Tone) -> Node<M> {
+    node(Kind::Badge { text: label.into(), tone })
 }
 
 /// Progress from 0 to 1000.
@@ -334,6 +349,28 @@ impl<M> Node<M> {
         }
         self
     }
+    pub fn ghost(mut self) -> Self {
+        if let Kind::Button { kind, .. } = &mut self.kind {
+            *kind = ButtonKind::Ghost;
+        }
+        self
+    }
+    /// Style a button as Primary when `active` is true, or Secondary otherwise (for segmented pills / presets).
+    pub fn active(self, is_active: bool) -> Self {
+        if is_active { self.primary() } else { self }
+    }
+    pub fn line_numbers(mut self) -> Self {
+        if let Kind::TextArea { line_numbers, .. } = &mut self.kind {
+            *line_numbers = true;
+        }
+        self
+    }
+    pub fn read_only(mut self) -> Self {
+        if let Kind::TextArea { read_only, .. } = &mut self.kind {
+            *read_only = true;
+        }
+        self
+    }
     pub fn on_press(mut self, m: M) -> Self {
         if let Kind::Button { on_press, .. } = &mut self.kind {
             *on_press = Some(m);
@@ -356,6 +393,13 @@ impl<M> Node<M> {
     pub fn on_activate(mut self, m: M) -> Self {
         if let Kind::Item { on_activate, .. } = &mut self.kind {
             *on_activate = Some(m);
+        }
+        self
+    }
+    /// Fired on right-click on a list row.
+    pub fn on_right_click(mut self, m: M) -> Self {
+        if let Kind::Item { on_secondary, .. } = &mut self.kind {
+            *on_secondary = Some(m);
         }
         self
     }

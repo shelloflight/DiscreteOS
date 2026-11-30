@@ -144,6 +144,17 @@ fn trust_tier(m: &Manifest) -> u64 {
     }
 }
 
+/// Limits of a foreign (D-CMPL) app tree: every compatible app gets one uniform, practical limit
+/// (8 GiB virtual VMO quota, lazily committed on demand; 512 threads; 32768 handles) so users
+/// never have to size memory per app while the whole Linux process tree stays bounded.
+fn foreign_limits(_want: u64) -> sys::Limits {
+    sys::Limits {
+        memory: 8192 << 20,
+        threads: 512,
+        handles: 32768,
+    }
+}
+
 fn dup(h: Handle) -> Option<Handle> {
     if h == 0 { None } else { sys::handle_duplicate(h, sys::RIGHTS_SAME).ok() }
 }
@@ -949,6 +960,7 @@ impl Mgr {
         app_name: &str,
         argv: &str,
         perms: u32,
+        want: u64,
         in_hs: &[Handle],
     ) -> Result<Handle, i64> {
         let close_in = || {
@@ -1009,9 +1021,10 @@ impl Mgr {
         if (perms & (1 << 0)) != 0 {
             add_ep("awmi.window");
         }
+        // Wall-clock time is read-only and needed by both online (TLS) and offline foreign apps.
+        add_ep("clock.time");
         if (perms & (1 << 16)) != 0 {
             add_ep("net.client");
-            add_ep("clock.time");
         }
         if (perms & (1 << 17)) != 0 {
             add_ep("gpu.render");
@@ -1022,7 +1035,7 @@ impl Mgr {
             sys::vmo_write(v, 0, &ep_names);
             hs.push(SpawnHandle { handle: v, rights: sys::RIGHT_READ, tag: svc::TAG_ENDPOINT_NAMES, reserved: 0 });
         }
-        let limits = sys::Limits { memory: 256 << 20, handles: 512, threads: 32 };
+        let limits = foreign_limits(want);
         let proc_h = sys::spawn(
             libd::startup_handle(sys::TAG_PROC_SELF),
             dcmpl,
@@ -1127,7 +1140,7 @@ impl Mgr {
                 let res = match body.iter().position(|&b| b == 0) {
                     Some(nul) => match (core::str::from_utf8(&body[..nul]), core::str::from_utf8(&body[nul + 1..])) {
                         (Ok(app_name), Ok(argv)) if dman::valid_name(app_name) => {
-                            self.spawn_foreign_for_appmgr(app_name, argv, h.a as u32, &in_hs[..nh])
+                            self.spawn_foreign_for_appmgr(app_name, argv, h.a as u32, h.b, &in_hs[..nh])
                         }
                         _ => {
                             close_in(&in_hs[..nh]);

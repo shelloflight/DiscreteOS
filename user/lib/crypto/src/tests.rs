@@ -182,3 +182,21 @@ fn dsig_round_trip_and_tamper() {
     assert_eq!(dsig::verify(&d3, &k.public(), &content).unwrap_err(), dsig::Error::Format);
     assert_eq!(dsig::verify(&d[..255], &k.public(), &content).unwrap_err(), dsig::Error::Format);
 }
+
+#[test]
+fn sha1_vectors() {
+    use crate::sha1::{Sha1, sha1};
+    assert_eq!(sha1(b"abc").to_vec(), hex("a9993e364706816aba3e25717850c26c9cd0d89d"));
+    assert_eq!(sha1(b"").to_vec(), hex("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+    assert_eq!(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").to_vec(), hex("84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
+    // One million "a", fed in odd-sized pieces (the streaming path).
+    let mut s = Sha1::new();
+    let chunk = [b'a'; 997];
+    let mut left = 1_000_000usize;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        s.update(&chunk[..n]);
+        left -= n;
+    }
+    assert_eq!(s.finish().to_vec(), hex("34aa973cd4c4daa4f61eeb2bdbad27316534016f"));
+}

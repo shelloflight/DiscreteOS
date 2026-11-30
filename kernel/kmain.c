@@ -279,6 +279,7 @@ void kmain(BootInfo *bi_phys)
     vmm_activate();
     if (vga)
         vga_set_base(vga);
+    pmm_enable_caches();
     pmm_print();
     vmm_print();
     kaslr_print();
@@ -301,12 +302,13 @@ void kmain(BootInfo *bi_phys)
 
     /* Interrupt controllers and time */
     pic_disable();
+    acpi_init();                        /* before tsc_init() so HPET / PM-timer calibration works */
     tsc_init();
     time_init();
     cpupm_init();                       /* idle method: MWAIT C1 on bare metal, else HLT */
-    acpi_init();
     power_init();
     lapic_init();
+    pmm_numa_init();                    /* attach SRAT NUMA domains once ACPI + BSP APIC ID are known */
     ioapic_init();
     timer_init();
 
@@ -324,6 +326,8 @@ void kmain(BootInfo *bi_phys)
     if (cet_ss)
         cet_cpu_enable(&bsp_percpu, current_thread());
     cpu_sti();
+    if (serial_tx_init())
+        kprintf("Serial: COM1 interrupt-driven buffered TX on (4 KiB ring, IRQ 4)\n");
     cet_print();
     sched_print();
 

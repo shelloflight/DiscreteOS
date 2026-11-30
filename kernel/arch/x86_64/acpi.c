@@ -195,6 +195,121 @@ static void madt_parse(const struct sdt_header *h)
     madt_parse_into((const uint8_t *)h, h->length, &acpi, false);
 }
 
+/* Map an ACPI proximity domain ID to a compact node index in [0, ACPI_MAX_NUMA_NODES). */
+static uint32_t srat_node_id(struct acpi_info *out, uint32_t domain)
+{
+    for (uint32_t i = 0; i < out->numa_nodes; i++)
+        if (out->numa_domain[i] == domain)
+            return i;
+    if (out->numa_nodes >= ACPI_MAX_NUMA_NODES)
+        return UINT32_MAX;
+    uint32_t idx = out->numa_nodes++;
+    out->numa_domain[idx] = domain;
+    return idx;
+}
+
+static void srat_add_cpu(struct acpi_info *out, uint32_t apic_id, uint32_t node)
+{
+    for (uint32_t i = 0; i < out->numa_cpu_count; i++) {
+        if (out->numa_cpu[i].apic_id == apic_id) {
+            out->numa_cpu[i].node = node;
+            return;
+        }
+    }
+    if (out->numa_cpu_count < ACPI_MAX_CPUS) {
+        out->numa_cpu[out->numa_cpu_count].apic_id = apic_id;
+        out->numa_cpu[out->numa_cpu_count].node = node;
+        out->numa_cpu_count++;
+    }
+}
+
+/* SRAT (ACPI 6.5, 5.2.16): 36-byte SDT header + 12 reserved bytes, then affinity subtables. */
+static bool srat_parse_into(const uint8_t *base, uint32_t len_avail, struct acpi_info *out, bool quiet)
+{
+    const uint8_t *end = base + len_avail;
+    if (len_avail < sizeof(struct sdt_header) + 12)
+        return false;
+    const uint8_t *p = base + sizeof(struct sdt_header) + 12;
+
+    while (end - p >= 2) {
+        uint8_t type = p[0], len = p[1];
+        if (len < 2 || len > end - p) {
+            if (!quiet)
+                kprintf("ACPI: malformed SRAT entry (type %u, len %u), stopping\n", type, len);
+            break;
+        }
+        switch (type) {
+        case 0:                              /* Processor Local APIC / SAPIC Affinity */
+            if (len >= 16) {
+                uint32_t flags;
+                memcpy(&flags, p + 4, 4);
+                if (flags & 1u) {
+                    uint32_t domain = (uint32_t)p[2] | ((uint32_t)p[9] << 8) |
+                                      ((uint32_t)p[10] << 16) | ((uint32_t)p[11] << 24);
+                    uint32_t node = srat_node_id(out, domain);
+                    if (node != UINT32_MAX)
+                        srat_add_cpu(out, p[3], node);
+                }
+            }
+            break;
+        case 1:                              /* Memory Affinity */
+            if (len >= 40) {
+                uint32_t domain, flags;
+                uint64_t mbase, mlen;
+                memcpy(&domain, p + 2, 4);
+                memcpy(&mbase, p + 8, 8);
+                memcpy(&mlen, p + 16, 8);
+                memcpy(&flags, p + 28, 4);
+                /* Enabled (bit 0) and volatile RAM (not Non-Volatile bit 2), non-wrapping. */
+                if ((flags & 1u) && !(flags & 4u) && mlen > 0 && mbase + mlen >= mbase &&
+                    out->numa_mem_count < ACPI_MAX_NUMA_MEM) {
+                    uint32_t node = srat_node_id(out, domain);
+                    if (node != UINT32_MAX) {
+                        struct acpi_numa_mem *m = &out->numa_mem[out->numa_mem_count++];
+                        m->base = mbase;
+                        m->length = mlen;
+                        m->node = node;
+                    }
+                }
+            }
+            break;
+        case 2:                              /* Processor Local x2APIC Affinity */
+            if (len >= 24) {
+                uint32_t domain, apic_id, flags;
+                memcpy(&domain, p + 4, 4);
+                memcpy(&apic_id, p + 8, 4);
+                memcpy(&flags, p + 12, 4);
+                if (flags & 1u) {
+                    uint32_t node = srat_node_id(out, domain);
+                    if (node != UINT32_MAX)
+                        srat_add_cpu(out, apic_id, node);
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        p += len;
+    }
+    out->srat = out->numa_nodes > 0;
+    return true;
+}
+
+static void srat_parse(const struct sdt_header *h)
+{
+    srat_parse_into((const uint8_t *)h, h->length, &acpi, false);
+}
+
+uint32_t acpi_numa_node_for_apic(uint32_t apic_id)
+{
+    if (!acpi.srat)
+        return 0;
+    for (uint32_t i = 0; i < acpi.numa_cpu_count; i++)
+        if (acpi.numa_cpu[i].apic_id == apic_id)
+            return acpi.numa_cpu[i].node;
+    return 0;
+}
+
 /* Fuzzing (ktest fuzz): parse `len` bytes as a MADT into a scratch result and check what the rest
  * of the kernel relies on. 0 = fine, otherwise which invariant broke. */
 int acpi_madt_check(const void *table, uint32_t len)
@@ -212,6 +327,33 @@ int acpi_madt_check(const void *table, uint32_t len)
         for (uint32_t j = i + 1; j < r.cpu_count; j++)
             if (r.cpu_apic[i] == r.cpu_apic[j])
                 return 4;                    /* a CPU counted twice would be started twice */
+    return 0;
+}
+
+int acpi_srat_check(const void *table, uint32_t len)
+{
+    struct acpi_info r;
+    memset(&r, 0, sizeof(r));
+    srat_parse_into(table, len, &r, true);
+    if (r.numa_nodes > ACPI_MAX_NUMA_NODES)
+        return 1;
+    if (r.numa_mem_count > ACPI_MAX_NUMA_MEM)
+        return 2;
+    if (r.numa_cpu_count > ACPI_MAX_CPUS)
+        return 3;
+    for (uint32_t i = 0; i < r.numa_mem_count; i++) {
+        if (r.numa_mem[i].node >= r.numa_nodes)
+            return 4;
+        if (r.numa_mem[i].length == 0 || r.numa_mem[i].base + r.numa_mem[i].length < r.numa_mem[i].base)
+            return 5;
+    }
+    for (uint32_t i = 0; i < r.numa_cpu_count; i++) {
+        if (r.numa_cpu[i].node >= r.numa_nodes)
+            return 6;
+        for (uint32_t j = i + 1; j < r.numa_cpu_count; j++)
+            if (r.numa_cpu[i].apic_id == r.numa_cpu[j].apic_id)
+                return 7;
+    }
     return 0;
 }
 
@@ -245,10 +387,12 @@ void acpi_init(void)
         uint64_t addr = 0;
         memcpy(&addr, entries + i * entry_size, entry_size);
         const struct sdt_header *t = table_get(addr);
-        if (t && memcmp(t->signature, "APIC", 4) == 0) {
+        if (!t)
+            continue;
+        if (!acpi.madt && memcmp(t->signature, "APIC", 4) == 0)
             madt_parse(t);
-            break;
-        }
+        else if (!acpi.srat && memcmp(t->signature, "SRAT", 4) == 0)
+            srat_parse(t);
     }
 
     kprintf("ACPI: rev %u, OEM \"%s\", %s (RSDP %s); %u CPU(s), %u I/O APIC(s), %u IRQ override(s)\n",
@@ -256,6 +400,9 @@ void acpi_init(void)
             acpi.cpu_count, acpi.ioapic_count, acpi.iso_count);
     if (!acpi.madt)
         kprintf("ACPI: no MADT (using legacy defaults)\n");
+    if (acpi.srat)
+        kprintf("ACPI: SRAT: %u NUMA node(s), %u memory range(s), %u CPU mapping(s)\n",
+                acpi.numa_nodes, acpi.numa_mem_count, acpi.numa_cpu_count);
 }
 
 const void *acpi_table_at(uint64_t phys, uint32_t *len)

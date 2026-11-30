@@ -136,6 +136,7 @@ pub fn build_qemu_args(env: &Env, opts: &QemuOpts<'_>) -> Result<Vec<String>, St
         "intel-iommu,intremap=on,eim=on"
     };
     let has_net = opts.extra.iter().any(|x| x == "-netdev");
+    let has_mem = opts.extra.iter().any(|x| x == "-m");
     let mut a = vec![
         "-machine".into(),
         "q35".into(),
@@ -163,10 +164,11 @@ pub fn build_qemu_args(env: &Env, opts: &QemuOpts<'_>) -> Result<Vec<String>, St
         opts.cpu_model.into(),
         "-smp".into(),
         opts.cpus.to_string(),
-        "-m".into(),
-        "256M".into(),
-        "-no-reboot".into(),
     ]);
+    if !has_mem {
+        a.extend(["-m".into(), "256M".into()]);
+    }
+    a.push("-no-reboot".into());
     if !opts.must_exit {
         a.push("-no-shutdown".into());
     }
@@ -486,10 +488,12 @@ pub fn run_interactive(
     audio: &str,
     net: &str,
     gpu: &str,
+    mem: &str,
     debug: bool,
 ) -> Result<(), String> {
     let qemu = env.qemu()?;
     let mut extra: Vec<String> = Vec::new();
+    extra.extend(["-m".into(), mem.into()]);
     if audio != "none" {
         let host_drv = detect_host_audiodev(qemu);
         extra.extend(["-audiodev".into(), format!("{host_drv},id=snd0")]);

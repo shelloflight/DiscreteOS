@@ -28,6 +28,7 @@ pub mod mlkem;
 pub mod p256;
 pub mod p384;
 pub mod rsa;
+pub mod sha1;
 pub mod sha2;
 pub mod sha3;
 pub mod sym;

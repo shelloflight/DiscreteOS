@@ -124,7 +124,8 @@ pub fn read_image(h: Handle, max: u64) -> Result<Vec<u8>, i64> {
     Ok(buf)
 }
 
-/// The wall clock the spawner handed over (`tool::TAG_TIME_BASE`: wall ns since 2000, monotonic ns).
+/// The wall clock from the spawner (`tool::TAG_TIME_BASE`: wall ns since 2000, monotonic ns),
+/// falling back to the `clock.time` service endpoint when launched via `appmgr`/`init`.
 fn set_time_base() {
     let v = libd::startup_handle(tool::TAG_TIME_BASE);
     let mut b = [0u8; 16];
@@ -133,7 +134,16 @@ fn set_time_base() {
         let mono = u64::from_le_bytes(b[8..].try_into().unwrap_or([0; 8]));
         if wall != 0 {
             libd::time::set_base(&libd::time::Base { wall: libd::time::Time(wall), mono, source: 0 });
+            return;
         }
+    }
+    let ch = libd::svc::endpoint(b"clock.time");
+    if ch != 0 {
+        if let Some(base) = libd::time::query(ch) {
+            libd::time::set_base(&base);
+        }
+        // One-shot query complete: release the handle so `clock.dx` frees this client slot.
+        sys::handle_close(ch);
     }
 }
 
@@ -154,6 +164,7 @@ fn main(s: *const Startup) -> i32 {
     set_time_base();
     path::init();
     let mut a = libd::args();
+    let mut env: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     loop {
         match word(a, 0) {
             b"--prefix" => {
@@ -174,15 +185,28 @@ fn main(s: *const Startup) -> i32 {
                 path::set_app_dir(d);
                 a = rest(a, 2);
             }
+            b"--env" => {
+                let kv = word(a, 1);
+                if !kv.contains(&b'=') {
+                    println!("dcmpl: --env requires KEY=VALUE");
+                    return EXIT_USAGE;
+                }
+                env.push(kv.to_vec());
+                a = rest(a, 2);
+            }
+            b"--jit" => {
+                linux::mem::set_jit(true);
+                a = rest(a, 1);
+            }
             _ => break,
         }
     }
     let code = match word(a, 0) {
         b"win" => win::run(word(a, 1), rest(a, 2)),
-        b"linux" => linux::run(word(a, 1), rest(a, 1)),
+        b"linux" => linux::run(word(a, 1), rest(a, 1), &env),
         b"pefuzz" => fuzz::run(parse_u(word(a, 1))),
         _ => {
-            println!("dcmpl: usage: [--prefix <dir>] win <exe> [args] | linux <elf> [args] | pefuzz <rounds> (got '{}')", text(a));
+            println!("dcmpl: usage: [--prefix <dir>] [--env K=V] [--jit] win <exe> [args] | linux <elf> [args] | pefuzz <rounds> (got '{}')", text(a));
             EXIT_USAGE
         }
     };

@@ -3,7 +3,7 @@
 D-CMPL runs programs built for other operating systems (Windows first, Linux too) on D-OS without
 changing them.
 
-**Code:** `user/dcmpl/` (Rust on [libd](libd.md): `win/` the multi-module PE/DLL loader, `kernel32`/`kernelbase`/`ntdll`/`ucrtbase`/`vcruntime`, multi-module SEH/C++ FH4, `user32`/`gdi32` GUI bridge onto `awmi.window`, and `vulkan-1`/`opengl32`/`d3d11`/`dxgi` 3D bridges onto `dosvk`/`gpu.render`; `linux/` the user-space ELF64 dynamic loader, syscall server, VMA-tracked `mprotect`, Wayland compositor bridge over `AF_UNIX`/`SCM_RIGHTS`/`memfd`/`MAP_SHARED`/`epoll`/`eventfd`, `AF_INET` TCP sockets, and synthetic `/proc`/`/dev` views including capability-gated `/dev/dri/renderD128`; `path.rs` namespace and per-app prefix resolution; `out.rs` console output; the PE parser and its fuzzer); `compat/win/` and `compat/linux/` (the test programs).
+**Code:** `user/dcmpl/` (Rust on [libd](libd.md): `win/` the multi-module PE/DLL loader, `kernel32`/`kernelbase`/`ntdll`/`ucrtbase`/`vcruntime`, multi-module SEH/C++ FH4, `user32`/`gdi32` GUI bridge onto `awmi.window`, and `vulkan-1`/`opengl32`/`d3d11`/`dxgi` 3D bridges onto `dosvk`/`gpu.render`; `linux/` the user-space ELF64 dynamic loader, multi-process syscall server with `fork`/`vfork`/`execve`/`wait4`, VMA-tracked `mprotect` and shared library page cache, Wayland compositor with subsurfaces/popups/XKB keymap (`xkb.rs`) bridged onto `awmi.window`, Unix sockets with `SCM_RIGHTS` fd passing (`sock.rs`), TCP/UDP & DNS (`net.rs`), `memfd`/`MAP_SHARED`/`epoll`/`eventfd`/`timerfd`, and synthetic `/proc`/`/dev`/`/sys` views including capability-gated `/dev/dri/renderD128`; `path.rs` namespace, per-app prefix and symlink-table resolution; `out.rs` console output; the PE parser and its fuzzer); `user/lib/pkg/` (`dospkg` streaming GZIP/tar and Alpine repository trust-chain verification); `user/apps/src/compat.rs` (**Compatible Apps** `compat.dapp` catalog installer); `compat/win/` and `compat/linux/` (the test programs).
 
 ## Approach: reimplement the OS interface, never translate binaries
 
@@ -49,8 +49,30 @@ ELF binary in Files also launches it directly via `OP_RUN_FOREIGN`). `appmgr.dsv
 (`MGR_SPAWN_FOREIGN`) to spawn kernel-verified `dcmpl.dx` with `TAG_VMEX`, preserving
 `appmgr.dsvc`'s zero-`vmex` invariant.
 
-Directly: `dcmpl [--prefix <dir>] [--app-dir <dir>] win <exe> [args]` or
-`dcmpl [--prefix <dir>] [--app-dir <dir>] linux <elf> [args]` with an embedded program.
+Directly: `dcmpl [--prefix <dir>] [--app-dir <dir>] [--env K=V] [--jit] win <exe> [args]` or
+`dcmpl [--prefix <dir>] [--app-dir <dir>] [--env K=V] [--jit] linux <elf> [args]` with an embedded program.
+
+## Compatible Apps (`compat.dapp`) & `dospkg`
+
+Linux desktop applications can be installed directly without a browser or manual file setup via
+**Compatible Apps** (`compat.dapp`, or `apps launch compat install <id>` from the shell). Each
+catalog entry installs verified Alpine Linux packages into its own isolated prefix
+`/home/apps/<id>` and registers the program in the Launcher via `appmgr`:
+
+- **Trust chain (`user/lib/pkg`, `dospkg`):** Streams GZIP/tar archives with bounded memory so
+  packages are never held whole in RAM. Verifies Alpine's repository indexes against pinned Alpine
+  RSA signing keys (SHA-1 RSA signature as required by the APK format), checks each package's
+  control stream against the index SHA-1, and verifies the package data stream with SHA-256 before
+  extracting files.
+- **Prefix metadata (`<prefix>/.dcmpl/`):** Stores the prefix's symlink table (`links`), default
+  environment (`env`), default arguments (`args`), opt-in W^X JIT flag (`quota`; `init` grants
+  every compatible app tree a uniform 8 GiB virtual VMO quota, lazily committed on demand, with
+  512 threads and 32768 handles), and optional syscall tracing
+  trigger (`trace`). Guest Linux programs are blocked from accessing `/.dcmpl` so they cannot
+  alter their own environment, quota, or JIT settings.
+- **No package install scripts:** Alpine package install/trigger scripts are intentionally not
+  executed; each catalog entry supplies the required configuration files (such as Firefox
+  preferences, minimal MIME magic/globs, and `gdk-pixbuf` loader definitions) declaratively.
 
 ## Windows (W4: dynamic CRT, PE DLLs, Win32 GUI, Vulkan, OpenGL & Direct3D 11)
 
@@ -122,34 +144,36 @@ static TLS slots, running TLS callbacks and `DllMain` (`DLL_PROCESS_ATTACH` / `D
 Not provided yet: console input, named objects shared between processes, rethrowing from a C++
 catch block that was entered from a hardware fault, vectored handlers.
 
-## Linux (L4: dynamic ELF64, Wayland GUI, sockets & `gpu.render`)
+## Linux (L5: multi-process ELF64, Wayland compositor, sockets & `gpu.render`)
 
-The program runs in its own process, spawned with `FORWARD` (every syscall is a message to the
-server) and `START_EXCEPTION` (the server maps the image and sets up `argc`/`argv`/`envp`/`auxv`
-before the first instruction). Both static (`ET_EXEC`/`ET_DYN`) and dynamically linked ELF64
-binaries with `PT_INTERP` are loaded entirely in user space by D-CMPL (using a tiny static
-bootstrap stub so the kernel's native ELF loader stays strict and untouched). When `PT_INTERP` is
-present, D-CMPL loads the interpreter (such as `/lib64/ld-linux-x86-64.so.2`) from the granted
-prefix, `--app-dir`, or embedded VMOs, populates `AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_BASE`/
-`AT_ENTRY`, and starts execution at the interpreter's entry point. The server exports
-`XDG_RUNTIME_DIR=/run/user/1000` and `WAYLAND_DISPLAY=wayland-0`, and runs one loop over the
-exception channel; a syscall is answered at once, or **parked** (the thread stays stopped) while it
-waits, with a deadline.
+The program tree runs in its own processes, each spawned with `FORWARD` (every syscall is a message
+to the per-app server) and `START_EXCEPTION` (the server maps the image and sets up
+`argc`/`argv`/`envp`/`auxv` before the first instruction). Both static (`ET_EXEC`/`ET_DYN`) and
+dynamically linked ELF64 binaries with `PT_INTERP` are loaded entirely in user space by D-CMPL
+(using a tiny static bootstrap stub so the kernel's native ELF loader stays strict and untouched).
+When `PT_INTERP` is present, D-CMPL loads the interpreter (such as `/lib64/ld-linux-x86-64.so.2` or
+`/lib/ld-musl-x86_64.so.1`) from the granted prefix, `--app-dir`, or embedded VMOs, populates
+`AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_BASE`/`AT_ENTRY`, and starts execution at the interpreter's
+entry point. The server exports `XDG_RUNTIME_DIR=/run/user/1000` and `WAYLAND_DISPLAY=wayland-0`,
+loads per-prefix `.dcmpl/{env,args,links}`, logs syscalls when `<prefix>/.dcmpl/trace` exists, and
+runs one event loop over all child exception channels, Wayland/AWMI events, and timers; a syscall is
+answered at once, or **parked** (the thread stays stopped) while it waits, with a deadline.
 
 | Area | Served |
 |---|---|
-| Files | `open(at)`, `read`, `write`, `pread`/`pwrite`, `readv`/`writev`, `lseek`, `close`, `(f)stat`, `newfstatat`, `statx`, `readlink(at)`, `getdents64`, `dup`/`dup2`/`dup3`, `fcntl`, `access`, `getcwd`, `chdir`, `mkdir(at)`, `unlink(at)`, `rmdir`, `rename(at/2)`, `(f)truncate`, `fsync`, `(f)statfs`, `pipe`/`pipe2` (in-process pipes), `poll`/`ppoll`, `epoll_create`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`, `eventfd`/`eventfd2`, `memfd_create`; through the namespace and optional `--prefix` (`ioctl` is `ENOTTY`, so `isatty` is false) |
-| GUI & Networking | Built-in Wayland wire-protocol server on `AF_UNIX` `/run/user/1000/wayland-0` (`wl_display`, `wl_registry`, `wl_compositor`, `wl_shm`, `wl_shm_pool`, `wl_buffer`, `wl_surface`, `xdg_wm_base`, `xdg_surface`, `xdg_toplevel`, `wl_seat`, `wl_keyboard`, `wl_pointer`, `wl_callback`) backed by `awmi.window` (with headless fallback); `socket`/`connect`/`sendto`/`recvfrom`/`sendmsg` (`SCM_RIGHTS` memfd VMO passing)/`recvmsg`/`shutdown`/`setsockopt`/`getsockopt` covering `AF_UNIX` and `AF_INET` TCP sockets over `libd::net::TcpStream` |
-| Synthetic `/proc` & `/dev` | Capability-scoped `/proc/self/{exe,cmdline,environ,auxv,maps,status,stat,comm,fd,fd/<n>}`, `/proc/<pid>/*`, `/proc/{cpuinfo,meminfo,version,stat}` (other PIDs return `-ENOENT`); `/dev/{null,zero,urandom,random,full,stdin,stdout,stderr,fd}`, plus `/dev/dri/renderD128` strictly gated on an explicit `gpu.render` capability (`-ENOENT` when ungranted) |
-| Memory | `mmap` (anonymous, `PROT_NONE` reservations, zero-copy VMO-backed `MAP_SHARED` for `memfd_create`, private file copies; executable only from a file, sealed with VMEX; `PROT_WRITE\|PROT_EXEC` refused), `munmap`, `brk`, VMA-tracked hardware-enforced `mprotect` (remaps VMOs in-place for `PT_GNU_RELRO` RW->RO while enforcing W^X), `madvise`, `membarrier` |
-| Threads | `clone` with `CLONE_VM\|CLONE_THREAD` (a thread created stopped, `thread_create_stopped`, started with the parent's registers, its stack and TLS), `set_tid_address`, child-tid clear and wake at exit, `exit` (that thread only, `EXIT_THREAD`), `exit_group`, `futex` (wait, wake, bitsets, requeue; timeouts), `sched_yield` |
-| Signals | `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `rt_sigreturn`, `kill`, `tkill`, `tgkill`; faults become SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP for a handler (the x86-64 `rt_sigframe`), default actions end the program |
-| Time, ids, info | `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`, `getpid`, `gettid`, `getuid` and friends (1000), `getrandom`, `getrlimit`/`prlimit64`, `sched_getaffinity`, `uname`, `prctl`, `sysinfo`, `getrusage` |
+| Processes | `fork`, `vfork`, `clone` (threads `CLONE_VM\|CLONE_THREAD` and processes), `execve`/`execveat` (including `#!` scripts), `wait4`/`waitid`, `getpid`/`getppid`/`gettid`, `getpgid`/`setpgid`/`setsid`/`getsid`, `exit` (`EXIT_THREAD`), `exit_group`, `prctl` (thread names stay per-thread) |
+| Files | `open(at)`, `read`, `write`, `pread`/`pwrite`, `readv`/`writev`, `lseek`, `close`, `(f)stat`, `newfstatat`, `statx`, `readlink(at)`, `symlink(at)` (via `<prefix>/.dcmpl/links`), `getdents64`, `dup`/`dup2`/`dup3`, `fcntl`, `access`/`faccessat`, `getcwd`, `chdir`/`fchdir`, `mkdir(at)`, `unlink(at)`, `rmdir`, `rename(at/2)`, `(f)truncate`, `fsync`, `(f)statfs`, `pipe`/`pipe2`, `poll`/`ppoll`/`select`/`pselect6`, `epoll_create(1)`/`epoll_ctl`/`epoll_(p)wait`, `eventfd(2)`, `timerfd_create`/`settime`/`gettime`, `memfd_create`; through the namespace and optional `--prefix` |
+| GUI & Networking | Built-in Wayland compositor on `AF_UNIX` `/run/user/1000/wayland-0` (`wl_compositor` 5, `wl_subcompositor` 1, `wl_shm` 1, `wl_seat` 7 with XKB keymap, `wl_output` 3, `wl_data_device_manager` 3 bridged to D-AWMI clipboard, `xdg_wm_base` 3 toplevels & popups, `zxdg_decoration_manager_v1` 1 server-side) backed by `awmi.window` (with headless fallback); `socket`/`socketpair`/`bind`/`listen`/`accept(4)`/`connect`/`sendto`/`recvfrom`/`sendmsg` (`SCM_RIGHTS` fd passing)/`recvmsg`/`shutdown`/`setsockopt`/`getsockopt`/`getsockname`/`getpeername` covering `AF_UNIX` and `AF_INET` TCP/UDP + DNS over `net.client` |
+| Synthetic `/proc`, `/dev` & `/sys` | Capability-scoped `/proc/self/{exe,cmdline,environ,auxv,maps,status,stat,comm,fd,fd/<n>}`, `/proc/<pid>/*` (within the app's own tree only), `/proc/{cpuinfo,meminfo,version,stat}`; `/dev/{null,zero,urandom,random,full,stdin,stdout,stderr,fd,shm}`, plus `/dev/dri/renderD128` strictly gated on an explicit `gpu.render` capability (`-ENOENT` when ungranted); minimal `/sys` topology view |
+| Memory | Shared read-only/executable library page cache across the process tree; `mmap` (anonymous, `PROT_NONE` reservations, zero-copy VMO-backed `MAP_SHARED` for `memfd_create` and anonymous shared memory, private file copies via `vmo_clone`), `munmap` (with real kernel mapping splits), `mremap` (shrink, move/grow, `EFAULT` for unmapped addresses), `brk`, VMA-tracked hardware-enforced `mprotect` (splits mappings cleanly; enforces W^X — `PROT_WRITE\|PROT_EXEC` always refused; opt-in `--jit` allows anonymous `RW <-> RX` transitions via sealed VMEX clones without ever mapping a page writable and executable simultaneously), `madvise` (`MADV_DONTNEED` reclaims whole VMAs and avoids committing sparse pages), `membarrier` |
+| Threads & Sync | `clone(CLONE_VM\|CLONE_THREAD)` (`thread_create_stopped`), `set_tid_address`, child-tid clear and wake at exit, `futex` (wait, wake, bitsets, requeue; timeouts), `sched_yield` |
+| Signals | `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `rt_sigreturn`, `rt_sigpending`, `rt_sigtimedwait`, `rt_sigsuspend`, `kill`, `tkill`, `tgkill`, `SIGCHLD` on child exit; faults become SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP for a handler (the x86-64 `rt_sigframe`), default actions end the process |
+| Time, ids, info | `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`, `getuid` and friends (1000), `getrandom`, `getrlimit`/`prlimit64`, `sched_getaffinity`, `uname`, `sysinfo`, `getrusage` |
 
-Everything else (`fork`, `execve`, `ptrace`, ...) is answered `-ENOSYS` and logged.
-Limits: `mprotect` enforces W^X and refuses `PROT_EXEC` on anonymous/writable memory; a signal for
-another thread interrupts its wait or is delivered at its next syscall; signal frames carry no FPU
-state.
+Everything else (`ptrace`, `mount`, `io_uring_setup`, ...) is answered `-ENOSYS` and logged.
+Limits: `PROT_WRITE|PROT_EXEC` is always refused (opt-in `--jit` still enforces strict W^X via
+sealed VMO copies); a signal for another thread interrupts its wait or is delivered at its next
+syscall; signal frames carry no FPU state.
 
 ## Kernel mechanisms it uses
 
@@ -168,6 +192,7 @@ model. See [abi.md](abi.md#exceptions).
 8. **Start exception** (`DOS_SPAWN_START_EXCEPTION`, and `thread_create_stopped` for new threads):
    the supervisor sets up memory and registers before the first instruction.
 9. **`process_vmar`**: the supervisor maps memory into the program (Linux `mmap`, `brk`).
+10. **`vmo_clone`**: copies only committed pages of a VMO range into an independent writable RAM VMO (used for `fork`, copy-on-write privatization, and `mremap`).
 
 ## Security
 
@@ -191,6 +216,7 @@ model. See [abi.md](abi.md#exceptions).
 | L2: static programs with threads, `mmap`, files, signals, `futex` | **done** |
 | W3 / L3: dynamic CRT (`/MD`, PE DLL loader) & dynamic Linux (`ld-linux.so`, `/proc`, `/dev`, `--prefix`) | **done** |
 | W4 / L4: GUI programs (`user32`/`gdi32`, Wayland, Vulkan 1.3, OpenGL-on-Vulkan, Direct3D 11-on-Vulkan, Launcher *Keep*) | **done** |
+| L5: multi-process Linux (`fork`/`vfork`/`execve`/`wait4`, pipes, `SCM_RIGHTS` fd passing, Wayland subsurfaces/popups/XKB, **Compatible Apps** & `dospkg`, Firefox ESR) | **done** |
 
 ## Non-goals
 
@@ -220,8 +246,14 @@ model. See [abi.md](abi.md#exceptions).
   (`d3d11.dll`/`dxgi.dll`) swapchain present; L4 (`compat/linux/l4.c`, clang `-fPIE` with
   `PT_INTERP`): Wayland (`AF_UNIX` `wayland-0`) client handshake, `memfd_create` + `MAP_SHARED` +
   `SCM_RIGHTS` `wl_shm_pool` surface commit, `epoll` + `eventfd` wakeup, and `/dev/dri/renderD128`
-  capability gating; unsupported imports and syscalls fail cleanly; the PE parser and export table
-  parser are fuzzed across executables and DLLs.
+  capability gating; L5 (`compat/linux/l5.c`, clang `-fPIE` with `PT_INTERP`): `fork` + `wait4`
+  memory copy and `getppid`, pipes across processes with EOF, `socketpair` + `SCM_RIGHTS` pipe-fd
+  passing, `fork` + `execve` of `/proc/self/exe`, `vfork` + `execve` (`posix_spawn` pattern),
+  `kill(SIGTERM)` + `wait4`, and `ECHILD`; unsupported imports and syscalls fail cleanly; the PE
+  parser and export table parser are fuzzed across executables and DLLs.
+- `pkg-host`: `dospkg` unit tests (streaming DEFLATE/GZIP with CRC & output caps, tar extraction &
+  path traversal rejection, Alpine `APKINDEX` parsing & dependency resolution, full RSA + SHA-1 +
+  SHA-256 package trust-chain verification and tampered-signature/checksum refusal).
 - `shell`: `run` of W2 and L2 from the boot volume in `/data` (write, read back, list, rename,
   delete), `run --prefix <dir>` of W3 (`/MD` + sibling `W3LIB.DLL`) and L3 (loading
   `ld-linux-x86-64.so.2` and `libl3.so` from `<prefix>/lib64` and verifying prefix-scoped file I/O

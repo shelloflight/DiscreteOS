@@ -40,8 +40,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use dosawmi::{
-    AwmiStatus, BitmapText, Canvas, CursorKind, DamageSet, LockIdentity, LockMode, LockReason, MAX_IDENTITY_BYTES, Point, PowerAction, Rect, STATUS_BYTES, Setting, SurfaceView, THEME_BYTES, Theme, ThemeId, TrustTier, UiSettings,
-    WINDOW_INFO_BYTES, WmAction, WmState, encode_window_info, split_connect,
+    AccentId, AwmiStatus, BackdropStyle, BitmapText, Canvas, CursorKind, DamageSet, LockIdentity, LockMode, LockReason, MAX_IDENTITY_BYTES, Point, PowerAction, Rect, STATUS_BYTES, Setting, SurfaceView, THEME_BYTES, Theme, ThemeId, TrustTier, UiSettings,
+    WINDOW_INFO_BYTES, WindowGaps, WmAction, WmState, encode_window_info, render_backdrop, split_connect,
 };
 use dosid::{DesktopSettings, KeyboardLayout, Language, OobeConfig, timezone_offset_minutes};
 use dosui::{FontText, fonts};
@@ -144,6 +144,9 @@ struct OutBuf {
     hw_cursor: bool,
     async_flip: bool,
     native_kms: bool,
+    /// Cached procedural backdrop pixels (`width * height`) invalidated only on size/theme/accent/backdrop change.
+    backdrop: Vec<u32>,
+    backdrop_sig: u64,
 }
 
 /// The backbuffer's pixels as `u32`s.
@@ -236,9 +239,11 @@ struct Awmi {
     /// The font pack VMO and its size (shared read-only with window programs).
     pack_vmo: Handle,
     pack_len: u64,
-    /// Dark Slate and High Contrast as read from the system volume.
-    themes: [Theme; 2],
+    /// Shipped base themes (Dark Slate, High Contrast, Midnight Obsidian, Light Paper).
+    themes: [Theme; 4],
     settings: UiSettings,
+    /// Focus-gated UTF-8 system clipboard (cleared automatically on lock or session end).
+    clipboard: Vec<u8>,
     /// The text size was chosen (`OP_SETTINGS`, the launcher): not sized for the display any more.
     scale_set: bool,
     /// Per-output explicit scale overrides (`(adapter_id, scale_pct)`).
@@ -811,8 +816,16 @@ impl Awmi {
         (any_enrolled, lock_at_boot)
     }
 
+    fn clear_clipboard(&mut self) {
+        self.clipboard.fill(0);
+        core::hint::black_box(&self.clipboard);
+        self.clipboard.clear();
+    }
+
     fn engage_lock_screen(&mut self, mode: LockMode, reason: LockReason) {
+        self.clear_clipboard();
         let _ = self.sync_lock_identities();
+        self.wm.lock.set_keyboard(self.kbd_id);
         self.wm.engage_lock(mode, reason);
         let why = match reason {
             LockReason::Boot => "boot sign-in",
@@ -938,11 +951,73 @@ impl Awmi {
                 self.apply_settings();
                 self.persist_settings();
             }
+            WmAction::CopyText { text, len } => {
+                let n = usize::from(len).min(text.len());
+                self.clipboard.clear();
+                self.clipboard.extend_from_slice(&text[..n]);
+                self.wm.show_osd(b"Copied to clipboard");
+            }
+            WmAction::CycleKeyboard => {
+                self.kbd_id = (self.kbd_id + 1) % 5;
+                self.wm.lock.set_keyboard(self.kbd_id);
+                if self.input != 0 {
+                    let _ = proto::send(self.input, proto::INPUT_SET_LAYOUT, u64::from(self.kbd_id), 0);
+                }
+                let msg = format!("Keyboard: {}", core::str::from_utf8(dosawmi::LockScreen::kbd_code(self.kbd_id)).unwrap_or("US"));
+                self.wm.show_osd(msg.as_bytes());
+                self.wm.damage_all();
+            }
+            WmAction::SetVolume(vol) => {
+                let vol = vol.min(100);
+                if self.audio != 0 {
+                    let _ = libd::audio::control_call(self.audio, libd::audio::OP_SET_VOL, 0, u64::from(vol));
+                }
+                self.wm.tray.audio_volume = vol;
+                if vol > 0 && self.wm.tray.audio_muted {
+                    self.wm.tray.audio_muted = false;
+                }
+                let msg = format!("Volume {}%", vol);
+                self.wm.show_osd(msg.as_bytes());
+                self.wm.damage_dock();
+            }
+            WmAction::ToggleMute => {
+                let want = !self.wm.tray.audio_muted;
+                if self.audio != 0 {
+                    let b = libd::audio::VOL_FLAG_MUTE_ONLY | (u64::from(want) << 8);
+                    let _ = libd::audio::control_call(self.audio, libd::audio::OP_SET_VOL, 0, b);
+                }
+                self.wm.tray.audio_muted = want;
+                self.wm.show_osd(if want { b"Audio muted" } else { b"Audio unmuted" });
+                self.wm.damage_dock();
+            }
+            WmAction::ToggleMicAllowed => {
+                let want = !self.wm.tray.audio_mic_allowed;
+                if self.audio != 0 {
+                    let _ = libd::audio::control_call(self.audio, libd::audio::OP_SET_MIC_GRANT, u64::from(want), 0);
+                }
+                self.wm.tray.audio_mic_allowed = want;
+                self.wm.show_osd(if want { b"Microphone allowed" } else { b"Microphone blocked" });
+                self.wm.damage_dock();
+            }
+            WmAction::OpenSettings => {
+                if let Some((owner, app)) = self
+                    .apps
+                    .iter()
+                    .find(|a| a.identity.as_slice() == b"settings")
+                    .map(|a| (a.owner, a.app))
+                {
+                    self.send_to(owner, wire::EVT_LAUNCH, u64::from(app), 0);
+                }
+            }
             _ => {}
         }
     }
 
     // ---- settings ---------------------------------------------------------------------------------
+
+    fn active_theme(&self) -> Theme {
+        self.themes[self.settings.theme as usize].with_accent(self.settings.accent)
+    }
 
     fn snapshot_pinned_apps(&mut self) {
         let mut pins = Vec::new();
@@ -963,7 +1038,12 @@ impl Awmi {
             return;
         }
         let cfg = DesktopSettings {
-            theme: String::from(if self.settings.theme == ThemeId::HighContrast { "high-contrast" } else { "dark-slate" }),
+            theme: String::from(self.settings.theme.slug()),
+            accent: String::from(self.settings.accent.slug()),
+            backdrop: String::from(self.settings.backdrop.slug()),
+            window_gaps: self.settings.window_gaps.pixels() as u16,
+            dock_compact: self.settings.dock_compact,
+            dock_autohide: self.settings.dock_autohide,
             text_scale: if self.scale_set { Some(self.settings.text_scale) } else { None },
             reduce_motion: self.settings.reduce_motion,
             output_scale: self.saved_output_scale,
@@ -978,7 +1058,7 @@ impl Awmi {
     /// Apply the settings: text engine scale, the window manager's theme and chrome metrics, and
     /// every window program is told.
     fn apply_settings(&mut self) {
-        let theme = self.themes[self.settings.theme as usize];
+        let theme = self.active_theme();
         let (line_h, char_w) = match self.text.as_mut() {
             Some(t) => {
                 t.scale = self.settings.text_scale;
@@ -993,10 +1073,12 @@ impl Awmi {
             self.send_settings(ch);
         }
         println!(
-            "awmi: settings: theme {}, text {}%, motion {}",
+            "awmi: settings: theme {}, text {}%, motion {} (accent {}, backdrop {})",
             self.settings.theme.name(),
             self.settings.text_scale,
-            if self.settings.reduce_motion { "reduced" } else { "on" }
+            if self.settings.reduce_motion { "reduced" } else { "on" },
+            self.settings.accent.name(),
+            self.settings.backdrop.name()
         );
     }
 
@@ -1004,7 +1086,7 @@ impl Awmi {
         let mut m = [0u8; HEADER + THEME_BYTES];
         Header { txid: 0, op: wire::EVT_SETTINGS, status: 0, a: self.settings.pack(), b: 0 }.put(&mut m);
         let mut t = [0u8; THEME_BYTES];
-        self.themes[self.settings.theme as usize].encode(&mut t);
+        self.active_theme().encode(&mut t);
         m[HEADER..].copy_from_slice(&t);
         sys::channel_write(ch, &m);
     }
@@ -1252,6 +1334,8 @@ impl Awmi {
                         hw_cursor: hw,
                         async_flip,
                         native_kms,
+                        backdrop: Vec::new(),
+                        backdrop_sig: 0,
                     });
                 }
                 Err(e) => {
@@ -1433,6 +1517,7 @@ impl Awmi {
         }
         self.wm.now_ns = sys::clock_ns();
         self.wm.lock.set_language(self.lang_id);
+        self.wm.lock.set_keyboard(self.kbd_id);
         self.apply_settings();
         for a in &self.apps {
             if self.clients.iter().any(|c| c.id == a.owner && c.ch != 0) {
@@ -1506,6 +1591,7 @@ impl Awmi {
             let _ = gpu::kms_reset_boot_atomic(self.gpu, 0);
         }
         self.grab(false);
+        self.clear_clipboard();
         self.term_call(term::DISPLAY_RECLAIM);
         println!("awmi: session ended ({}): display and input returned to the terminal", why);
     }
@@ -1605,10 +1691,17 @@ impl Awmi {
             let c = b.now().add_ns(offset_ns).to_civil();
             self.wm.tray.hour = c.hour;
             self.wm.tray.minute = c.minute;
+            self.wm.tray.tz_offset_min = self.tz_offset_min;
             self.wm.tray.clock_valid = true;
         }
         if self.net != 0 {
-            self.wm.tray.net_online = libd::net::status(self.net).is_ok_and(|s| s.link_up && s.dhcp_bound);
+            if let Ok(s) = libd::net::status(self.net) {
+                self.wm.tray.net_online = s.link_up && s.dhcp_bound;
+                self.wm.tray.net_ip = s.ip;
+            } else {
+                self.wm.tray.net_online = false;
+                self.wm.tray.net_ip = [0; 4];
+            }
         }
         if self.audio != 0 {
             // Capture streams open (b bits 0-7): the microphone is live. Only the audio service
@@ -1621,8 +1714,11 @@ impl Awmi {
                 }
             }
             let mut devs = [libd::audio::DeviceEntry::empty(); 8];
-            if let Ok(n) = libd::audio::list_devices(self.audio, &mut devs) {
-                self.wm.tray.audio_muted = devs[..n].iter().find(|d| d.active_out).is_some_and(|d| d.muted || d.volume == 0);
+            if let Ok(n) = libd::audio::list_devices(self.audio, &mut devs)
+                && let Some(d) = devs[..n].iter().find(|d| d.active_out)
+            {
+                self.wm.tray.audio_muted = d.muted || d.volume == 0;
+                self.wm.tray.audio_volume = d.volume.min(100);
             }
         }
         self.wm.tray.indicators = self.ext_indicators | if self.mic_live { wire::IND_MIC_LIVE } else { 0 };
@@ -1723,6 +1819,28 @@ impl Awmi {
                 }
                 let px = (ob.width as usize) * (ob.height as usize);
                 let (w, h) = (ob.width, ob.height);
+                // Lazily generate & cache the procedural desktop backdrop per output (zero per-frame math).
+                let want_sig = u64::from(wm.theme.desktop_bg)
+                    ^ (u64::from(wm.theme.accent) << 17)
+                    ^ (u64::from(wm.theme.focus_ring) << 49)
+                    ^ (u64::from(settings.backdrop as u8) << 56)
+                    ^ (u64::from(w) << 1)
+                    ^ (u64::from(h) << 33);
+                let bg_opt = if ob.adapter != 0 && !matches!(settings.backdrop, BackdropStyle::Flat) && wm.theme.focus_ring < 2 {
+                    if ob.backdrop.len() != px || ob.backdrop_sig != want_sig {
+                        ob.backdrop.resize(px, wm.theme.desktop_bg | 0xFF00_0000);
+                        render_backdrop(&mut ob.backdrop, w, h, &wm.theme, settings.backdrop);
+                        ob.backdrop_sig = want_sig;
+                    }
+                    Some((ob.backdrop.as_slice(), w, h))
+                } else {
+                    if !ob.backdrop.is_empty() {
+                        ob.backdrop.clear();
+                        ob.backdrop.shrink_to_fit();
+                        ob.backdrop_sig = 0;
+                    }
+                    None
+                };
                 let Some(mut canvas) = Canvas::new(pixels_of(&mut ob.map, px), w, h, w) else { continue };
                 let eff_scale = if output_scales.iter().any(|&(id, _)| id == out.adapter_id) {
                     out.scale
@@ -1735,13 +1853,13 @@ impl Awmi {
                     Some(t) => {
                         let prev = t.scale;
                         t.scale = eff_scale;
-                        let d = wm.composite_output(out, &mut canvas, t, |wid| {
+                        let d = wm.composite_output_with_backdrop(out, &mut canvas, t, bg_opt, |wid| {
                             surfaces.iter().find(|s| s.window == wid).map(|s| SurfaceView { bytes: s.map.bytes(), width: s.width, height: s.height, pitch_bytes: s.pitch })
                         });
                         t.scale = prev;
                         d
                     }
-                    None => wm.composite_output(out, &mut canvas, &mut bitmap, |wid| {
+                    None => wm.composite_output_with_backdrop(out, &mut canvas, &mut bitmap, bg_opt, |wid| {
                         surfaces.iter().find(|s| s.window == wid).map(|s| SurfaceView { bytes: s.map.bytes(), width: s.width, height: s.height, pitch_bytes: s.pitch })
                     }),
                 };
@@ -1867,7 +1985,7 @@ impl Awmi {
     // ---- client requests --------------------------------------------------------------------------
 
     fn on_client(&mut self, id: u32) {
-        let mut buf = alloc::vec![0u8; HEADER + 1024];
+        let mut buf = alloc::vec![0u8; HEADER + wire::MAX_CLIPBOARD + 256];
         loop {
             let Some(c) = self.clients.iter().find(|c| c.id == id && c.ch != 0) else { return };
             let ch = c.ch;
@@ -1939,7 +2057,7 @@ impl Awmi {
             wire::OP_STATUS if admin || role == Role::Query => {
                 let mut b = [0u8; STATUS_BYTES];
                 self.status().encode(&mut b);
-                (0, 0, 0, b.to_vec())
+                (0, 0, self.settings.pack(), b.to_vec())
             }
             wire::OP_SESSION_START if admin => match self.session_start(h.a & (wire::SESSION_DEMO | wire::SESSION_DESKTOP)) {
                 Ok(n) => ok(u64::from(n), 0),
@@ -1962,12 +2080,50 @@ impl Awmi {
                 if h.b & wire::SET_MOTION != 0 {
                     s.reduce_motion = want.reduce_motion;
                 }
+                if h.b & wire::SET_ACCENT != 0 {
+                    s.accent = want.accent;
+                }
+                if h.b & wire::SET_BACKDROP != 0 {
+                    s.backdrop = want.backdrop;
+                }
+                if h.b & wire::SET_GAPS != 0 {
+                    s.window_gaps = want.window_gaps;
+                }
+                if h.b & wire::SET_DOCK != 0 {
+                    s.dock_compact = want.dock_compact;
+                    s.dock_autohide = want.dock_autohide;
+                }
                 if s != self.settings {
                     self.settings = s;
                     self.apply_settings();
                     self.persist_settings();
                 }
                 ok(self.settings.pack(), 0)
+            }
+            wire::OP_CLIPBOARD_SET if role == Role::Window => {
+                if !self.active || self.wm.lock.active || self.wm.perm_prompt.active {
+                    return err(sys::ERR_ACCESS_DENIED);
+                }
+                let focused_owner = self.wm.focused.and_then(|wid| self.wm.window(wid)).map(|w| w.owner);
+                if focused_owner != Some(id) {
+                    return err(sys::ERR_ACCESS_DENIED);
+                }
+                if payload.len() > wire::MAX_CLIPBOARD || core::str::from_utf8(payload).is_err() {
+                    return err(sys::ERR_INVALID_ARGS);
+                }
+                self.clipboard.clear();
+                self.clipboard.extend_from_slice(payload);
+                ok(payload.len() as u64, 0)
+            }
+            wire::OP_CLIPBOARD_GET if role == Role::Window => {
+                if !self.active || self.wm.lock.active || self.wm.perm_prompt.active {
+                    return err(sys::ERR_ACCESS_DENIED);
+                }
+                let focused_owner = self.wm.focused.and_then(|wid| self.wm.window(wid)).map(|w| w.owner);
+                if focused_owner != Some(id) {
+                    return err(sys::ERR_ACCESS_DENIED);
+                }
+                (0, self.clipboard.len() as u64, 0, self.clipboard.clone())
             }
             wire::OP_SET_DISPLAY if admin => {
                 if self.gpu == 0 {
@@ -2124,6 +2280,7 @@ impl Awmi {
                 self.kbd_id = kbd_id;
                 self.tz_offset_min = tz_min;
                 self.wm.lock.set_language(lang_id);
+                self.wm.lock.set_keyboard(kbd_id);
                 self.push_keyboard_layout();
                 self.next_tray = 0;
                 self.poll_tray();
@@ -2340,6 +2497,8 @@ impl Awmi {
                     hw_cursor: false,
                     async_flip: false,
                     native_kms: false,
+                    backdrop: Vec::new(),
+                    backdrop_sig: 0,
                 });
                 self.relayout();
                 println!("awmi: test: virtual output {}x{} added right of the others", w, hh);
@@ -2445,7 +2604,12 @@ fn main(s: *const Startup) -> i32 {
             (None, 0, 0)
         }
     };
-    let themes = [load_theme(ThemeId::DarkSlate), load_theme(ThemeId::HighContrast)];
+    let themes = [
+        load_theme(ThemeId::DarkSlate),
+        load_theme(ThemeId::HighContrast),
+        load_theme(ThemeId::MidnightObsidian),
+        load_theme(ThemeId::LightPaper),
+    ];
     let persisted = if test_mode { None } else { load_desktop_settings() };
     let oobe_loc = if test_mode { None } else { load_oobe_locale() };
     let init_lang = oobe_loc.as_ref().map_or(0u8, |c| Language::from_code(&c.language).id());
@@ -2459,7 +2623,12 @@ fn main(s: *const Startup) -> i32 {
     let mut init_hdr = false;
     let mut init_pinned = None;
     if let Some(p) = persisted {
-        init_settings.theme = if p.theme == "high-contrast" { ThemeId::HighContrast } else { ThemeId::DarkSlate };
+        init_settings.theme = ThemeId::from_slug(&p.theme).unwrap_or(ThemeId::DarkSlate);
+        init_settings.accent = AccentId::from_slug(&p.accent).unwrap_or(AccentId::DiscreteBlue);
+        init_settings.backdrop = BackdropStyle::from_slug(&p.backdrop).unwrap_or(BackdropStyle::HorizonGlow);
+        init_settings.window_gaps = WindowGaps::from_pixels(p.window_gaps);
+        init_settings.dock_compact = p.dock_compact;
+        init_settings.dock_autohide = p.dock_autohide;
         if let Some(sc) = p.text_scale {
             init_settings.text_scale = sc;
             init_scale_set = true;
@@ -2471,8 +2640,10 @@ fn main(s: *const Startup) -> i32 {
         init_hdr = p.display_hdr;
         init_pinned = p.pinned_apps;
         println!(
-            "awmi: loaded saved settings (theme={}, text={}%, motion={})",
+            "awmi: loaded saved settings (theme={}, accent={}, backdrop={}, text={}%, motion={})",
             init_settings.theme.name(),
+            init_settings.accent.name(),
+            init_settings.backdrop.name(),
             init_settings.text_scale,
             if init_settings.reduce_motion { "reduced" } else { "on" }
         );
@@ -2537,6 +2708,7 @@ fn main(s: *const Startup) -> i32 {
         pack_len,
         themes,
         settings: init_settings,
+        clipboard: Vec::new(),
         scale_set: init_scale_set,
         output_scales: Vec::new(),
         saved_output_scale: init_output_scale,

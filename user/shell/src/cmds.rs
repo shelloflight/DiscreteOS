@@ -1608,9 +1608,10 @@ fn apps_cmd(sh: &Shell, args: &[String]) -> Res {
         }
         Some("launch") => {
             let Some(name) = args.get(1) else {
-                return Err(String::from("apps: usage: apps launch <name>"));
+                return Err(String::from("apps: usage: apps launch <name> [argument]"));
             };
-            let st = appmgr::launch(admin()?, name).map_err(|e| format!("apps: launch {} failed ({})", name, sys::status(e)))?;
+            let arg = args[2..].join(" ");
+            let st = appmgr::launch_with_arg(admin()?, name, &arg).map_err(|e| format!("apps: launch {} failed ({})", name, sys::status(e)))?;
             sh.write(&show::ok_line(if st == 2 {
                 "permission prompt opened in compositor"
             } else {

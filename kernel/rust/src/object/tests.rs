@@ -420,6 +420,26 @@ fn lifetimes(t: &mut T) {
     check!(t, p.vmar_destroy(sub3).is_ok());
     p.handle_close(sub2).unwrap();
     p.handle_close(sub3).unwrap();
+    // vmo_clone copies only committed pages; the copy is independent of the source.
+    let lc = p.vmo_clone(lz, 2 * 4096, 4 * 4096).unwrap();
+    check!(t, vmo::committed_frames() == frames0 + 4); // pages 3 and 5 of lz -> pages 1 and 3 of the copy
+    let mut cbuf = [0u8; 4];
+    check!(t, p.vmo_read(lc, 4096, &mut cbuf).is_ok() && &cbuf == b"lazy");
+    check!(t, p.vmo_read(lc, 0, &mut cbuf).is_ok() && cbuf == [0; 4]);
+    check!(t, vmo::committed_frames() == frames0 + 4); // reading the uncommitted page commits nothing
+    check!(t, p.vmo_write(lc, 4096, b"copy").is_ok());
+    check!(t, p.vmo_read(lz, 3 * 4096, &mut cbuf).is_ok() && &cbuf == b"lazy"); // source unchanged
+    check!(t, p.vmo_clone(lz, 100, 4096) == Err(Status::InvalidArgs)); // unaligned
+    check!(t, p.vmo_clone(lz, 8 * 4096, 4096) == Err(Status::OutOfRange)); // starts past the end
+    let lg = p.vmo_clone(lz, 0, 16 * 4096).unwrap(); // grows: pages past the source end read as zero
+    check!(t, p.vmo_size(lg) == Ok(16 * 4096));
+    check!(t, p.vmo_read(lg, 3 * 4096, &mut cbuf).is_ok() && &cbuf == b"lazy");
+    check!(t, p.vmo_read(lg, 12 * 4096, &mut cbuf).is_ok() && cbuf == [0; 4]);
+    p.handle_close(lg).unwrap();
+    let lz_ro = p.handle_duplicate(lz, Rights::MAP).unwrap();
+    check!(t, p.vmo_clone(lz_ro, 0, 4096) == Err(Status::AccessDenied)); // needs READ
+    p.handle_close(lz_ro).unwrap();
+    p.handle_close(lc).unwrap();
     p.handle_close(lz).unwrap();
     check!(t, vmo::committed_frames() == frames0);
     p.process_kill(ch2).unwrap();

@@ -287,9 +287,78 @@ static void update_slice(struct percpu *pc, uint64_t now)
     timer_start_oneshot(&pc->slice_timer, pc->slice_end_ns - now, slice_expired, pc);
 }
 
-/* ---- placement ------------------------------------------------------------------------------ */
+/* ---- periodic busy-CPU load balancing ------------------------------------------------------- */
+
+/* When all CPUs are busy running CPU-bound threads, idle stealing never triggers; an overloaded
+ * CPU's extra ready threads would wait while another busy CPU runs only its single thread. A
+ * per-CPU oneshot timer (armed only while non-idle on SMP, cancelled on idle entry so idle CPUs
+ * stay tickless) pulls one eligible thread from the busiest CPU when the load gap is >= 2. */
+#define SCHED_BALANCE_NS (20 * NS_PER_MS)
 
 static volatile bool aps_freezing;
+
+static void balance_tick(struct ktimer *tm, void *ctx)
+{
+    struct percpu *pc = ctx;
+    if (!smp_active() || __atomic_load_n(&aps_freezing, __ATOMIC_ACQUIRE))
+        return;
+    if (pc->current == pc->idle)
+        return;
+
+    uint32_t my_load = 1u + __atomic_load_n(&pc->rq.nr_ready, __ATOMIC_RELAXED);
+    struct percpu *busiest = NULL;
+    uint32_t max_load = my_load + 1u;                 /* require imbalance >= 2 to avoid ping-pong */
+    for (uint32_t k = 1; k < cpu_slots; k++) {
+        struct percpu *v = cpus[(pc->cpu_id + k) % cpu_slots];
+        if (!v || !__atomic_load_n(&v->online, __ATOMIC_ACQUIRE))
+            continue;
+        uint32_t nr = __atomic_load_n(&v->rq.nr_ready, __ATOMIC_RELAXED);
+        if (!nr)
+            continue;
+        uint32_t load = nr + (v->current != v->idle ? 1u : 0u);
+        if (load > max_load) {
+            max_load = load;
+            busiest = v;
+        }
+    }
+
+    if (busiest) {
+        uint64_t f = spin_lock_irqsave(&pc->rq.lock);
+        if (pc->current != pc->idle && spin_trylock(&busiest->rq.lock)) {
+            uint32_t ml = 1u + pc->rq.nr_ready;
+            uint32_t bl = (busiest->current != busiest->idle ? 1u : 0u) + busiest->rq.nr_ready;
+            struct thread *t = (bl >= ml + 2u) ? rq_take_for(&busiest->rq, pc->cpu_id) : NULL;
+            spin_unlock(&busiest->rq.lock);
+            if (t) {
+                t->cpu = pc->cpu_id;
+                rq_push(&pc->rq, t);
+                pc->balances++;
+                if (t->prio > pc->cur_prio)
+                    pc->need_resched = 1;
+                else
+                    update_slice(pc, 0);
+            }
+        }
+        spin_unlock_irqrestore(&pc->rq.lock, f);
+    }
+
+    if (pc->current != pc->idle && !__atomic_load_n(&aps_freezing, __ATOMIC_ACQUIRE))
+        timer_start_oneshot(tm, SCHED_BALANCE_NS, balance_tick, pc);
+}
+
+/* rq lock of this CPU held. Arm while busy on SMP; cancel on idle so idle CPUs stay tickless. */
+static void update_balance(struct percpu *pc, const struct thread *next)
+{
+    if (next == pc->idle || !smp_active() || __atomic_load_n(&aps_freezing, __ATOMIC_ACQUIRE)) {
+        if (pc->balance_timer.pending)
+            timer_cancel(&pc->balance_timer);
+        return;
+    }
+    if (!pc->balance_timer.pending)
+        timer_start_oneshot(&pc->balance_timer, SCHED_BALANCE_NS, balance_tick, pc);
+}
+
+/* ---- placement ------------------------------------------------------------------------------ */
 
 void sched_freeze_aps(bool on)
 {
@@ -564,6 +633,7 @@ static void switch_locked(struct percpu *pc)
     pc->need_resched = 0;
     if (next == prev) {
         update_slice(pc, 0);
+        update_balance(pc, next);
         return;
     }
     if (requeued)
@@ -586,6 +656,7 @@ static void switch_locked(struct percpu *pc)
     pc->switched_from = prev;
     next->on_cpu = true;
     update_slice(pc, now);
+    update_balance(pc, next);
     switch_user_state(pc, prev, next);
 
     context_switch(&prev->rsp, next->rsp, &prev->ssp, next->ssp);

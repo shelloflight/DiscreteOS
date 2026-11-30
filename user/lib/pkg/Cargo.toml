@@ -1,0 +1,26 @@
+# `dospkg`: pure `no_std`, `#![forbid(unsafe_code)]` package reader for D-CMPL's compatible-app
+# installer: streaming GZIP/DEFLATE, tar, Alpine `APKINDEX` parsing and dependency resolution,
+# and Alpine package (`.apk` v2) verification (signed index -> SHA-1 control -> SHA-256 data)
+# and extraction. Bounded memory: packages are read from a random-access source in pieces.
+[package]
+name = "dospkg"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+doscrypt = { path = "../crypto" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.test]
+opt-level = 2
+overflow-checks = true
