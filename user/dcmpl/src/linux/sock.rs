@@ -462,6 +462,32 @@ fn connect(s: &mut Server, fd: u64, addr: u64, len: u64) -> SysResult {
         s.dirty = true;
         return Ok(0);
     }
+    if name.ends_with(b"/pulse/native") || name == b"pulse/native" {
+        let audio_ep = libd::audio::playback_endpoint();
+        if audio_ep == 0 {
+            return Ok(-ENOENT);
+        }
+        let ty = u.borrow().ty;
+        let srv_end = Rc::new(RefCell::new(UnixSock::new(ty, 0)));
+        {
+            let mut g = u.borrow_mut();
+            g.state = UState::Connected;
+            g.peer = Rc::downgrade(&srv_end);
+            g.peer_name = Some(name.clone());
+        }
+        {
+            let mut sv = srv_end.borrow_mut();
+            sv.state = UState::Connected;
+            sv.peer = Rc::downgrade(&u);
+            sv.wl_client = true;
+        }
+        let pa = s.pa.get_or_insert_with(|| Rc::new(RefCell::new(super::pulse::PulseServer::new(audio_ep)))).clone();
+        if !pa.borrow_mut().add_client(srv_end) {
+            return Ok(-ECONNREFUSED);
+        }
+        s.dirty = true;
+        return Ok(0);
+    }
     let target = s.unix_names.get(&name).and_then(Weak::upgrade);
     let Some(target) = target else {
         return Ok(if name.starts_with(b"\0") { -ECONNREFUSED } else { -ENOENT });
@@ -730,8 +756,20 @@ fn getsockopt(s: &Server, fd: u64, level: u64, opt: u64, val: u64, lenp: u64) ->
     let m = s.mem();
     if level != SOL_SOCKET {
         if let Kind::Inet(_) = f.borrow().kind {
-            // IPPROTO_TCP options: report as set (TCP_NODELAY etc.)
-            return if m.put_u32(val, 1) && m.put_u32(lenp, 4) { 0 } else { -EFAULT };
+            // SOL_IP = 0, SOL_TCP = 6, SOL_UDP = 17.
+            let v: u32 = match (level, opt) {
+                (0, 2) => 64,   // IP_TTL
+                (0, 10) => 0,   // IP_MTU_DISCOVER: IP_PMTUDISC_DONT
+                (0, 14) => 1500, // IP_MTU
+                (6, 1) => 1,    // TCP_NODELAY
+                (6, 2) => 1460, // TCP_MAXSEG
+                (6, 4) => 60,   // TCP_KEEPIDLE
+                (6, 5) => 10,   // TCP_KEEPINTVL
+                (6, 6) => 5,    // TCP_KEEPCNT
+                (6, _) => 0,    // other TCP options: disabled
+                _ => return -ENOPROTOOPT(),
+            };
+            return if m.put_u32(val, v) && m.put_u32(lenp, 4) { 0 } else { -EFAULT };
         }
         return -ENOPROTOOPT();
     }
@@ -929,14 +967,18 @@ pub fn syscall(s: &mut Server, nr: u64, r: &Regs) -> Option<SysResult> {
         51 => names(s, a0, a1, a2, false),
         52 => names(s, a0, a1, a2, true),
         54 => {
-            // setsockopt: SO_PASSCRED is kept; the rest are accepted
+            // setsockopt: refuse UDP GSO/GRO (SOL_UDP = 17, UDP_SEGMENT = 103, UDP_GRO = 104)
+            // so QUIC stacks (e.g. Firefox Neqo) emit standard MTU-sized UDP datagrams.
+            let Some(f) = s.fds().get(a0) else { return Some(Ok(-EBADF)) };
+            if a1 == 17 && matches!(a2, 103 | 104) {
+                return Some(Ok(-ENOPROTOOPT()));
+            }
             if a1 == SOL_SOCKET && a2 == 16
-                && let Some(f) = s.fds().get(a0)
                 && let Some(u) = unix_of(&f)
             {
                 u.borrow_mut().passcred = s.mem().u32(a3).unwrap_or(0) != 0;
             }
-            if s.fds().get(a0).is_none() { -EBADF } else { 0 }
+            0
         }
         55 => getsockopt(s, a0, a1, a2, a3, a4),
         44 => {

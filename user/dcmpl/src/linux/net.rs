@@ -9,6 +9,8 @@
 //! threads, Wayland rendering, or input.
 
 use alloc::collections::VecDeque;
+use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -23,9 +25,15 @@ use super::*;
 
 const DNS_STUB: [u8; 4] = [127, 0, 0, 53];
 const CONNECT_TIMEOUT_MS: u32 = 10_000;
-const MAX_NET_WORKERS: usize = 16;
+const MAX_CONNECT_WORKERS: usize = 32;
+const MAX_DNS_WORKERS: usize = 16;
+const TCP_TX_CAP: usize = 256 * 1024;
+const TCP_TX_CHUNK: usize = 32 * 1024;
+const DNS_CACHE_MAX: usize = 256;
+const DNS_POS_TTL_NS: u64 = 30_000_000_000;
+const DNS_NEG_TTL_NS: u64 = 10_000_000_000;
 
-// ---- async network worker pool ------------------------------------------------------------------
+// ---- async network worker pools (separate pools so stalled connects never starve DNS) -----------
 
 static WAKE_EV: AtomicU32 = AtomicU32::new(0);
 
@@ -43,48 +51,74 @@ fn wake_server() {
 type ConnectSlot = Arc<Mutex<Option<Result<TcpStream, i64>>>>;
 type DnsSlot = Arc<Mutex<VecDeque<(Vec<u8>, [u8; 4], u16)>>>;
 
-enum NetJob {
-    Connect { ep: Handle, ip: [u8; 4], port: u16, slot: ConnectSlot },
-    Dns { query: Vec<u8>, slot: DnsSlot },
+struct ConnectJob {
+    ep: Handle,
+    ip: [u8; 4],
+    port: u16,
+    slot: ConnectSlot,
 }
 
-struct NetPool {
-    jobs: Mutex<VecDeque<NetJob>>,
+struct DnsJob {
+    query: Vec<u8>,
+    slot: DnsSlot,
+}
+
+struct WorkerPool<T> {
+    jobs: Mutex<VecDeque<T>>,
     ev: AtomicU32,
     workers: AtomicUsize,
     idle: AtomicUsize,
 }
 
-static POOL: NetPool = NetPool {
-    jobs: Mutex::new(VecDeque::new()),
-    ev: AtomicU32::new(0),
-    workers: AtomicUsize::new(0),
-    idle: AtomicUsize::new(0),
-};
-
-fn run_job(job: NetJob) {
-    match job {
-        NetJob::Connect { ep, ip, port, slot } => {
-            let r = TcpStream::connect(ep, ip, port, CONNECT_TIMEOUT_MS);
-            *slot.lock() = Some(r);
-            wake_server();
+impl<T> WorkerPool<T> {
+    const fn new() -> Self {
+        Self {
+            jobs: Mutex::new(VecDeque::new()),
+            ev: AtomicU32::new(0),
+            workers: AtomicUsize::new(0),
+            idle: AtomicUsize::new(0),
         }
-        NetJob::Dns { query, slot } => {
-            if let Some(ans) = dns_answer(&query) {
-                slot.lock().push_back((ans, DNS_STUB, 53));
-                wake_server();
+    }
+
+    fn ensure_event(&self) -> Handle {
+        let cur = self.ev.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur;
+        }
+        let Ok(ev) = sys::event_create() else { return 0 };
+        match self.ev.compare_exchange(0, ev, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => ev,
+            Err(existing) => {
+                sys::handle_close(ev);
+                existing
             }
         }
     }
 }
 
-fn worker_loop() {
+static CONNECT_POOL: WorkerPool<ConnectJob> = WorkerPool::new();
+static DNS_POOL: WorkerPool<DnsJob> = WorkerPool::new();
+
+fn run_connect(job: ConnectJob) {
+    let r = TcpStream::connect(job.ep, job.ip, job.port, CONNECT_TIMEOUT_MS);
+    *job.slot.lock() = Some(r);
+    wake_server();
+}
+
+fn run_dns(job: DnsJob) {
+    if let Some(ans) = dns_answer(&job.query) {
+        job.slot.lock().push_back((ans, DNS_STUB, 53));
+        wake_server();
+    }
+}
+
+fn connect_worker_loop() {
     loop {
         let job = {
-            let mut q = POOL.jobs.lock();
+            let mut q = CONNECT_POOL.jobs.lock();
             let j = q.pop_front();
             if q.is_empty() {
-                let ev = POOL.ev.load(Ordering::Relaxed);
+                let ev = CONNECT_POOL.ev.load(Ordering::Relaxed);
                 if ev != 0 {
                     sys::event_signal(ev, sys::SIGNALED, 0);
                 }
@@ -92,48 +126,59 @@ fn worker_loop() {
             j
         };
         if let Some(j) = job {
-            run_job(j);
+            run_connect(j);
             continue;
         }
-        let ev = POOL.ev.load(Ordering::Acquire);
+        let ev = CONNECT_POOL.ev.load(Ordering::Acquire);
         if ev == 0 {
             return;
         }
-        POOL.idle.fetch_add(1, Ordering::AcqRel);
+        CONNECT_POOL.idle.fetch_add(1, Ordering::AcqRel);
         let _ = sys::object_wait(ev, sys::SIGNALED, sys::WAIT_FOREVER);
-        POOL.idle.fetch_sub(1, Ordering::AcqRel);
+        CONNECT_POOL.idle.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn ensure_pool_event() -> Handle {
-    let cur = POOL.ev.load(Ordering::Acquire);
-    if cur != 0 {
-        return cur;
-    }
-    let Ok(ev) = sys::event_create() else { return 0 };
-    match POOL.ev.compare_exchange(0, ev, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => ev,
-        Err(existing) => {
-            sys::handle_close(ev);
-            existing
+fn dns_worker_loop() {
+    loop {
+        let job = {
+            let mut q = DNS_POOL.jobs.lock();
+            let j = q.pop_front();
+            if q.is_empty() {
+                let ev = DNS_POOL.ev.load(Ordering::Relaxed);
+                if ev != 0 {
+                    sys::event_signal(ev, sys::SIGNALED, 0);
+                }
+            }
+            j
+        };
+        if let Some(j) = job {
+            run_dns(j);
+            continue;
         }
+        let ev = DNS_POOL.ev.load(Ordering::Acquire);
+        if ev == 0 {
+            return;
+        }
+        DNS_POOL.idle.fetch_add(1, Ordering::AcqRel);
+        let _ = sys::object_wait(ev, sys::SIGNALED, sys::WAIT_FOREVER);
+        DNS_POOL.idle.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn enqueue_job(job: NetJob) {
-    let ev = ensure_pool_event();
+fn enqueue_connect(job: ConnectJob) {
+    let ev = CONNECT_POOL.ensure_event();
     if ev == 0 {
-        run_job(job);
+        run_connect(job);
         return;
     }
-    let need_worker = POOL.idle.load(Ordering::Acquire) == 0;
-    if need_worker {
-        let mut cur = POOL.workers.load(Ordering::Acquire);
-        while cur < MAX_NET_WORKERS {
-            match POOL.workers.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+    if CONNECT_POOL.idle.load(Ordering::Acquire) == 0 {
+        let mut cur = CONNECT_POOL.workers.load(Ordering::Acquire);
+        while cur < MAX_CONNECT_WORKERS {
+            match CONNECT_POOL.workers.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
-                    if ThreadBuilder::new().stack_size(64 * 1024).spawn(worker_loop).is_err() {
-                        POOL.workers.fetch_sub(1, Ordering::AcqRel);
+                    if ThreadBuilder::new().stack_size(64 * 1024).spawn(connect_worker_loop).is_err() {
+                        CONNECT_POOL.workers.fetch_sub(1, Ordering::AcqRel);
                     }
                     break;
                 }
@@ -141,13 +186,71 @@ fn enqueue_job(job: NetJob) {
             }
         }
     }
-    if POOL.workers.load(Ordering::Acquire) == 0 {
-        run_job(job);
+    if CONNECT_POOL.workers.load(Ordering::Acquire) == 0 {
+        run_connect(job);
         return;
     }
-    let mut q = POOL.jobs.lock();
+    let mut q = CONNECT_POOL.jobs.lock();
     q.push_back(job);
     sys::event_signal(ev, 0, sys::SIGNALED);
+}
+
+fn enqueue_dns(job: DnsJob) {
+    let ev = DNS_POOL.ensure_event();
+    if ev == 0 {
+        run_dns(job);
+        return;
+    }
+    if DNS_POOL.idle.load(Ordering::Acquire) == 0 {
+        let mut cur = DNS_POOL.workers.load(Ordering::Acquire);
+        while cur < MAX_DNS_WORKERS {
+            match DNS_POOL.workers.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    if ThreadBuilder::new().stack_size(64 * 1024).spawn(dns_worker_loop).is_err() {
+                        DNS_POOL.workers.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    break;
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+    if DNS_POOL.workers.load(Ordering::Acquire) == 0 {
+        run_dns(job);
+        return;
+    }
+    let mut q = DNS_POOL.jobs.lock();
+    q.push_back(job);
+    sys::event_signal(ev, 0, sys::SIGNALED);
+}
+
+// ---- local DNS cache (instant hits on D-CMPL event loop; never caches timeouts) -----------------
+
+struct DnsCacheEntry {
+    host: String,
+    /// `Some(ip)` = positive A record, `None` = definitive NXDOMAIN/NODATA.
+    ip: Option<[u8; 4]>,
+    expires_ns: u64,
+}
+
+static DNS_CACHE: Mutex<Vec<DnsCacheEntry>> = Mutex::new(Vec::new());
+
+fn dns_cache_lookup(host: &str) -> Option<Option<[u8; 4]>> {
+    let now = sys::clock_ns();
+    let mut c = DNS_CACHE.lock();
+    c.retain(|e| e.expires_ns > now);
+    c.iter().find(|e| e.host.eq_ignore_ascii_case(host)).map(|e| e.ip)
+}
+
+fn dns_cache_store(host: &str, ip: Option<[u8; 4]>) {
+    let ttl = if ip.is_some() { DNS_POS_TTL_NS } else { DNS_NEG_TTL_NS };
+    let exp = sys::clock_ns().saturating_add(ttl);
+    let mut c = DNS_CACHE.lock();
+    c.retain(|e| !e.host.eq_ignore_ascii_case(host));
+    if c.len() >= DNS_CACHE_MAX {
+        c.remove(0);
+    }
+    c.push(DnsCacheEntry { host: String::from(host), ip, expires_ns: exp });
 }
 
 // ---- InetSock -----------------------------------------------------------------------------------
@@ -160,6 +263,9 @@ pub struct InetSock {
     blocking_connect: bool,
     dns_rx: Option<DnsSlot>,
     rx: VecDeque<u8>,
+    tx: VecDeque<u8>,
+    tx_inflight: usize,
+    tx_err: i64,
     dgrams: VecDeque<(Vec<u8>, [u8; 4], u16)>,
     peer: Option<([u8; 4], u16)>,
     local: ([u8; 4], u16),
@@ -206,6 +312,9 @@ impl InetSock {
             blocking_connect: false,
             dns_rx: None,
             rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            tx_inflight: 0,
+            tx_err: 0,
             dgrams: VecDeque::new(),
             peer: None,
             local: ([0; 4], 0),
@@ -282,9 +391,66 @@ impl InetSock {
         }
     }
 
-    /// Pull whatever arrived into the local buffers (never waits).
+    /// True while buffered or in-flight TCP TX data still needs pumping on `KEY_NET`.
+    fn has_tx_work(&self) -> bool {
+        !self.tx.is_empty() || self.tx_inflight > 0
+    }
+
+    /// Progress non-blocking TCP TX against `net.dsvc` without ever blocking the event loop.
+    fn flush_tx(&mut self) -> bool {
+        let mut progressed = false;
+        let Some(t) = self.tcp.as_mut() else {
+            self.tx.clear();
+            self.tx_inflight = 0;
+            return false;
+        };
+        if let Some(res) = t.poll_write() {
+            self.tx_inflight = 0;
+            match res {
+                Ok(sent) => {
+                    let drop_n = sent.min(self.tx.len());
+                    self.tx.drain(..drop_n);
+                    self.seq += 1;
+                    progressed = true;
+                }
+                Err(_) => {
+                    self.tx.clear();
+                    self.tx_err = EPIPE;
+                    self.shut_wr = true;
+                    self.seq += 1;
+                    return true;
+                }
+            }
+        }
+        if t.write_in_flight() || self.tx.is_empty() {
+            return progressed;
+        }
+        let want = self.tx.len().min(TCP_TX_CHUNK);
+        let mut chunk = alloc::vec![0u8; want];
+        for (dst, &b) in chunk.iter_mut().zip(self.tx.iter().take(want)) {
+            *dst = b;
+        }
+        match t.try_write_start(&chunk) {
+            Ok(n) => {
+                self.tx_inflight = n;
+            }
+            Err(sys::ERR_SHOULD_WAIT) => {}
+            Err(_) => {
+                self.tx.clear();
+                self.tx_inflight = 0;
+                self.tx_err = EPIPE;
+                self.shut_wr = true;
+                self.seq += 1;
+                progressed = true;
+            }
+        }
+        progressed
+    }
+
+    /// Pull whatever arrived into the local buffers and advance non-blocking TX (never waits).
     fn pump(&mut self) {
         self.poll_async();
+        let _ = self.flush_tx();
         if let Some(t) = self.tcp.as_mut()
             && self.rx.len() < (1 << 20)
             && !self.eof
@@ -336,6 +502,24 @@ impl InetSock {
     }
 }
 
+/// Drain non-blocking TCP TX queues across all active `AF_INET` sockets (called on `KEY_NET`).
+pub fn pump_tx(s: &mut Server) -> bool {
+    let mut progressed = false;
+    s.inet_tx.retain(|w| {
+        let Some(rc) = w.upgrade() else {
+            return false;
+        };
+        let Ok(mut g) = rc.try_borrow_mut() else {
+            return true;
+        };
+        if g.flush_tx() {
+            progressed = true;
+        }
+        g.has_tx_work()
+    });
+    progressed
+}
+
 pub fn readiness(_s: &mut Server, f: &FileRef) -> (u32, u64) {
     let o = f.borrow();
     let Kind::Inet(i) = &o.kind else { return (0, 0) };
@@ -359,10 +543,10 @@ pub fn readiness(_s: &mut Server, f: &FileRef) -> (u32, u64) {
         if i.eof {
             r |= POLLIN | POLLRDNORM | POLLRDHUP;
         }
-        if !i.shut_wr {
+        if !i.shut_wr && i.tx_err == 0 && i.tx.len() < TCP_TX_CAP {
             r |= POLLOUT | POLLWRNORM;
         }
-        if i.err != 0 {
+        if i.err != 0 || i.tx_err != 0 {
             r |= POLLERR;
         }
     } else {
@@ -430,7 +614,7 @@ pub fn connect(s: &mut Server, f: &FileRef, sa: &[u8]) -> SysResult {
     g.peer = Some((ip, port));
     g.err = 0;
     g.connecting = Some(slot.clone());
-    enqueue_job(NetJob::Connect { ep, ip, port, slot });
+    enqueue_connect(ConnectJob { ep, ip, port, slot });
     g.poll_async();
     if g.connecting.is_none() {
         return if g.tcp.is_some() {
@@ -449,36 +633,11 @@ pub fn connect(s: &mut Server, f: &FileRef, sa: &[u8]) -> SysResult {
     }
 }
 
-/// Extract the QTYPE of a single-question DNS packet (to tell `A` lookups from instant NODATA).
-fn dns_qtype(q: &[u8]) -> Option<u16> {
+/// Parse `(qname, qtype, qend)` of a single-question DNS packet.
+fn dns_parse_question(q: &[u8]) -> Option<(String, u16, usize)> {
     if q.len() < 12 || u16::from_be_bytes([q[4], q[5]]) != 1 {
         return None;
     }
-    let mut at = 12;
-    loop {
-        let l = *q.get(at)? as usize;
-        at += 1;
-        if l == 0 {
-            break;
-        }
-        if l > 63 || at + l > q.len() {
-            return None;
-        }
-        at += l;
-    }
-    Some(u16::from_be_bytes([*q.get(at)?, *q.get(at + 1)?]))
-}
-
-/// A DNS query to the stub: the answer (A records through the D-OS resolver; NODATA otherwise).
-fn dns_answer(q: &[u8]) -> Option<Vec<u8>> {
-    if q.len() < 12 {
-        return None;
-    }
-    let qd = u16::from_be_bytes([q[4], q[5]]);
-    if qd != 1 {
-        return None;
-    }
-    // QNAME
     let mut at = 12;
     let mut name = Vec::new();
     loop {
@@ -501,19 +660,17 @@ fn dns_answer(q: &[u8]) -> Option<Vec<u8>> {
     if qend > q.len() {
         return None;
     }
+    let host = String::from_utf8(name).ok()?;
+    Some((host, qtype, qend))
+}
+
+/// Build a DNS reply packet for question `q[..qend]` with `rcode` and optional IPv4 `A` answer.
+fn dns_build_reply(q: &[u8], qend: usize, rcode: u8, ip: Option<[u8; 4]>) -> Vec<u8> {
     let mut r = Vec::with_capacity(qend + 16);
     r.extend_from_slice(&q[0..2]); // ID
     let rd = q[2] & 1;
     r.push(0x80 | rd); // QR, RD copied
-    let host = core::str::from_utf8(&name).ok()?;
-    let ip = if qtype == 1 {
-        let ep = libd::net::client_endpoint();
-        libd::net::resolve(ep, host).ok()
-    } else {
-        None
-    };
-    let rcode = if qtype == 1 && ip.is_none() { 3 } else { 0 }; // NXDOMAIN for a failed A lookup
-    r.push(0x80 | rcode); // RA
+    r.push(0x80 | (rcode & 0x0F)); // RA + RCODE
     r.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     r.extend_from_slice(&u16::from(ip.is_some()).to_be_bytes()); // ANCOUNT
     r.extend_from_slice(&[0, 0, 0, 0]); // NSCOUNT, ARCOUNT
@@ -526,7 +683,34 @@ fn dns_answer(q: &[u8]) -> Option<Vec<u8>> {
         r.extend_from_slice(&4u16.to_be_bytes());
         r.extend_from_slice(&ip);
     }
-    Some(r)
+    r
+}
+
+/// A DNS query to the stub: the answer (A records through the D-OS resolver; NODATA otherwise).
+/// Distinguishes transient timeouts (`SERVFAIL`, uncached) from definitive `NXDOMAIN` so transient
+/// drops never poison a browser's negative DNS cache.
+fn dns_answer(q: &[u8]) -> Option<Vec<u8>> {
+    let (host, qtype, qend) = dns_parse_question(q)?;
+    if qtype != 1 {
+        return Some(dns_build_reply(q, qend, 0, None));
+    }
+    if let Some(cached) = dns_cache_lookup(&host) {
+        return Some(dns_build_reply(q, qend, if cached.is_some() { 0 } else { 3 }, cached));
+    }
+    let ep = libd::net::client_endpoint();
+    match libd::net::resolve(ep, &host) {
+        Ok(ip) => {
+            dns_cache_store(&host, Some(ip));
+            Some(dns_build_reply(q, qend, 0, Some(ip)))
+        }
+        Err(sys::ERR_BAD_STATE) => {
+            dns_cache_store(&host, None);
+            Some(dns_build_reply(q, qend, 3, None)) // NXDOMAIN / NODATA
+        }
+        Err(_) => {
+            Some(dns_build_reply(q, qend, 2, None)) // SERVFAIL (transient: do not cache)
+        }
+    }
 }
 
 pub fn send_to(s: &mut Server, f: &FileRef, data: &[u8], flags: u64, nonblock: bool, to: Option<Vec<u8>>) -> SysResult {
@@ -540,22 +724,35 @@ pub fn send_to(s: &mut Server, f: &FileRef, data: &[u8], flags: u64, nonblock: b
         if g.connecting.is_some() {
             return if nonblock || flags & 0x40 != 0 || s.final_try { Ok(-EAGAIN) } else { Err(sys::WAIT_FOREVER) };
         }
-        if g.shut_wr {
+        let _ = g.flush_tx();
+        if g.shut_wr || g.tx_err != 0 {
             if flags & 0x4000 == 0 {
                 s.sigpipe = true;
             }
             return Ok(-EPIPE);
         }
-        let Some(t) = g.tcp.as_mut() else { return Ok(-ENOTCONN) };
-        return match t.write_all(data) {
-            Ok(()) => Ok(data.len() as i64),
-            Err(_) => {
-                if flags & 0x4000 == 0 {
-                    s.sigpipe = true;
-                }
-                Ok(-EPIPE)
+        if g.tcp.is_none() {
+            return Ok(-ENOTCONN);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let room = TCP_TX_CAP.saturating_sub(g.tx.len());
+        if room == 0 {
+            return if nonblock || flags & 0x40 != 0 || s.final_try { Ok(-EAGAIN) } else { Err(sys::WAIT_FOREVER) };
+        }
+        let take = data.len().min(room);
+        g.tx.extend(&data[..take]);
+        let _ = g.flush_tx();
+        let need_pump = g.has_tx_work();
+        drop(g);
+        if need_pump {
+            let weak = Rc::downgrade(&i);
+            if !s.inet_tx.iter().any(|w| w.ptr_eq(&weak)) {
+                s.inet_tx.push(weak);
             }
-        };
+        }
+        return Ok(take as i64);
     }
     let dest = match to.as_deref().and_then(parse_sa) {
         Some(d) => d,
@@ -568,22 +765,33 @@ pub fn send_to(s: &mut Server, f: &FileRef, data: &[u8], flags: u64, nonblock: b
         g.local.1 = ephemeral();
     }
     if dest.0 == DNS_STUB && dest.1 == 53 {
-        if dns_qtype(data) == Some(1) {
-            let slot = g.dns_rx.get_or_insert_with(|| Arc::new(Mutex::new(VecDeque::new()))).clone();
-            enqueue_job(NetJob::Dns { query: data.to_vec(), slot });
-            g.poll_async();
-            if !g.dgrams.is_empty() {
+        if let Some((host, qtype, qend)) = dns_parse_question(data) {
+            if qtype != 1 {
+                let ans = dns_build_reply(data, qend, 0, None);
+                g.dgrams.push_back((ans, DNS_STUB, 53));
+                g.seq += 1;
                 s.dirty = true;
+            } else if let Some(cached) = dns_cache_lookup(&host) {
+                let ans = dns_build_reply(data, qend, if cached.is_some() { 0 } else { 3 }, cached);
+                g.dgrams.push_back((ans, DNS_STUB, 53));
+                g.seq += 1;
+                s.dirty = true;
+            } else {
+                let slot = g.dns_rx.get_or_insert_with(|| Arc::new(Mutex::new(VecDeque::new()))).clone();
+                enqueue_dns(DnsJob { query: data.to_vec(), slot });
+                g.poll_async();
+                if !g.dgrams.is_empty() {
+                    s.dirty = true;
+                }
             }
-        } else if let Some(ans) = dns_answer(data) {
-            g.dgrams.push_back((ans, DNS_STUB, 53));
-            g.seq += 1;
-            s.dirty = true;
         }
         return Ok(data.len() as i64);
     }
     if dest.0[0] == 127 {
         return Ok(data.len() as i64); // loopback datagrams to nobody
+    }
+    if data.len() > 1472 {
+        return Ok(-90); // EMSGSIZE
     }
     if g.udp.is_none() {
         let ep = libd::net::client_endpoint();
@@ -597,8 +805,15 @@ pub fn send_to(s: &mut Server, f: &FileRef, data: &[u8], flags: u64, nonblock: b
         }
     }
     let Some(u) = g.udp.as_mut() else { return Ok(-101) };
-    match u.send_to(dest.0, dest.1, data) {
+    match u.try_send_to(dest.0, dest.1, data) {
         Ok(n) => Ok(n as i64),
+        Err(sys::ERR_SHOULD_WAIT) => {
+            if nonblock || flags & 0x40 != 0 || s.final_try {
+                Ok(-EAGAIN)
+            } else {
+                Err(sys::WAIT_FOREVER)
+            }
+        }
         Err(_) => Ok(-101),
     }
 }

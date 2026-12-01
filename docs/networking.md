@@ -24,9 +24,9 @@ public Root CAs compiled to `sys:/certs/roots.der`), `user/net` (`net.dsvc`),
 |---|---|
 | `virtio-net.ddrv` | VirtIO 1.0+ network adapter (PCI `1AF4:1041`): modern PCI transport, RX/TX virtqueues with 12-byte `virtio_net_hdr`, link status detection, MSI-X interrupts, IOMMU-confined DMA buffers. |
 | `e1000e.ddrv` | Intel Gigabit & 2.5GbE Ethernet (PCI `8086:*` class `02.00`): supports classic `e1000e`/`e1000` (82574L, I217/I218/I219) plus `igb` (I210/I211/I350) and `igc` (I225-V/I226-V 2.5GbE) extended queue registers (`0xC000`/`0xE000`, `SRRCTL`, `RXDCTL`/`TXDCTL` queue enable, `EIMS`/`IVAR`), dynamic link polling, batched TX/RX MMIO doorbells, zero-drop TX deferral, and IOMMU-confined 128-entry TX/RX rings. |
-| `r8169.ddrv` | Realtek Gigabit / 2.5GbE / 5GbE Ethernet (PCI `10EC:*` class `02.00`): supports RTL8111/8168/8169 and RTL8125/8125B/8125D/8126/8127 (auto-detected via PCI device ID / `TxConfig` XID), with 8125-specific TX doorbell (`0x90`), 32-bit IMR/ISR (`0x38`/`0x3C`) including `RXFIFOOver`/`TDU`, `RX_FETCH_DFLT_8125`, `MISC.RXDV_GATED_EN` clearing, explicit single-queue reset (`RSS_CTRL_8125` / `Q_NUM_CTRL_8125` cleared so warm reboots from multi-queue OSes steer all unicast frames to RX Queue 0), dynamic link polling, batched TX doorbells, zero-drop TX deferral, and IOMMU-confined 128-entry TX/RX rings. The MAC address is read as Linux reads it (the factory backup register `0x19E0` on RTL8125 and later, ERI `0xE0` on RTL8168E-VL and later, else `IDR0-5`; a random locally administered one if none is valid) and written back into the receive filter. |
-| `net.dsvc` | Owns the `dosnet::NetStack` state machine, runs automatic DHCPv4 configuration when a NIC attaches, manages client TCP/UDP/DNS/ICMP requests over shared `IoRing` channels, and enforces capability boundaries across endpoints. |
-| `dosnet` | Pure-Rust `no_std` network stack (`#![forbid(unsafe_code)]`): strict bounds-checked Ethernet II, ARP, IPv4, ICMPv4, UDP, DHCPv4, DNS (with compression-pointer loop and depth protection), RFC 9293 TCP, and strict TLS 1.3. |
+| `r8169.ddrv` | Realtek Gigabit / 2.5GbE / 5GbE Ethernet (PCI `10EC:*` class `02.00`): supports RTL8111/8168/8169 and RTL8125/8125B/8125D/8126/8127 (auto-detected via PCI device ID / `TxConfig` XID), with 8125-specific TX doorbell (`0x90`), 32-bit IMR/ISR (`0x38`/`0x3C`) including `RXFIFOOver`/`TDU`, `RX_FETCH_DFLT_8125`, `MISC.RXDV_GATED_EN` clearing, explicit single-queue reset (`RSS_CTRL_8125` / `Q_NUM_CTRL_8125` cleared so warm reboots from multi-queue OSes steer all unicast frames to RX Queue 0), dynamic link polling, batched TX doorbells with pending-TX re-kick and 2 s TX watchdog ring recovery, zero-drop TX deferral, and IOMMU-confined 128-entry TX/RX rings. The MAC address is read as Linux reads it (the factory backup register `0x19E0` on RTL8125 and later, ERI `0xE0` on RTL8168E-VL and later, else `IDR0-5`; a random locally administered one if none is valid) and written back into the receive filter. |
+| `net.dsvc` | Owns the `dosnet::NetStack` state machine, runs automatic DHCPv4 configuration when a NIC attaches, coalesces concurrent in-flight DNS queries per hostname, manages up to 384 TCP and 128 UDP client sockets over shared `IoRing` channels (256 MiB / 1024-handle quota), and enforces capability boundaries across endpoints. |
+| `dosnet` | Pure-Rust `no_std` network stack (`#![forbid(unsafe_code)]`): strict bounds-checked Ethernet II, ARP, IPv4, ICMPv4, UDP, DHCPv4, DNS (compression-pointer loop/depth protection, positive & 15 s negative caching, NODATA/NXDOMAIN fast-fail), RFC 9293/7323/5681/6928 TCP (IW10 congestion control, fast retransmit/recovery, zero-window persist probing, RST on unknown ports), and strict TLS 1.3. |
 
 ## Capability model
 
@@ -64,11 +64,12 @@ net = ["status"]                    # interface status only (read-only; the desk
   `net.icmp`).
 - `TcpStream::connect(client, ip, port, timeout_ms)` — open a zero-copy `IoRing`-backed TCP connection
   (32 KiB per-slot IPC buffers, RFC 7323 window scaling with 256 KiB buffers, Path-MTU-safe
-  `MSS = 1400` without `DF`, RFC 5681 fast retransmit and 20 ms delayed ACKs, dynamic
-  Jacobson/Karels SRTT/RTO, back-pressure TX queueing in `net.dsvc`, and unicast-verified +
-  proactive default-gateway ARP refresh; `read`, `write`, `close`).
+  `MSS = 1400` without `DF`, RFC 5681/6928 IW10 congestion control, fast retransmit/recovery,
+  20 ms delayed ACKs, zero-window persist probing, dynamic Jacobson/Karels SRTT/RTO, non-blocking
+  `try_write_start`/`poll_write` plus blocking `read`/`write`, back-pressure TX queueing in
+  `net.dsvc`, and unicast-verified + proactive default-gateway ARP refresh).
 - `UdpSocket::open(client, bind_port)` — open an `IoRing`-backed UDP socket (`send_to`,
-  `recv_from`).
+  non-blocking `try_send_to`, `recv_from`).
 - `random_bytes(out)` / `random_bytes_strict(out)` — backed by the kernel Fast-Key-Erasure ChaCha20
   CSPRNG (`SYS_GET_RANDOM`, ABI v14, seeded from `RDSEED`/`RDRAND` + `TPM2_GetRandom`).
 

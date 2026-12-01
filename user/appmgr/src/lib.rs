@@ -443,7 +443,7 @@ fn load_kept_apps(apps: &mut Vec<InstalledApp>) {
             continue;
         }
         let manifest_toml = format!(
-            "kind = \"app\"\nname = \"{}\"\ntitle = \"{}\"\nversion = \"kept\"\nbinary = \"dcmpl.dx\"\ndescription = \"Kept foreign {} app\"\npinned = false\n[permissions]\nrequired = [\"window\", \"gpu:render\"]\noptional = [\"files:read\", \"files:write\", \"net:client\"]\nprompt = []\n[quota]\nmemory = \"256M\"\nhandles = 512\nthreads = 32\n",
+            "kind = \"app\"\nname = \"{}\"\ntitle = \"{}\"\nversion = \"kept\"\nbinary = \"dcmpl.dx\"\ndescription = \"Kept foreign {} app\"\npinned = false\n[permissions]\nrequired = [\"window\", \"gpu:render\"]\noptional = [\"files:read\", \"files:write\", \"net:client\", \"audio:playback\"]\nprompt = []\n[quota]\nmemory = \"256M\"\nhandles = 512\nthreads = 32\n",
             name, title, pers
         );
         if let Ok(manifest) = dosapp::parse_manifest(manifest_toml.as_bytes()) {
@@ -893,7 +893,7 @@ impl AppMgr {
             .collect();
         let disp_title = if disp_title.is_empty() { name } else { disp_title.as_str() };
         let manifest_toml = format!(
-            "kind = \"app\"\nname = \"{}\"\ntitle = \"{}\"\nversion = \"kept\"\nbinary = \"dcmpl.dx\"\ndescription = \"Kept foreign {} app\"\npinned = false\n[permissions]\nrequired = [\"window\", \"gpu:render\"]\noptional = [\"files:read\", \"files:write\", \"net:client\"]\nprompt = []\n[quota]\nmemory = \"256M\"\nhandles = 512\nthreads = 32\n",
+            "kind = \"app\"\nname = \"{}\"\ntitle = \"{}\"\nversion = \"kept\"\nbinary = \"dcmpl.dx\"\ndescription = \"Kept foreign {} app\"\npinned = false\n[permissions]\nrequired = [\"window\", \"gpu:render\"]\noptional = [\"files:read\", \"files:write\", \"net:client\", \"audio:playback\"]\nprompt = []\n[quota]\nmemory = \"256M\"\nhandles = 512\nthreads = 32\n",
             name, disp_title, personality
         );
         let manifest = dosapp::parse_manifest(manifest_toml.as_bytes()).map_err(|_| sys::ERR_INVALID_ARGS)?;
@@ -985,7 +985,8 @@ impl AppMgr {
             | Permission::GpuRender.bit()
             | Permission::FilesRead.bit()
             | Permission::FilesWrite.bit()
-            | Permission::NetClient.bit();
+            | Permission::NetClient.bit()
+            | Permission::AudioPlayback.bit();
         self.spawn_kept_foreign(leaf, &fk, perms, &active)
     }
 

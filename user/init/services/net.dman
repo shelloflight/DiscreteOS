@@ -15,8 +15,8 @@ connect = ["devmgr.net", "clock.time"]
 namespace = ["*"]
 
 [quota]
-memory = "64M"
-handles = 256
+memory = "256M"
+handles = 1024
 threads = 4
 
 [restart]

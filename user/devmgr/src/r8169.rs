@@ -342,6 +342,7 @@ pub fn main(s: *const Startup) -> i32 {
     let mut logged_tx = false;
     let mut logged_rx = false;
     let mut logged_tx_stall = false;
+    let mut tx_stall_since: Option<u64> = None;
     let mut last_link_poll = sys::clock_ns();
 
     loop {
@@ -424,12 +425,56 @@ pub fn main(s: *const Startup) -> i32 {
             true
         });
         if tx_queued > 0 {
+            tx_stall_since = None;
+            logged_tx_stall = false;
+        }
+        if tx_queued > 0 || bridge.has_tx_pending() {
             fence(Ordering::SeqCst);
             if is_8125 {
                 mmio.w16(REG_TXPOLL_8125, 0x0001);
             } else {
                 mmio.w8(REG_TXPOLL_8168, 0x40);
             }
+        }
+        // TX watchdog: if a descriptor stays owned by hardware for >2s while link is up, reset
+        // the TX ring and re-enable the TX engine so a hardware hiccup never wedges TX forever.
+        if bridge.has_tx_pending() && tx_queued == 0 && link_up {
+            let since = *tx_stall_since.get_or_insert(now);
+            if now.saturating_sub(since) >= 2_000 * MS {
+                let desc_off = (OFF_TX_DESC + tx_cur * 16) as u64;
+                println!(
+                    "r8169: tx watchdog recovery (slot {} opts1={:#x} cmd={:#x} phy={:#x})",
+                    tx_cur,
+                    desc_dma.map.r32(desc_off),
+                    mmio.r8(REG_CMD),
+                    mmio.r8(REG_PHYSTATUS)
+                );
+                mmio.w8(REG_CMD, CMD_RX_EN);
+                libd::handle::sleep(MS);
+                for i in 0..RING_LEN {
+                    let o = (OFF_TX_DESC + i * 16) as u64;
+                    let eor = if i + 1 == RING_LEN { DESC_EOR } else { 0 };
+                    desc_dma.map.w32(o, eor);
+                    desc_dma.map.w32(o + 4, 0);
+                    desc_dma.map.w64(o + 8, 0);
+                }
+                tx_cur = 0;
+                fence(Ordering::SeqCst);
+                mmio.w8(REG_CFG9346, 0xC0);
+                mmio.w32(REG_TNPDS_LO, tx_base as u32);
+                mmio.w32(REG_TNPDS_HI, (tx_base >> 32) as u32);
+                mmio.w8(REG_CMD, CMD_RX_EN | CMD_TX_EN);
+                mmio.w8(REG_CFG9346, 0x00);
+                if is_8125 {
+                    mmio.w16(REG_TXPOLL_8125, 0x0001);
+                } else {
+                    mmio.w8(REG_TXPOLL_8168, 0x40);
+                }
+                tx_stall_since = None;
+                logged_tx_stall = false;
+            }
+        } else if !bridge.has_tx_pending() {
+            tx_stall_since = None;
         }
 
         loop {

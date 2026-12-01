@@ -397,8 +397,12 @@ pub struct TcpStream {
     next_id: u32,
     /// Active in-flight `RING_RECV` SQE id (0 if none). Reused across timed-out `read()` calls.
     recv_id: u32,
+    /// Active in-flight `RING_SEND` SQE id (0 if none).
+    send_id: u32,
     /// Unconsumed RX slice `(offset_in_slot, remaining)` or error stashed from a prior `RING_RECV`.
     stashed_rx: Option<Result<(usize, usize), i64>>,
+    /// Completed TX result stashed while polling CQEs (e.g. during a concurrent `read()`).
+    stashed_tx: Option<Result<usize, i64>>,
 }
 
 impl TcpStream {
@@ -439,7 +443,16 @@ impl TcpStream {
         if h.status != 0 {
             return Err(i64::from(h.status));
         }
-        Ok(Self { ch, sock_id: h.a as u32, ring, next_id: 1, recv_id: 0, stashed_rx: None })
+        Ok(Self {
+            ch,
+            sock_id: h.a as u32,
+            ring,
+            next_id: 1,
+            recv_id: 0,
+            send_id: 0,
+            stashed_rx: None,
+            stashed_tx: None,
+        })
     }
 
     fn drain_events(&self) -> bool {
@@ -457,8 +470,45 @@ impl TcpStream {
         let _ = sys::channel_write(self.ch, &m);
     }
 
-    /// Write bytes to the TCP stream via the shared-memory `IoRing`.
-    pub fn write(&mut self, data: &[u8]) -> Result<usize, i64> {
+    /// Harvest completed SQEs from the shared-memory CQ ring without blocking or touching `ch`.
+    fn poll_cq(&mut self) {
+        while let Some(cqe) = self.ring.pop_cq() {
+            if self.recv_id != 0 && cqe.id == self.recv_id {
+                self.recv_id = 0;
+                self.stashed_rx = Some(if cqe.status != 0 {
+                    Err(i64::from(cqe.status))
+                } else {
+                    Ok((0, (cqe.a as usize).min(SOCK_SLOT_BYTES as usize)))
+                });
+            } else if self.send_id != 0 && cqe.id == self.send_id {
+                self.send_id = 0;
+                self.stashed_tx = Some(if cqe.status != 0 {
+                    Err(i64::from(cqe.status))
+                } else {
+                    Ok(cqe.a as usize)
+                });
+            }
+        }
+    }
+
+    /// True if a non-blocking `try_write_start` submission is still in flight.
+    pub fn write_in_flight(&self) -> bool {
+        self.send_id != 0
+    }
+
+    /// Poll for completion of an in-flight `try_write_start` without blocking.
+    pub fn poll_write(&mut self) -> Option<Result<usize, i64>> {
+        self.poll_cq();
+        self.stashed_tx.take()
+    }
+
+    /// Submit up to one slot of TX bytes without waiting for completion.
+    /// Returns `Ok(submitted_bytes)` or `Err(ERR_SHOULD_WAIT)` if a TX SQE is already in flight.
+    pub fn try_write_start(&mut self, data: &[u8]) -> Result<usize, i64> {
+        self.poll_cq();
+        if self.send_id != 0 {
+            return Err(sys::ERR_SHOULD_WAIT);
+        }
         if data.is_empty() {
             return Ok(0);
         }
@@ -468,33 +518,48 @@ impl TcpStream {
         } else {
             return Err(sys::ERR_INVALID_ARGS);
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id.max(1);
+        self.next_id = id.wrapping_add(1).max(1);
         let sqe = Sqe { id, op: RING_SEND, a: u64::from(self.sock_id), b: 0, buf_off: 0, buf_len: n as u32 };
         if !self.ring.push_sq(sqe) {
             return Err(sys::ERR_SHOULD_WAIT);
         }
+        self.send_id = id;
         self.kick();
+        Ok(n)
+    }
 
+    /// Write bytes to the TCP stream via the shared-memory `IoRing`.
+    pub fn write(&mut self, data: &[u8]) -> Result<usize, i64> {
+        if data.is_empty() {
+            return Ok(0);
+        }
         let dl = sys::clock_ns().saturating_add(5_000 * MS);
+        // Wait for any previous async TX submission to finish before reusing TX slot 0.
+        while self.send_id != 0 {
+            self.poll_cq();
+            if self.send_id == 0 {
+                let _ = self.stashed_tx.take();
+                break;
+            }
+            let drained = self.drain_events();
+            if drained {
+                continue;
+            }
+            let now = sys::clock_ns();
+            if now >= dl {
+                return Err(sys::ERR_TIMED_OUT);
+            }
+            let _ = sys::object_wait(self.ch, sys::READABLE | sys::PEER_CLOSED, (dl - now).min(5 * MS));
+        }
+        let _ = self.stashed_tx.take();
+        let _ = self.try_write_start(data)?;
+
         loop {
             let drained = self.drain_events();
-            while let Some(cqe) = self.ring.pop_cq() {
-                if self.recv_id != 0 && cqe.id == self.recv_id {
-                    self.recv_id = 0;
-                    self.stashed_rx = Some(if cqe.status != 0 {
-                        Err(i64::from(cqe.status))
-                    } else {
-                        Ok((0, (cqe.a as usize).min(SOCK_SLOT_BYTES as usize)))
-                    });
-                    continue;
-                }
-                if cqe.id == id {
-                    if cqe.status != 0 {
-                        return Err(i64::from(cqe.status));
-                    }
-                    return Ok(cqe.a as usize);
-                }
+            self.poll_cq();
+            if let Some(res) = self.stashed_tx.take() {
+                return res;
             }
             if drained {
                 continue;
@@ -551,32 +616,30 @@ impl TcpStream {
 
         let dl = sys::clock_ns().saturating_add(u64::from(timeout_ms) * MS);
         loop {
-            let drained = self.drain_events();
-            while let Some(cqe) = self.ring.pop_cq() {
-                if cqe.id == self.recv_id {
-                    self.recv_id = 0;
-                    if cqe.status != 0 {
-                        return Err(i64::from(cqe.status));
-                    }
-                    let total = (cqe.a as usize).min(SOCK_SLOT_BYTES as usize);
-                    let got = total.min(dst.len());
-                    if got > 0
-                        && let Some(src) = self.ring.data(off, got as u32)
-                    {
-                        dst[..got].copy_from_slice(src);
-                    }
-                    if total > got {
-                        self.stashed_rx = Some(Ok((got, total - got)));
-                    }
-                    return Ok(got);
+            let drained = if timeout_ms > 0 { self.drain_events() } else { false };
+            self.poll_cq();
+            if let Some(res) = self.stashed_rx.take() {
+                let (pos, rem) = res?;
+                let got = rem.min(dst.len());
+                if got > 0
+                    && let Some(src) = self.ring.data(off + pos as u32, got as u32)
+                {
+                    dst[..got].copy_from_slice(src);
                 }
+                if rem > got {
+                    self.stashed_rx = Some(Ok((pos + got, rem - got)));
+                }
+                return Ok(got);
             }
             if drained {
                 continue;
             }
+            if timeout_ms == 0 {
+                return Err(sys::ERR_SHOULD_WAIT);
+            }
             let now = sys::clock_ns();
             if now >= dl {
-                return Err(if timeout_ms == 0 { sys::ERR_SHOULD_WAIT } else { sys::ERR_TIMED_OUT });
+                return Err(sys::ERR_TIMED_OUT);
             }
             if sys::object_wait(self.ch, sys::PEER_CLOSED, 0).is_ok() {
                 return Err(sys::ERR_PEER_CLOSED);
@@ -618,7 +681,9 @@ pub struct UdpSocket {
     ring: IoRing,
     next_id: u32,
     recv_id: u32,
+    send_id: u32,
     stashed_rx: Option<UdpRxResult>,
+    stashed_tx: Option<Result<usize, i64>>,
 }
 
 impl UdpSocket {
@@ -650,10 +715,48 @@ impl UdpSocket {
         if h.status != 0 {
             return Err(i64::from(h.status));
         }
-        Ok(Self { ch, sock_id: h.a as u32, ring, next_id: 1, recv_id: 0, stashed_rx: None })
+        Ok(Self {
+            ch,
+            sock_id: h.a as u32,
+            ring,
+            next_id: 1,
+            recv_id: 0,
+            send_id: 0,
+            stashed_rx: None,
+            stashed_tx: None,
+        })
     }
 
-    pub fn send_to(&mut self, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i64> {
+    fn poll_cq(&mut self) {
+        while let Some(cqe) = self.ring.pop_cq() {
+            if self.recv_id != 0 && cqe.id == self.recv_id {
+                self.recv_id = 0;
+                self.stashed_rx = Some(if cqe.status != 0 {
+                    Err(i64::from(cqe.status))
+                } else {
+                    let got = ((cqe.a & 0xFFFF) as usize).min(SOCK_SLOT_BYTES as usize);
+                    let rip = unpack_ipv4(cqe.a >> 16);
+                    let rport = ((cqe.a >> 48) & 0xFFFF) as u16;
+                    Ok((got, rip, rport))
+                });
+            } else if self.send_id != 0 && cqe.id == self.send_id {
+                self.send_id = 0;
+                self.stashed_tx = Some(if cqe.status != 0 {
+                    Err(i64::from(cqe.status))
+                } else {
+                    Ok(cqe.a as usize)
+                });
+            }
+        }
+    }
+
+    /// Submit one UDP datagram without blocking on completion.
+    /// Returns `Err(ERR_SHOULD_WAIT)` if a previous TX SQE is still draining in `net.dsvc`.
+    pub fn try_send_to(&mut self, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i64> {
+        self.poll_cq();
+        if self.send_id != 0 {
+            return Err(sys::ERR_SHOULD_WAIT);
+        }
         let n = data.len().min(1472);
         if let Some(dst) = self.ring.data_mut(0, n as u32) {
             dst.copy_from_slice(&data[..n]);
@@ -671,32 +774,34 @@ impl UdpSocket {
         if !self.ring.push_sq(sqe) {
             return Err(sys::ERR_SHOULD_WAIT);
         }
+        self.send_id = id;
         let mut m = [0u8; HEADER];
         Header { txid: 0, op: OP_SOCK_KICK, status: 0, a: u64::from(self.sock_id), b: 0 }.put(&mut m);
         let _ = sys::channel_write(self.ch, &m);
+        Ok(n)
+    }
+
+    pub fn send_to(&mut self, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i64> {
         let dl = sys::clock_ns().saturating_add(2_000 * MS);
+        while self.send_id != 0 {
+            self.poll_cq();
+            if self.send_id == 0 {
+                let _ = self.stashed_tx.take();
+                break;
+            }
+            if sys::clock_ns() >= dl {
+                return Err(sys::ERR_TIMED_OUT);
+            }
+            let _ = sys::object_wait(self.ch, sys::READABLE | sys::PEER_CLOSED, 5 * MS);
+        }
+        let _ = self.stashed_tx.take();
+        let _ = self.try_send_to(ip, port, data)?;
         loop {
             let mut tmp = [0u8; HEADER];
             while sys::channel_read(self.ch, &mut tmp, 0).is_ok() {}
-            while let Some(cqe) = self.ring.pop_cq() {
-                if self.recv_id != 0 && cqe.id == self.recv_id {
-                    self.recv_id = 0;
-                    self.stashed_rx = Some(if cqe.status != 0 {
-                        Err(i64::from(cqe.status))
-                    } else {
-                        let got = ((cqe.a & 0xFFFF) as usize).min(SOCK_SLOT_BYTES as usize);
-                        let rip = unpack_ipv4(cqe.a >> 16);
-                        let rport = ((cqe.a >> 48) & 0xFFFF) as u16;
-                        Ok((got, rip, rport))
-                    });
-                    continue;
-                }
-                if cqe.id == id {
-                    if cqe.status != 0 {
-                        return Err(i64::from(cqe.status));
-                    }
-                    return Ok(cqe.a as usize);
-                }
+            self.poll_cq();
+            if let Some(res) = self.stashed_tx.take() {
+                return res;
             }
             if sys::clock_ns() >= dl {
                 return Err(sys::ERR_TIMED_OUT);
@@ -732,24 +837,23 @@ impl UdpSocket {
         }
         let dl = sys::clock_ns().saturating_add(u64::from(timeout_ms) * MS);
         loop {
-            let mut tmp = [0u8; HEADER];
-            while sys::channel_read(self.ch, &mut tmp, 0).is_ok() {}
-            while let Some(cqe) = self.ring.pop_cq() {
-                if cqe.id == self.recv_id {
-                    self.recv_id = 0;
-                    if cqe.status != 0 {
-                        return Err(i64::from(cqe.status));
-                    }
-                    let got = ((cqe.a & 0xFFFF) as usize).min(dst.len()).min(SOCK_SLOT_BYTES as usize);
-                    let ip = unpack_ipv4(cqe.a >> 16);
-                    let port = ((cqe.a >> 48) & 0xFFFF) as u16;
-                    if got > 0
-                        && let Some(src) = self.ring.data(off, got as u32)
-                    {
-                        dst[..got].copy_from_slice(src);
-                    }
-                    return Ok((got, ip, port));
+            if timeout_ms > 0 {
+                let mut tmp = [0u8; HEADER];
+                while sys::channel_read(self.ch, &mut tmp, 0).is_ok() {}
+            }
+            self.poll_cq();
+            if let Some(res) = self.stashed_rx.take() {
+                let (total, ip, port) = res?;
+                let got = total.min(dst.len());
+                if got > 0
+                    && let Some(src) = self.ring.data(off, got as u32)
+                {
+                    dst[..got].copy_from_slice(src);
                 }
+                return Ok((got, ip, port));
+            }
+            if timeout_ms == 0 {
+                return Err(sys::ERR_SHOULD_WAIT);
             }
             let now = sys::clock_ns();
             if now >= dl {

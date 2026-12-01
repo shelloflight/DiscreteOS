@@ -21,7 +21,16 @@ use super::{EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, PState, Server};
 
 pub fn is_synthetic(abs: &[u8]) -> bool {
     let under = |d: &[u8]| abs == d || (abs.starts_with(d) && abs.get(d.len()) == Some(&b'/'));
-    (under(b"/proc") || under(b"/dev") || under(b"/sys") || matches!(abs, b"/etc/resolv.conf" | b"/etc/machine-id" | b"/var/lib/dbus/machine-id"))
+    if matches!(abs, b"/run/user/1000/pulse" | b"/run/user/1000/pulse/native") {
+        return libd::audio::playback_endpoint() != 0;
+    }
+    (under(b"/proc")
+        || under(b"/dev")
+        || under(b"/sys")
+        || matches!(
+            abs,
+            b"/etc/resolv.conf" | b"/etc/machine-id" | b"/var/lib/dbus/machine-id" | b"/etc/pulse/client.conf"
+        ))
         && !abs.starts_with(b"/dev/shm")
 }
 
@@ -220,6 +229,13 @@ fn sys_file(s: &Server, abs: &[u8]) -> Option<Vec<u8>> {
 fn etc_file(abs: &[u8]) -> Option<Vec<u8>> {
     match abs {
         b"/etc/resolv.conf" => Some(b"# D-CMPL: name lookups go through the D-OS resolver\nnameserver 127.0.0.53\noptions ndots:0 timeout:5 attempts:2\n".to_vec()),
+        b"/etc/pulse/client.conf" => {
+            if libd::audio::playback_endpoint() != 0 {
+                Some(b"# D-CMPL: PulseAudio routed to D-OS audio.dsvc\ndefault-server = unix:/run/user/1000/pulse/native\nautospawn = no\nenable-shm = no\nenable-memfd = no\n".to_vec())
+            } else {
+                Some(b"# D-CMPL: audio playback not granted\nautospawn = no\nenable-shm = no\nenable-memfd = no\n".to_vec())
+            }
+        }
         b"/etc/machine-id" | b"/var/lib/dbus/machine-id" => {
             static ID: libd::sync::Mutex<[u8; 16]> = libd::sync::Mutex::new([0; 16]);
             let mut g = ID.lock();
@@ -282,6 +298,15 @@ pub fn open(s: &Server, abs: &[u8], flags: u64) -> Result<Open, i64> {
             return Err(-EACCES);
         }
         return Ok(Open::synth_file(data, abs.to_vec()));
+    }
+    if abs == b"/run/user/1000/pulse" && libd::audio::playback_endpoint() != 0 {
+        if write {
+            return Err(-EISDIR);
+        }
+        return Ok(Open::synth_dir(dir(&[b"native"], &[]), abs.to_vec()));
+    }
+    if abs == b"/run/user/1000/pulse/native" && libd::audio::playback_endpoint() != 0 {
+        return Err(-ENXIO());
     }
     if abs == b"/sys" || abs.starts_with(b"/sys/") {
         if write {
@@ -460,6 +485,12 @@ pub fn stat(s: &Server, abs: &[u8], lstat: bool) -> Result<[u8; 144], i64> {
     }
     if let Some(d) = etc_file(abs) {
         return Ok(stat_mode(0o100_444, d.len() as u64, 0, 0, ino));
+    }
+    if abs == b"/run/user/1000/pulse" && libd::audio::playback_endpoint() != 0 {
+        return Ok(stat_mode(0o040_700, 0, 0, 0, ino));
+    }
+    if abs == b"/run/user/1000/pulse/native" && libd::audio::playback_endpoint() != 0 {
+        return Ok(stat_mode(0o140_700, 0, 0, 0, ino));
     }
     if abs == b"/sys" || abs.starts_with(b"/sys/") {
         if let Some(d) = sys_file(s, abs) {

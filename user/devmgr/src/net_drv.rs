@@ -237,6 +237,11 @@ impl NetBridge {
         }
     }
 
+    /// True when an outbound frame is retained waiting for hardware TX descriptor space.
+    pub fn has_tx_pending(&self) -> bool {
+        self.tx_pending.is_some()
+    }
+
     /// Drain pending outbound frames from `tx_ring`, invoking `tx_fn(frame) -> bool` for each.
     /// If `tx_fn` returns `false` (hardware TX ring momentarily full), retains the frame for the
     /// next drain cycle rather than dropping it. Returns the number of frames queued to hardware.

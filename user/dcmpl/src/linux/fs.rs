@@ -581,8 +581,19 @@ pub fn stat_mode(mode: u32, size: u64, modified: i64, created: i64, ino: u64) ->
     b
 }
 
+fn is_private_dir(path: &[u8]) -> bool {
+    path == b"/run/user/1000"
+        || path == b"/run/user/1000/pulse"
+        || path.ends_with(b"/run/user/1000")
+        || path.ends_with(b"/run/user/1000/pulse")
+        || path.ends_with(b"/.config/pulse")
+}
+
 fn stat_node(n: &Node, path: &[u8]) -> Result<[u8; 144], i64> {
     let st = n.stat().map_err(errno)?;
+    if st.kind == fp::KIND_DIR && is_private_dir(path) {
+        return Ok(stat_mode(0o040_700, st.size, st.modified, st.created, ino_of(path)));
+    }
     Ok(stat_buf(st.kind, st.size, st.modified, st.created, ino_of(path)))
 }
 
@@ -597,6 +608,7 @@ fn fstat_bytes(s: &Server, fd: u64) -> Result<[u8; 144], i64> {
         Kind::MemFd(m) => stat_mode(0o100_600, m.borrow().size, 0, 0, 0x3800 + m.borrow().id),
         Kind::EventFd { .. } | Kind::Epoll(_) | Kind::TimerFd(_) | Kind::Inotify { .. } => stat_mode(0o600, 0, 0, 0, anon),
         Kind::SynthFile { data, path } => stat_mode(0o100_444, data.len() as u64, 0, 0, ino_of(path)),
+        Kind::SynthDir { path, .. } if is_private_dir(path) => stat_mode(0o040_700, 0, 0, 0, ino_of(path)),
         Kind::SynthDir { path, .. } => stat_buf(fp::KIND_DIR, 0, 0, 0, ino_of(path)),
         Kind::File { node, path, .. } => stat_node(node, path)?,
     })

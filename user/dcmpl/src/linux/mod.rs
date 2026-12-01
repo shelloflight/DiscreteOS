@@ -34,6 +34,7 @@ mod elf;
 mod fs;
 pub mod mem;
 mod net;
+mod pulse;
 mod sock;
 mod vfs;
 mod wayland;
@@ -421,7 +422,10 @@ pub struct Server {
     pub cache: mem::PageCache,
     pub shm: fs::ShmFs,
     pub wl: Option<Rc<RefCell<wayland::Compositor>>>,
+    pub pa: Option<Rc<RefCell<pulse::PulseServer>>>,
     pub timers: Vec<(u64, alloc::rc::Weak<RefCell<fs::TimerFd>>)>,
+    /// AF_INET sockets with buffered or in-flight non-blocking TX data to pump on `KEY_NET`.
+    pub inet_tx: Vec<alloc::rc::Weak<RefCell<net::InetSock>>>,
     pub stub: Owned,
     pub cpus: u32,
     /// The syscall being served wrote to a broken pipe or socket: raise SIGPIPE after it.
@@ -472,6 +476,7 @@ const KEY_TERM: u64 = 1;
 const KEY_AWMI: u64 = 2;
 const KEY_NET: u64 = 3;
 const KEY_NET_WAKE: u64 = 4;
+const KEY_AUDIO: u64 = 5;
 
 fn space_key(id: u64, kind: u64) -> u64 {
     (id << 4) | kind
@@ -1662,8 +1667,10 @@ impl Server {
                 Ok(woken)
             }
             6 | 7 | 8 | 11 | 12 | 13 => {
-                // PI futexes: not here (callers fall back to plain futexes)
-                Ok(-ENOSYS)
+                // PI futexes: return EOPNOTSUPP (== ENOTSUP = 95) so musl's
+                // pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) reports ENOTSUP and callers
+                // (e.g. PulseAudio's pa_mutex_new) fall back to plain mutexes cleanly.
+                Ok(-EOPNOTSUPP)
             }
             _ => {
                 self.unsupported(202, "this futex operation");
@@ -2032,6 +2039,7 @@ impl Server {
             272 => -EPERM,  // unshare: no namespaces here
             308 => -EPERM,  // setns
             317 => -EINVAL, // seccomp: filters are not supported (callers run unsandboxed)
+            237..=239 => -ENOSYS, // mbind, set_mempolicy, get_mempolicy: single NUMA node
             334 => -ENOSYS, // rseq: libc falls back
             435 => -ENOSYS, // clone3: libc falls back to clone
             298 => -ENOENT, // perf_event_open
@@ -2400,6 +2408,14 @@ impl Server {
                 next = next.min(d);
             }
         }
+        if let Some(pa) = &self.pa
+            && pa.borrow().has_active_streams()
+        {
+            if pa.borrow_mut().pump() {
+                io_due = true;
+            }
+            next = next.min(now.saturating_add(15_000_000));
+        }
         if io_due {
             self.dirty = true;
         }
@@ -2623,6 +2639,9 @@ fn initial_env(extra: &[Vec<u8>]) -> Vec<Vec<u8>> {
     ] {
         set(&mut env, kv);
     }
+    if libd::audio::playback_endpoint() != 0 {
+        set(&mut env, b"PULSE_SERVER=unix:/run/user/1000/pulse/native");
+    }
     if let Some(pfx) = path::prefix() {
         let f = path::join_abs(pfx.as_bytes(), b".dcmpl/env");
         if let Ok(b) = path::read_file(&f, 64 * 1024) {
@@ -2747,7 +2766,9 @@ pub fn run(name: &[u8], cmdline: &[u8], extra_env: &[Vec<u8>]) -> i32 {
         cache: mem::PageCache::default(),
         shm: fs::ShmFs::default(),
         wl: None,
+        pa: None,
         timers: Vec::new(),
+        inet_tx: Vec::new(),
         stub,
         cpus: 4,
         sigpipe: false,
@@ -2805,6 +2826,7 @@ pub fn run(name: &[u8], cmdline: &[u8], extra_env: &[Vec<u8>]) -> i32 {
         start: None,
     });
     let awmi = libd::awmi::window_endpoint();
+    let audio_ep = libd::audio::playback_endpoint();
     let net_ep = libd::net::client_endpoint();
     let net_wake = if net_ep != 0 {
         srv.port.arm(net_ep, sys::READABLE, KEY_NET);
@@ -2846,6 +2868,7 @@ pub fn run(name: &[u8], cmdline: &[u8], extra_env: &[Vec<u8>]) -> i32 {
                 KEY_NET => {
                     let mut tmp = [0u8; 32];
                     while sys::channel_read(net_ep, &mut tmp, 0).is_ok() {}
+                    net::pump_tx(&mut srv);
                     srv.dirty = true;
                     srv.port.arm(net_ep, sys::READABLE, KEY_NET);
                 }
@@ -2856,6 +2879,17 @@ pub fn run(name: &[u8], cmdline: &[u8], extra_env: &[Vec<u8>]) -> i32 {
                     }
                     srv.dirty = true;
                 }
+                KEY_AUDIO => {
+                    if audio_ep != 0 {
+                        let mut tmp = [0u8; 32];
+                        while sys::channel_read(audio_ep, &mut tmp, 0).is_ok() {}
+                        srv.port.arm(audio_ep, sys::READABLE, KEY_AUDIO);
+                    }
+                    if let Some(pa) = srv.pa.clone() {
+                        pa.borrow_mut().pump();
+                    }
+                    srv.dirty = true;
+                }
                 _ => {}
             }
         }
@@ -2863,12 +2897,23 @@ pub fn run(name: &[u8], cmdline: &[u8], extra_env: &[Vec<u8>]) -> i32 {
         if awmi != 0 && srv.wl.as_ref().is_some_and(|w| w.borrow_mut().take_arm_request()) {
             srv.port.arm(awmi, sys::READABLE, KEY_AWMI);
         }
+        if audio_ep != 0 && srv.pa.as_ref().is_some_and(|p| p.borrow_mut().take_arm_request()) {
+            srv.port.arm(audio_ep, sys::READABLE, KEY_AUDIO);
+        }
         deadline = srv.expire();
         let mut rounds = 0;
         while srv.dirty && rounds < 8 {
             srv.dirty = false;
             if let Some(wl) = srv.wl.clone() {
                 wl.borrow_mut().pump();
+            }
+            if let Some(pa) = srv.pa.clone()
+                && pa.borrow_mut().pump()
+            {
+                srv.dirty = true;
+            }
+            if net::pump_tx(&mut srv) {
+                srv.dirty = true;
             }
             srv.retry_io();
             rounds += 1;

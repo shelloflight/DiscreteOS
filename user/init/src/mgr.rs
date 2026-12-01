@@ -1023,6 +1023,9 @@ impl Mgr {
         }
         // Wall-clock time is read-only and needed by both online (TLS) and offline foreign apps.
         add_ep("clock.time");
+        if (perms & (1 << 7)) != 0 {
+            add_ep("audio.playback");
+        }
         if (perms & (1 << 16)) != 0 {
             add_ep("net.client");
         }

@@ -19,6 +19,9 @@ const DELAYED_ACK_MS: u64 = 20;
 const MAX_RETRIES: u8 = 8;
 const FIN_WAIT2_MS: u64 = 2_000;
 const TIME_WAIT_MS: u64 = 500;
+const ZWP_INTERVAL_MS: u64 = 500;
+const INIT_CWND: usize = 10 * (DEFAULT_MSS as usize); // RFC 6928 IW10
+const MAX_BURST_SEGS: usize = 16;
 
 #[inline]
 pub fn seq_lt(a: u32, b: u32) -> bool {
@@ -93,6 +96,11 @@ pub struct TcpConn {
     pub peer_closed: bool,
     pub reset: bool,
     pub dup_acks: u8,
+    /// RFC 5681 congestion window and slow-start threshold (bytes).
+    pub cwnd: usize,
+    pub ssthresh: usize,
+    /// Next zero-window probe deadline (ms, 0 = inactive).
+    pub zwp_next_ms: u64,
     pub srtt_ms: u64,
     pub rttvar_ms: u64,
     pub rtt_probe: Option<(u32, u64)>,
@@ -137,6 +145,9 @@ impl TcpConn {
             peer_closed: false,
             reset: false,
             dup_acks: 0,
+            cwnd: INIT_CWND,
+            ssthresh: MAX_BUF,
+            zwp_next_ms: 0,
             srtt_ms: 0,
             rttvar_ms: 0,
             rtt_probe: None,
@@ -175,6 +186,9 @@ impl TcpConn {
             peer_closed: false,
             reset: false,
             dup_acks: 0,
+            cwnd: INIT_CWND,
+            ssthresh: MAX_BUF,
+            zwp_next_ms: 0,
             srtt_ms: 0,
             rttvar_ms: 0,
             rtt_probe: None,
@@ -349,7 +363,7 @@ impl TcpConn {
         }
     }
 
-    /// Flush unsent bytes (and queued FIN) up to the peer's receive window.
+    /// Flush unsent bytes (and queued FIN) up to the peer's receive window and congestion window.
     pub fn flush_tx(&mut self, now_ms: u64, out: &mut Vec<OutSegment>) {
         if !matches!(
             self.state,
@@ -358,14 +372,29 @@ impl TcpConn {
             return;
         }
         let mss = usize::from(self.peer_mss.clamp(536, DEFAULT_MSS));
+        let mut burst = 0usize;
         loop {
+            if burst >= MAX_BURST_SEGS {
+                break;
+            }
             let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
-            let wnd = (self.snd_wnd as usize).max(mss);
-            if in_flight >= self.tx_buf.len() || in_flight >= wnd {
+            if in_flight >= self.tx_buf.len() {
+                self.zwp_next_ms = 0;
+                break;
+            }
+            if self.snd_wnd == 0 {
+                if in_flight == 0 && self.zwp_next_ms == 0 {
+                    self.zwp_next_ms = now_ms.saturating_add(ZWP_INTERVAL_MS);
+                }
+                break;
+            }
+            self.zwp_next_ms = 0;
+            let eff_wnd = (self.snd_wnd as usize).min(self.cwnd.max(mss));
+            if in_flight >= eff_wnd {
                 break;
             }
             let rem_buf = self.tx_buf.len() - in_flight;
-            let rem_wnd = wnd - in_flight;
+            let rem_wnd = eff_wnd - in_flight;
             let chunk_len = rem_buf.min(rem_wnd).min(mss);
             if chunk_len == 0 {
                 break;
@@ -395,6 +424,7 @@ impl TcpConn {
                 self.rtt_probe = Some((self.snd_nxt, now_ms));
             }
             out.push(self.seg(seq, flags, None, None, payload));
+            burst += 1;
         }
 
         if self.fin_queued
@@ -534,6 +564,16 @@ impl TcpConn {
                 }
                 let drain = acked.min(self.tx_buf.len());
                 self.tx_buf.drain(..drain);
+                // RFC 5681 slow start / congestion avoidance.
+                if drain > 0 {
+                    let mss = usize::from(self.peer_mss.clamp(536, DEFAULT_MSS));
+                    if self.cwnd < self.ssthresh {
+                        self.cwnd = self.cwnd.saturating_add(drain.min(2 * mss)).min(MAX_BUF);
+                    } else {
+                        let inc = ((mss * mss) / self.cwnd.max(mss)).max(1);
+                        self.cwnd = self.cwnd.saturating_add(inc).min(MAX_BUF);
+                    }
+                }
                 self.last_tx_ms = if self.snd_una == self.snd_nxt { 0 } else { now_ms };
 
                 // Did the ACK cover our FIN?
@@ -557,9 +597,13 @@ impl TcpConn {
                 && self.snd_una != self.snd_nxt
                 && matches!(self.state, TcpState::Established | TcpState::FinWait1 | TcpState::CloseWait)
             {
-                // RFC 5681 Fast Retransmit on 3 duplicate ACKs.
+                // RFC 5681 Fast Retransmit & Fast Recovery on 3 duplicate ACKs.
                 self.dup_acks = self.dup_acks.saturating_add(1);
                 if self.dup_acks == 3 {
+                    let mss = usize::from(self.peer_mss.clamp(536, DEFAULT_MSS));
+                    let flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+                    self.ssthresh = (flight / 2).max(2 * mss);
+                    self.cwnd = self.ssthresh;
                     self.rtt_probe = None;
                     self.last_tx_ms = now_ms;
                     self.emit_retransmit_head(out);
@@ -653,6 +697,26 @@ impl TcpConn {
             self.state = TcpState::Closed;
             return;
         }
+        // Zero-window persist probe: prompt the peer for a window update when snd_wnd == 0.
+        if self.snd_wnd == 0
+            && self.zwp_next_ms != 0
+            && now_ms >= self.zwp_next_ms
+            && self.snd_una == self.snd_nxt
+            && !self.tx_buf.is_empty()
+            && matches!(self.state, TcpState::Established | TcpState::CloseWait)
+        {
+            let probe = self.seg(self.snd_una.wrapping_sub(1), TCP_ACK, None, None, Vec::new());
+            out.push(probe);
+            self.zwp_next_ms = now_ms.saturating_add(ZWP_INTERVAL_MS);
+            return;
+        }
+        // Drain remaining buffered TX if paced by MAX_BURST_SEGS.
+        if self.snd_wnd > 0
+            && !self.tx_buf.is_empty()
+            && (self.snd_nxt.wrapping_sub(self.snd_una) as usize) < self.tx_buf.len()
+        {
+            self.flush_tx(now_ms, out);
+        }
         if self.last_tx_ms == 0 || self.snd_una == self.snd_nxt {
             return;
         }
@@ -664,6 +728,10 @@ impl TcpConn {
             self.state = TcpState::Closed;
             return;
         }
+        let mss = usize::from(self.peer_mss.clamp(536, DEFAULT_MSS));
+        let flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        self.ssthresh = (flight / 2).max(2 * mss);
+        self.cwnd = (2 * mss).min(MAX_BUF);
         self.retries += 1;
         self.rtt_probe = None;
         self.rto_ms = (self.rto_ms * 2).min(MAX_RTO_MS);

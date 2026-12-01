@@ -563,10 +563,10 @@ impl Shell {
         }
         let (mine, theirs) = sys::channel_pair().map_err(|e| fail(&hs, e))?;
         hs.push(SpawnHandle { handle: theirs, rights: sys::RIGHTS_SAME, tag: tool::TAG_OUTPUT, reserved: 0 });
-        // Forward optional GUI (`awmi.window`) and 3D (`gpu.render`) endpoints to D-CMPL when held.
+        // Forward optional GUI (`awmi.window`), 3D (`gpu.render`), and audio playback (`audio.playback`) endpoints to D-CMPL when held.
         let mut ep_names = Vec::new();
         let mut ep_k = 0u32;
-        for ep_name in [b"awmi.window" as &[u8], b"gpu.render"] {
+        for ep_name in [b"awmi.window" as &[u8], b"gpu.render", b"audio.playback"] {
             let eh = svc::endpoint(ep_name);
             if eh != 0
                 && let Ok(dup) = sys::handle_duplicate(eh, sys::RIGHTS_SAME)

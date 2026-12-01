@@ -269,6 +269,7 @@ struct PendingDnsCall {
     ch: Handle,
     txid: u32,
     query_id: u16,
+    hostname: String,
     deadline_ms: u64,
 }
 
@@ -704,15 +705,29 @@ impl NetSvc {
                     Self::reply(ch, h.txid, h.op, sys::ERR_BAD_STATE as i32, 0, 0);
                     return;
                 };
-                let Some(qid) = nic.stack.start_dns_resolve(host, now) else {
-                    Self::reply(ch, h.txid, h.op, sys::ERR_BAD_STATE as i32, 0, 0);
-                    return;
+                // Coalesce concurrent lookups for the same hostname onto a single in-flight DNS
+                // query so bursty apps (e.g. browsers) do not send duplicate UDP queries or exhaust
+                // the pending query table.
+                let qid = if let Some(existing) = self
+                    .pending_dns
+                    .iter()
+                    .find(|d| d.hostname.eq_ignore_ascii_case(host))
+                    .map(|d| d.query_id)
+                {
+                    existing
+                } else {
+                    let Some(qid) = nic.stack.start_dns_resolve(host, now) else {
+                        Self::reply(ch, h.txid, h.op, sys::ERR_BAD_STATE as i32, 0, 0);
+                        return;
+                    };
+                    qid
                 };
                 self.pending_dns.push(PendingDnsCall {
                     client_id,
                     ch,
                     txid: h.txid,
                     query_id: qid,
+                    hostname: String::from(host),
                     deadline_ms: now.saturating_add(6_500),
                 });
             }
@@ -992,17 +1007,28 @@ impl NetSvc {
                 }
             }
 
-            // Complete DNS responses (both resolved and fast-fail NXDOMAIN).
+            // Complete DNS responses (both resolved and fast-fail NXDOMAIN/NODATA) for all
+            // coalesced waiters sharing `query_id`.
             while let Some(res) = nic.stack.poll_dns_result() {
-                if let Some(pos) = self.pending_dns.iter().position(|d| d.query_id == res.query_id) {
-                    let call = self.pending_dns.remove(pos);
-                    Self::reply(call.ch, call.txid, net::OP_DNS_RESOLVE, 0, net::pack_ipv4(res.ip), u64::from(res.ttl));
+                let mut k = 0;
+                while k < self.pending_dns.len() {
+                    if self.pending_dns[k].query_id == res.query_id {
+                        let call = self.pending_dns.remove(k);
+                        Self::reply(call.ch, call.txid, net::OP_DNS_RESOLVE, 0, net::pack_ipv4(res.ip), u64::from(res.ttl));
+                    } else {
+                        k += 1;
+                    }
                 }
             }
             while let Some(qid) = nic.stack.poll_dns_failed() {
-                if let Some(pos) = self.pending_dns.iter().position(|d| d.query_id == qid) {
-                    let call = self.pending_dns.remove(pos);
-                    Self::reply(call.ch, call.txid, net::OP_DNS_RESOLVE, sys::ERR_BAD_STATE as i32, 0, 0);
+                let mut k = 0;
+                while k < self.pending_dns.len() {
+                    if self.pending_dns[k].query_id == qid {
+                        let call = self.pending_dns.remove(k);
+                        Self::reply(call.ch, call.txid, net::OP_DNS_RESOLVE, sys::ERR_BAD_STATE as i32, 0, 0);
+                    } else {
+                        k += 1;
+                    }
                 }
             }
 

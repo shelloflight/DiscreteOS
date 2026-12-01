@@ -489,6 +489,9 @@ pub fn main(s: *const Startup) -> i32 {
             true
         });
         if tx_queued > 0 {
+            logged_tx_stall = false;
+        }
+        if tx_queued > 0 || bridge.has_tx_pending() {
             fence(Ordering::SeqCst);
             mmio.w32(txq + Q_DT, tx_tail as u32);
         }

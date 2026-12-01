@@ -12,19 +12,21 @@ use crate::tcp::{OutSegment, TcpConn, TcpState};
 use crate::wire::{
     ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, DHCP_ACK, DHCP_DISCOVER, DHCP_NAK, DHCP_OFFER,
     DHCP_REQUEST, ETH_TYPE_ARP, ETH_TYPE_IPV4, EthFrame, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST,
-    IcmpPacket, Ipv4Packet, PROTO_ICMP, PROTO_TCP, PROTO_UDP, TcpSegment, UdpPacket,
-    build_dhcp_packet, build_dns_query, build_eth, build_icmp_echo, build_ipv4, build_tcp_opts,
-    build_udp, parse_dhcp, parse_dns_response,
+    IcmpPacket, Ipv4Packet, PROTO_ICMP, PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN,
+    TcpSegment, UdpPacket, build_dhcp_packet, build_dns_query, build_eth, build_icmp_echo,
+    build_ipv4, build_tcp_opts, build_udp, parse_dhcp, parse_dns_response,
 };
 use crate::{IP_BROADCAST, IP_UNSPECIFIED, Ipv4Addr, MAC_BROADCAST, MacAddr};
 
-const MAX_TX_QUEUE: usize = 512;
-const MAX_TCP: usize = 256;
-const MAX_UDP: usize = 32;
-const MAX_UDP_RX: usize = 32;
+const MAX_TX_QUEUE: usize = 1024;
+const MAX_TCP: usize = 384;
+const MAX_UDP: usize = 128;
+const MAX_UDP_RX: usize = 64;
 const MAX_PINGS: usize = 16;
-const MAX_DNS_PENDING: usize = 32;
-const MAX_DNS_CACHE: usize = 128;
+const MAX_DNS_PENDING: usize = 128;
+const MAX_DNS_CACHE: usize = 512;
+const MAX_DNS_NEG_CACHE: usize = 256;
+const DNS_NEG_TTL_MS: u64 = 15_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DhcpState {
@@ -80,6 +82,11 @@ struct DnsCacheEntry {
     expires_ms: u64,
 }
 
+struct DnsNegCacheEntry {
+    hostname: String,
+    expires_ms: u64,
+}
+
 pub struct UdpSocket {
     pub id: u32,
     pub local_port: u16,
@@ -121,6 +128,7 @@ pub struct NetStack {
     dns_results: VecDeque<DnsResult>,
     dns_failed: VecDeque<u16>,
     dns_cache: Vec<DnsCacheEntry>,
+    dns_neg_cache: Vec<DnsNegCacheEntry>,
     next_sock_id: u32,
     next_ephemeral: u16,
     next_ip_id: u16,
@@ -162,6 +170,7 @@ impl NetStack {
             dns_results: VecDeque::new(),
             dns_failed: VecDeque::new(),
             dns_cache: Vec::new(),
+            dns_neg_cache: Vec::new(),
             next_sock_id: 1,
             next_ephemeral: 49152,
             next_ip_id: 1,
@@ -180,6 +189,7 @@ impl NetStack {
         self.custom_dns = dns != IP_UNSPECIFIED;
         self.dhcp_state = DhcpState::Bound;
         self.dns_cache.clear();
+        self.dns_neg_cache.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -204,6 +214,7 @@ impl NetStack {
         self.custom_dns = dns1 != IP_UNSPECIFIED || dns2 != IP_UNSPECIFIED;
         self.dhcp_state = DhcpState::Bound;
         self.dns_cache.clear();
+        self.dns_neg_cache.clear();
         // Announce our static IP via gratuitous ARP and pre-resolve the gateway MAC.
         if ip != IP_UNSPECIFIED {
             self.send_arp_request(ip);
@@ -236,6 +247,7 @@ impl NetStack {
             self.custom_dns = false;
         }
         self.dns_cache.clear();
+        self.dns_neg_cache.clear();
         // If we are already bound via DHCP and only changing DNS overrides, keep the live
         // lease up with zero downtime; otherwise (static->DHCP, unbound, or DNS reset/renew)
         // run DHCP discovery to obtain a fresh lease and router-assigned DNS.
@@ -249,6 +261,7 @@ impl NetStack {
         self.dns_port = if port == 0 { 53 } else { port };
         self.custom_dns = ip != IP_UNSPECIFIED;
         self.dns_cache.clear();
+        self.dns_neg_cache.clear();
     }
 
     fn next_rand(&mut self) -> u32 {
@@ -459,20 +472,30 @@ impl NetStack {
 
     // ---- DNS ------------------------------------------------------------------------------------
 
+    fn alloc_dns_id(&mut self) -> u16 {
+        for _ in 0..1024 {
+            let id = (self.next_rand() as u16).max(1);
+            if !self.dns_pending.iter().any(|d| d.id == id) {
+                return id;
+            }
+        }
+        (self.next_rand() as u16).max(1)
+    }
+
     pub fn start_dns_resolve(&mut self, hostname: &str, now_ms: u64) -> Option<u16> {
         if let Some(ip) = crate::parse_ipv4(hostname) {
-            let id = (self.next_rand() as u16).max(1);
+            let id = self.alloc_dns_id();
             self.dns_results.push_back(DnsResult { query_id: id, ip, ttl: 0 });
             return Some(id);
         }
-        // Check cache first.
+        // Check positive cache first.
         if let Some((ip, expires_ms)) = self
             .dns_cache
             .iter()
             .find(|c| c.hostname.eq_ignore_ascii_case(hostname) && c.expires_ms > now_ms)
             .map(|c| (c.ip, c.expires_ms))
         {
-            let id = (self.next_rand() as u16).max(1);
+            let id = self.alloc_dns_id();
             self.dns_results.push_back(DnsResult {
                 query_id: id,
                 ip,
@@ -480,15 +503,26 @@ impl NetStack {
             });
             return Some(id);
         }
+        // Check short negative cache (NXDOMAIN / NODATA) so invalid/IPv6-only hosts fail fast.
+        if self
+            .dns_neg_cache
+            .iter()
+            .any(|c| c.hostname.eq_ignore_ascii_case(hostname) && c.expires_ms > now_ms)
+        {
+            let id = self.alloc_dns_id();
+            self.dns_failed.push_back(id);
+            return Some(id);
+        }
         if self.ip == IP_UNSPECIFIED {
             return None;
         }
         let (server_ip, server_port) = self.dns_server_for(0)?;
-        let id = (self.next_rand() as u16).max(1);
+        let id = self.alloc_dns_id();
         let q = build_dns_query(id, hostname)?;
         let port = self.alloc_port();
         if self.dns_pending.len() >= MAX_DNS_PENDING {
-            self.dns_pending.remove(0);
+            let evicted = self.dns_pending.remove(0);
+            self.dns_failed.push_back(evicted.id);
         }
         self.dns_pending.push(PendingDns {
             id,
@@ -808,7 +842,11 @@ impl NetStack {
             let expected_id = self.dns_pending[pos].id;
             if let Some(ans) = parse_dns_response(udp.payload, expected_id) {
                 let req = self.dns_pending.remove(pos);
-                let ttl_ms = u64::from(ans.ttl.clamp(5, 3600)) * 1000;
+                let ttl_ms = u64::from(ans.ttl.clamp(10, 3600)) * 1000;
+                self.dns_neg_cache
+                    .retain(|c| !c.hostname.eq_ignore_ascii_case(&req.hostname));
+                self.dns_cache
+                    .retain(|c| !c.hostname.eq_ignore_ascii_case(&req.hostname));
                 if self.dns_cache.len() >= MAX_DNS_CACHE {
                     self.dns_cache.remove(0);
                 }
@@ -824,20 +862,30 @@ impl NetStack {
                 });
                 return;
             }
-            // Handle DNS error responses immediately: fail fast on NXDOMAIN (RCODE=3) so invalid
-            // hosts never hang for 6.5 s, and immediately fail over on SERVFAIL/NOTIMP/REFUSED.
+            // Handle DNS error / NODATA responses immediately: fail fast on NXDOMAIN (RCODE=3)
+            // or non-truncated NOERROR without an A record (e.g. AAAA-only / CNAME-only NODATA),
+            // and immediately fail over to the next server on SERVFAIL/NOTIMP/REFUSED/TC.
             if udp.payload.len() >= 12 {
                 let id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
                 let flags = u16::from_be_bytes([udp.payload[2], udp.payload[3]]);
                 let rcode = flags & 0x000F;
+                let truncated = (flags & 0x0200) != 0;
                 if id == expected_id && (flags & 0x8000) != 0 {
-                    let ancount = u16::from_be_bytes([udp.payload[6], udp.payload[7]]);
-                    if rcode == 3 || (rcode == 0 && ancount == 0) {
+                    if rcode == 3 || (rcode == 0 && !truncated) {
                         let req = self.dns_pending.remove(pos);
+                        self.dns_neg_cache
+                            .retain(|c| !c.hostname.eq_ignore_ascii_case(&req.hostname));
+                        if self.dns_neg_cache.len() >= MAX_DNS_NEG_CACHE {
+                            self.dns_neg_cache.remove(0);
+                        }
+                        self.dns_neg_cache.push(DnsNegCacheEntry {
+                            hostname: req.hostname,
+                            expires_ms: now_ms.saturating_add(DNS_NEG_TTL_MS),
+                        });
                         self.dns_failed.push_back(req.id);
                         return;
                     }
-                    if matches!(rcode, 2 | 4 | 5) {
+                    if matches!(rcode, 2 | 4 | 5) || truncated {
                         if self.dns_pending[pos].retries + 1 < DNS_ATTEMPTS {
                             self.dns_pending[pos].retries += 1;
                             self.dns_pending[pos].last_tx_ms = now_ms;
@@ -889,6 +937,29 @@ impl NetStack {
             });
         if let Some(i) = idx {
             self.tcp[i].on_segment(ip.src, &seg, iss, now_ms, &mut out);
+        } else if (seg.flags & TCP_RST) == 0 {
+            // RFC 9293 §3.5.2: send RST for segments targeting unknown/closed ports so peers stop
+            // retransmitting stale packets from closed connections.
+            let (seq, ack, flags) = if (seg.flags & TCP_ACK) != 0 {
+                (seg.ack, 0, TCP_RST)
+            } else {
+                let seg_len = (seg.payload.len() as u32)
+                    .wrapping_add(u32::from((seg.flags & TCP_SYN) != 0))
+                    .wrapping_add(u32::from((seg.flags & TCP_FIN) != 0));
+                (0, seg.seq.wrapping_add(seg_len), TCP_RST | TCP_ACK)
+            };
+            out.push(OutSegment {
+                dst_ip: ip.src,
+                src_port: seg.dst_port,
+                dst_port: seg.src_port,
+                seq,
+                ack,
+                flags,
+                window: 0,
+                mss: None,
+                wscale: None,
+                payload: Vec::new(),
+            });
         }
         self.emit_tcp_segments(&out, now_ms);
     }
@@ -908,6 +979,7 @@ impl NetStack {
         }
         self.pings.retain(|p| now_ms.saturating_sub(p.sent_ms) < 5_000);
         self.dns_cache.retain(|c| c.expires_ms > now_ms);
+        self.dns_neg_cache.retain(|c| c.expires_ms > now_ms);
 
         match self.dhcp_state {
             DhcpState::Discovering if now_ms.saturating_sub(self.dhcp_last_tx_ms) >= 1_500 => {

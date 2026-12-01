@@ -132,6 +132,7 @@ pref(\"browser.crashReports.unsubmittedCheck.enabled\", false);\n\
 pref(\"gfx.webrender.software\", true);\n\
 pref(\"layers.acceleration.disabled\", true);\n\
 pref(\"media.hardware-video-decoding.enabled\", false);\n\
+pref(\"media.cubeb.sandbox\", false);\n\
 pref(\"widget.dmabuf.force-enabled\", false);\n\
 pref(\"network.dns.disableIPv6\", true);\n\
 pref(\"dom.ipc.processCount\", 1);\n\
@@ -157,12 +158,13 @@ const CATALOG: &[CatalogApp] = &[CatalogApp {
     summary: "Mozilla's web browser (Extended Support Release), the Linux build from Alpine Linux, on Wayland.",
     release: "v3.21",
     repos: &["main", "community"],
-    packages: &["firefox-esr", "font-dejavu"],
+    packages: &["firefox-esr", "font-dejavu", "libpulse"],
     exe: "/usr/lib/firefox-esr/firefox-esr",
     args: &["--new-instance"],
     env: &[
         "MOZ_ENABLE_WAYLAND=1",
         "GDK_BACKEND=wayland",
+        "PULSE_SERVER=unix:/run/user/1000/pulse/native",
         "MOZ_DISABLE_CONTENT_SANDBOX=1",
         "MOZ_DISABLE_GMP_SANDBOX=1",
         "MOZ_DISABLE_RDD_SANDBOX=1",
@@ -754,7 +756,7 @@ fn install(app: &CatalogApp, p: &Shared, net_ep: Handle, clock_ep: Handle, appmg
 fn keep_app(ep: Handle, c: &CatalogApp) -> Result<(), String> {
     let exe = format!("{}{}", prefix_path(c.id), c.exe);
     appmgr::keep_foreign(ep, c.id, c.title, &exe, &prefix_path(c.id)).map_err(|e| format!("the Launcher refused it: {}", sys::status(e)))?;
-    for p in [Permission::NetClient, Permission::FilesRead, Permission::FilesWrite] {
+    for p in [Permission::NetClient, Permission::FilesRead, Permission::FilesWrite, Permission::AudioPlayback] {
         appmgr::set_perm(ep, c.id, p as u8, appmgr::DECISION_GRANTED).map_err(|e| format!("cannot grant {}: {}", p.as_str(), sys::status(e)))?;
     }
     Ok(())

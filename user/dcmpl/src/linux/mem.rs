@@ -195,7 +195,7 @@ fn shrink_vma(v: &mut Vma) {
         return;
     }
     let waste = vmo_sz - v.len;
-    if waste < (256 << 10) || waste < v.len / 4 {
+    if waste < (256 << 10) || (waste < (4 << 20) && waste < v.len / 8) {
         return;
     }
     let Ok(copy) = clone_vmo(v.vmo, v.vmo_off, v.len) else { return };
@@ -210,6 +210,30 @@ fn shrink_vma(v: &mut Vma) {
     sys::handle_close(v.vmo);
     v.vmo = copy;
     v.vmo_off = 0;
+}
+
+static OOM_LOGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn log_oom(op: &str, len: u64) {
+    if OOM_LOGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let proc_self = libd::startup_handle(sys::TAG_PROC_SELF);
+    if proc_self != 0
+        && let Ok(q) = sys::process_quota(proc_self)
+    {
+        libd::println!(
+            "dcmpl: {} ENOMEM (len={} KiB, mem={}/{} MiB, handles={}/{})",
+            op,
+            len >> 10,
+            q.used.memory >> 20,
+            q.limits.memory >> 20,
+            q.used.handles,
+            q.limits.handles,
+        );
+    } else {
+        libd::println!("dcmpl: {} ENOMEM (len={} KiB)", op, len >> 10);
+    }
 }
 
 impl Mm {
@@ -430,6 +454,17 @@ impl Drop for PageCache {
 }
 
 impl PageCache {
+    /// Drop cached file VMOs to release memory quota under allocation pressure.
+    /// Existing mappings still hold their own duplicated handles; future maps re-read the file.
+    pub fn evict_all(&mut self) -> u64 {
+        let freed = self.bytes;
+        for e in self.entries.drain(..) {
+            sys::handle_close(e.vmo);
+        }
+        self.bytes = 0;
+        freed
+    }
+
     /// The file was written: later mappings read it again.
     pub fn invalidate(&mut self, path: &[u8]) {
         let mut i = 0;
@@ -546,6 +581,36 @@ fn anon_vmo(len: u64) -> Result<Handle, i64> {
     sys::vmo_create(len).map_err(|_| -ENOMEM)
 }
 
+fn anon_vmo_reclaim(cache: &mut PageCache, len: u64) -> Result<Handle, i64> {
+    match anon_vmo(len) {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            if cache.evict_all() > 0
+                && let Ok(h) = anon_vmo(len)
+            {
+                return Ok(h);
+            }
+            log_oom("anon_vmo", len);
+            Err(e)
+        }
+    }
+}
+
+fn clone_vmo_reclaim(cache: &mut PageCache, h: Handle, off: u64, len: u64) -> Result<Handle, i64> {
+    match clone_vmo(h, off, len) {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            if cache.evict_all() > 0
+                && let Ok(c) = clone_vmo(h, off, len)
+            {
+                return Ok(c);
+            }
+            log_oom("clone_vmo", len);
+            Err(e)
+        }
+    }
+}
+
 pub fn mmap(s: &mut Server, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
     if len == 0 || !off.is_multiple_of(PAGE) {
         return -EINVAL;
@@ -615,8 +680,8 @@ pub fn mmap(s: &mut Server, addr: u64, len: u64, prot: u64, flags: u64, fd: i64,
         if prot & PROT_EXEC != 0 && (!jit() || shared) {
             return -EACCES;
         }
-        let make_anon = |n: u64| -> Result<(Handle, bool), i64> {
-            let v = anon_vmo(n)?;
+        let make_anon = |cache: &mut PageCache, n: u64| -> Result<(Handle, bool), i64> {
+            let v = anon_vmo_reclaim(cache, n)?;
             if prot & PROT_EXEC != 0 {
                 match sys::vmo_make_executable(v, vmex) {
                     Ok(x) => Ok((x, true)),
@@ -642,14 +707,14 @@ pub fn mmap(s: &mut Server, addr: u64, len: u64, prot: u64, flags: u64, fd: i64,
                     r as u64
                 }
             };
-            let mut mm = space.mm.borrow_mut();
             let mut at = 0;
             while at < len {
                 let n = (len - at).min(VMO_MAX);
-                let (v, cow) = match make_anon(n) {
+                let (v, cow) = match make_anon(&mut s.cache, n) {
                     Ok(x) => x,
                     Err(e) => return e,
                 };
+                let mut mm = space.mm.borrow_mut();
                 if place(&mut mm, root, Some(base + at), n, v, 0, prot, b"", 0, shared, cow, 0).is_err() {
                     sys::handle_close(v);
                     return -ENOMEM;
@@ -658,10 +723,12 @@ pub fn mmap(s: &mut Server, addr: u64, len: u64, prot: u64, flags: u64, fd: i64,
             }
             return base as i64;
         }
-        let (v, cow) = match make_anon(len) {
+        drop(mm);
+        let (v, cow) = match make_anon(&mut s.cache, len) {
             Ok(x) => x,
             Err(e) => return e,
         };
+        let mut mm = space.mm.borrow_mut();
         let r = place(&mut mm, root, want, len, v, 0, prot, if shared { b"/dev/zero (deleted)" } else { b"" }, 0, shared, cow, 0);
         return match r.or_else(|_| if fixed { Err(-ENOMEM) } else { place(&mut mm, root, None, len, v, 0, prot, b"", 0, shared, cow, 0) }) {
             Ok(a) => a as i64,
@@ -947,7 +1014,7 @@ pub fn mprotect(s: &mut Server, addr: u64, len: u64, prot: u64) -> i64 {
         if region == root || prot == 0 {
             continue; // unmapped memory outside reservations stays unmapped (ENOMEM on Linux)
         }
-        let Ok(v) = anon_vmo(b - a) else { return -ENOMEM };
+        let Ok(v) = anon_vmo_reclaim(&mut s.cache, b - a) else { return -ENOMEM };
         let (v, p) = if prot & PROT_EXEC != 0 {
             match sys::vmo_make_executable(v, vmex) {
                 Ok(x) => (x, prot), // the kernel took `v`
@@ -985,6 +1052,34 @@ pub fn madvise(s: &mut Server, addr: u64, len: u64, advice: u64) -> i64 {
     let mut mm = space.mm.borrow_mut();
     static ZERO: [u8; PAGE as usize] = [0; PAGE as usize];
     let mut probe = [0u8; 16384];
+    // For large private anonymous sub-ranges (>= 256 KiB), split the VMA so the discarded range
+    // can be replaced with a fresh uncommitted VMO and its physical frames returned to the PMM.
+    const SPLIT_MIN: u64 = 256 << 10;
+    if len >= SPLIT_MIN {
+        let mut splits: Vec<(u64, u64)> = Vec::new();
+        for v in &mm.vmas {
+            if v.start + v.len <= lo {
+                continue;
+            }
+            if v.start >= hi {
+                break;
+            }
+            if v.shared || v.memfile != 0 || v.prot & PROT_WRITE == 0 || v.prot & PROT_EXEC != 0 || v.cow {
+                continue;
+            }
+            let a = v.start.max(lo);
+            let b = (v.start + v.len).min(hi);
+            if b - a >= SPLIT_MIN && (a > v.start || b < v.start + v.len) {
+                splits.push((a, b));
+            }
+        }
+        for (a, b) in splits {
+            if mm.split_at(a) {
+                let _ = mm.split_at(b);
+            }
+        }
+    }
+    let mut replaced_edges: Vec<(u64, u64)> = Vec::new();
     for v in mm.vmas.iter_mut() {
         if v.start + v.len <= lo {
             continue;
@@ -1008,6 +1103,7 @@ pub fn madvise(s: &mut Server, addr: u64, len: u64, advice: u64) -> i64 {
                     let _ = sys::vmar_map(v.region, v.start - v.region_base, fresh, 0, v.len, perms(v.prot));
                     v.vmo = fresh;
                     v.vmo_off = 0;
+                    replaced_edges.push((a, b));
                     continue;
                 }
                 Err(_) => {
@@ -1034,6 +1130,13 @@ pub fn madvise(s: &mut Server, addr: u64, len: u64, advice: u64) -> i64 {
                 }
             }
             at += chunk as u64;
+        }
+    }
+    for (a, b) in replaced_edges {
+        for v in &mut mm.vmas {
+            if v.start + v.len == a || v.start == b {
+                shrink_vma(v);
+            }
         }
     }
     0
@@ -1064,25 +1167,95 @@ pub fn mremap(s: &mut Server, old: u64, old_len: u64, new_len: u64, flags: u64, 
     }
     let space = s.space();
     let root = space.vmar();
+    let old_end = match old.checked_add(old_len) {
+        Some(e) => e,
+        None => return -EINVAL,
+    };
     let mut mm = space.mm.borrow_mut();
-    let Some(i) = mm.vmas.iter().position(|v| v.start == old && v.len == old_len) else { return -ENOMEM };
-    let v = &mm.vmas[i];
-    if v.shared || v.memfile != 0 || v.prot & PROT_EXEC != 0 {
+    // Split boundaries so sub-range mremaps work cleanly, and collect contiguous private
+    // anonymous VMAs covering [old, old + old_len).
+    if !mm.split_at(old) || !mm.split_at(old_end) {
         return -ENOMEM;
     }
-    let Ok(copy) = clone_vmo(v.vmo, v.vmo_off, new_len.min(old_len)) else { return -ENOMEM };
-    // A bigger VMO: the old contents, then zero pages.
-    let grown = if new_len > old_len {
-        let g = clone_vmo(copy, 0, new_len);
-        sys::handle_close(copy);
-        match g {
-            Ok(g) => g,
-            Err(_) => return -ENOMEM,
+    let hits: Vec<usize> = (0..mm.vmas.len())
+        .filter(|&k| mm.vmas[k].start >= old && mm.vmas[k].start + mm.vmas[k].len <= old_end)
+        .collect();
+    if hits.is_empty() {
+        return -ENOMEM;
+    }
+    let mut cursor = old;
+    let prot = mm.vmas[hits[0]].prot;
+    let name = mm.vmas[hits[0]].name.clone();
+    for &k in &hits {
+        let v = &mm.vmas[k];
+        if v.start != cursor || v.shared || v.memfile != 0 || v.prot & PROT_EXEC != 0 || v.prot != prot {
+            return -ENOMEM;
+        }
+        cursor += v.len;
+    }
+    if cursor != old_end {
+        return -ENOMEM;
+    }
+    let grown = if hits.len() == 1 {
+        let v = &mm.vmas[hits[0]];
+        let vmo = v.vmo;
+        let voff = v.vmo_off;
+        let standalone = sys::vmo_size(vmo).ok() == Some(voff + old_len);
+        drop(mm);
+        if standalone {
+            // Fast path: grow in a single vmo_clone without double-charging old_len + new_len.
+            match clone_vmo_reclaim(&mut s.cache, vmo, voff, new_len) {
+                Ok(g) => g,
+                Err(_) => return -ENOMEM,
+            }
+        } else {
+            let Ok(copy) = clone_vmo_reclaim(&mut s.cache, vmo, voff, new_len.min(old_len)) else {
+                return -ENOMEM;
+            };
+            if new_len > old_len {
+                let g = clone_vmo_reclaim(&mut s.cache, copy, 0, new_len);
+                sys::handle_close(copy);
+                match g {
+                    Ok(g) => g,
+                    Err(_) => return -ENOMEM,
+                }
+            } else {
+                copy
+            }
         }
     } else {
-        copy
+        // Multi-VMA contiguous private anonymous range (e.g. split earlier by madvise/mprotect):
+        // create the new VMO and copy only non-zero pages across each segment.
+        let srcs: Vec<(Handle, u64, u64)> = hits.iter().map(|&k| (mm.vmas[k].vmo, mm.vmas[k].vmo_off, mm.vmas[k].len)).collect();
+        drop(mm);
+        let Ok(g) = anon_vmo_reclaim(&mut s.cache, new_len) else {
+            return -ENOMEM;
+        };
+        let mut buf = alloc::vec![0u8; 64 * 1024];
+        let mut dst_off = 0u64;
+        let copy_limit = new_len.min(old_len);
+        for (svmo, svoff, slen) in srcs {
+            let take = slen.min(copy_limit.saturating_sub(dst_off));
+            let mut done = 0u64;
+            while done < take {
+                let n = ((take - done) as usize).min(buf.len());
+                if sys::vmo_read(svmo, svoff + done, &mut buf[..n]) >= 0 {
+                    let mut p = 0usize;
+                    while p < n {
+                        let pn = (n - p).min(PAGE as usize);
+                        if buf[p..p + pn].iter().any(|&x| x != 0) {
+                            sys::vmo_write(g, dst_off + done + p as u64, &buf[p..p + pn]);
+                        }
+                        p += pn;
+                    }
+                }
+                done += n as u64;
+            }
+            dst_off += take;
+        }
+        g
     };
-    let (prot, name) = (v.prot, v.name.clone());
+    let mut mm = space.mm.borrow_mut();
     let at = if flags & FIXED != 0 {
         mm.remove_range(new_addr, new_addr + new_len);
         Some(new_addr)
@@ -1091,7 +1264,7 @@ pub fn mremap(s: &mut Server, old: u64, old_len: u64, new_len: u64, flags: u64, 
     };
     match place(&mut mm, root, at, new_len, grown, 0, prot, &name, 0, false, false, 0) {
         Ok(a) => {
-            mm.remove_range(old, old + old_len);
+            mm.remove_range(old, old_end);
             a as i64
         }
         Err(e) => {

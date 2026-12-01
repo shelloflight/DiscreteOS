@@ -249,6 +249,79 @@ int main(void) {
     (void)sys1(3, evfd);
     (void)sys1(3, ep);
     (void)sys1(3, sock);
+
+    /* 3. Verify PulseAudio socket is capability-gated (audio.playback not granted here). */
+    int psock = (int)sys3(41, 1, 1, 0);
+    struct sockaddr_un paddr;
+    for (size_t i = 0; i < sizeof(paddr); i++) ((uint8_t *)&paddr)[i] = 0;
+    paddr.sun_family = 1;
+    const char *ppath = "/run/user/1000/pulse/native";
+    for (size_t i = 0; ppath[i]; i++) paddr.sun_path[i] = ppath[i];
+    long prc = (psock >= 0) ? sys3(42, psock, (long)&paddr, (long)sizeof(paddr)) : -1;
+    if (psock >= 0) (void)sys1(3, psock);
+    int cfd = (int)sys3(2, (long)"/etc/pulse/client.conf", 0, 0);
+    char cbuf[256];
+    long clen = (cfd >= 0) ? sys3(0, cfd, (long)cbuf, sizeof(cbuf) - 1) : -1;
+    if (cfd >= 0) (void)sys1(3, cfd);
+    if (prc != -2 /* -ENOENT */ || clen <= 0) {
+        puts_fd("L4: pulse gate FAILED\n");
+        fails++;
+    } else {
+        puts_fd("L4: pulse gated ok\n");
+    }
+
+    /* 4. PI futex ops must return -EOPNOTSUPP (-95 == -ENOTSUP) so musl's
+     * pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) and PulseAudio pa_mutex_new() work. */
+    uint32_t pi_word = 0;
+    long pi_rc = sys6(202, (long)&pi_word, 6 /* FUTEX_LOCK_PI */, 0, 0, 0, 0);
+    if (pi_rc != -95) {
+        puts_fd("L4: futex PI errno FAILED\n");
+        fails++;
+    } else {
+        puts_fd("L4: futex PI EOPNOTSUPP ok\n");
+    }
+
+    /* 5. Large sub-range madvise(MADV_DONTNEED) + split-VMA mremap(MREMAP_MAYMOVE). */
+    uint8_t *big = (uint8_t *)sys6(9, 0, 512 * 1024, 3, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if ((long)big < 0) {
+        puts_fd("L4: mmap 512K FAILED\n");
+        fails++;
+    } else {
+        big[0] = 0x5A;
+        big[256 * 1024] = 0xCC;
+        big[512 * 1024 - 1] = 0xA5;
+        long mad = sys3(28, (long)(big + 128 * 1024), 256 * 1024, 4 /* MADV_DONTNEED */);
+        int mad_ok = (mad == 0 && big[0] == 0x5A && big[256 * 1024] == 0 && big[512 * 1024 - 1] == 0xA5);
+        uint8_t *grown = (uint8_t *)sys6(25, (long)big, 512 * 1024, 768 * 1024, 1 /* MREMAP_MAYMOVE */, 0, 0);
+        int remap_ok = ((long)grown > 0 && grown[0] == 0x5A && grown[256 * 1024] == 0 && grown[512 * 1024 - 1] == 0xA5 && grown[700 * 1024] == 0);
+        if ((long)grown > 0) (void)sys2(11, (long)grown, 768 * 1024);
+        else (void)sys2(11, (long)big, 512 * 1024);
+        if (!mad_ok || !remap_ok) {
+            puts_fd("L4: madvise/mremap FAILED\n");
+            fails++;
+        } else {
+            puts_fd("L4: madvise+mremap ok\n");
+        }
+    }
+
+    /* 6. AF_INET sockopts: IP_MTU reports 1500 and SOL_UDP UDP_SEGMENT returns -ENOPROTOOPT (-92). */
+    int usock = (int)sys3(41, 2 /* AF_INET */, 2 /* SOCK_DGRAM */, 0);
+    if (usock < 0) {
+        puts_fd("L4: inet dgram socket FAILED\n");
+        fails++;
+    } else {
+        uint32_t mtu = 0, mtulen = 4, seg = 1200;
+        long g_rc = sys6(55, usock, 0 /* SOL_IP */, 14 /* IP_MTU */, (long)&mtu, (long)&mtulen, 0);
+        long s_rc = sys6(54, usock, 17 /* SOL_UDP */, 103 /* UDP_SEGMENT */, (long)&seg, 4, 0);
+        (void)sys1(3, usock);
+        if (g_rc != 0 || mtu != 1500 || s_rc != -92) {
+            puts_fd("L4: inet sockopts FAILED\n");
+            fails++;
+        } else {
+            puts_fd("L4: inet sockopts ok\n");
+        }
+    }
+
     if (fails == 0) {
         puts_fd("L4: 0 checks failed\n");
         return 0;

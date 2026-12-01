@@ -10,14 +10,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::stack::{DhcpState, NetStack};
-use crate::tcp::TcpState;
+use crate::tcp::{TcpConn, TcpState};
 use crate::tls::server::{ServerKey, TEST_CA_SEED, TlsServer, make_test_rsa_bundle};
 use crate::tls::{TlsClient, TlsError};
 use crate::wire::{
     DHCP_ACK, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST, build_dhcp_packet, build_dns_query,
     build_eth, build_icmp_echo, build_ipv4, build_tcp, build_udp, parse_dhcp, parse_dns_response,
     ArpPacket, EthFrame, IcmpPacket, Ipv4Packet, TcpSegment, UdpPacket, ETH_TYPE_IPV4, PROTO_ICMP,
-    PROTO_TCP, PROTO_UDP, TCP_SYN,
+    PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_RST, TCP_SYN,
 };
 use crate::parse_ipv4;
 
@@ -762,4 +762,125 @@ fn gateway_arp_resists_lan_broadcast_poisoning_and_refreshes_proactively() {
     let rep_ip = build_ipv4(qip.dst, st.ip, PROTO_UDP, 3, 64, &rep_udp).unwrap();
     st.on_rx_frame(&build_eth(my_mac, gw_mac, ETH_TYPE_IPV4, &rep_ip), 275_020);
     assert_eq!(st.poll_dns_failed(), Some(qid));
+
+    // Second lookup for the same host hits the short negative cache with zero wire traffic.
+    let qid2 = st.start_dns_resolve("aaaa-only.example", 275_500).unwrap();
+    assert_eq!(st.poll_dns_failed(), Some(qid2));
+    assert!(st.poll_tx().is_none(), "negative cache hit must not send a UDP query");
+
+    // Incoming TCP SYN to an unknown/closed port elicits an RFC 9293 RST|ACK.
+    let syn = build_tcp([93, 184, 216, 34], st.ip, 443, 55555, 1000, 0, TCP_SYN, 65535, None, &[]).unwrap();
+    let syn_ip = build_ipv4([93, 184, 216, 34], st.ip, PROTO_TCP, 4, 64, &syn).unwrap();
+    st.on_rx_frame(&build_eth(my_mac, gw_mac, ETH_TYPE_IPV4, &syn_ip), 275_600);
+    let rst_frame = st.poll_tx().expect("expected RST frame for closed port");
+    let rst_eth = EthFrame::parse(&rst_frame).unwrap();
+    let rst_ip = Ipv4Packet::parse(rst_eth.payload).unwrap();
+    let rst_seg = TcpSegment::parse(rst_ip.src, rst_ip.dst, rst_ip.payload).unwrap();
+    assert_eq!(rst_seg.flags & (TCP_RST | TCP_ACK), TCP_RST | TCP_ACK);
+    assert_eq!(rst_seg.ack, 1001);
+}
+
+#[test]
+fn tcp_cwnd_and_zero_window_probing() {
+    let mut c = TcpConn::new_client(1, 50000, [10, 0, 2, 2], 443, 1000);
+    let mut out = Vec::new();
+    let _ = c.start_connect(0);
+
+    // Complete handshake with a large advertised peer window (64 KiB).
+    let syn_ack = TcpSegment {
+        src_port: 443,
+        dst_port: 50000,
+        seq: 5000,
+        ack: 1001,
+        flags: TCP_SYN | TCP_ACK,
+        window: 65535,
+        mss: Some(1400),
+        wscale: None,
+        payload: &[],
+    };
+    c.on_segment([10, 0, 2, 2], &syn_ack, 0, 10, &mut out);
+    assert_eq!(c.state, TcpState::Established);
+    out.clear();
+
+    // Queue 32 KiB: IW10 cwnd (14 KiB) limits initial flight to 10 MSS segments instead of dumping all 32 KiB.
+    let big = vec![0xABu8; 32 * 1024];
+    let queued = c.enqueue_tx(&big);
+    c.flush_tx(20, &mut out);
+    assert_eq!(queued, big.len());
+    assert_eq!(out.len(), 10, "IW10 cwnd should pace initial flight to 10 segments");
+    let initial_cwnd = c.cwnd;
+    out.clear();
+
+    // ACK the first 2 segments -> cwnd grows in slow start.
+    let ack1 = TcpSegment {
+        src_port: 443,
+        dst_port: 50000,
+        seq: 5001,
+        ack: 1001 + 2800,
+        flags: TCP_ACK,
+        window: 65535,
+        mss: None,
+        wscale: None,
+        payload: &[],
+    };
+    c.on_segment([10, 0, 2, 2], &ack1, 0, 40, &mut out);
+    assert!(c.cwnd > initial_cwnd, "slow start must grow cwnd on new ACKs");
+    out.clear();
+
+    // Three duplicate ACKs trigger Fast Retransmit and halve cwnd.
+    let before_loss = c.cwnd;
+    for k in 0..3 {
+        let dup = TcpSegment {
+            src_port: 443,
+            dst_port: 50000,
+            seq: 5001,
+            ack: 1001 + 2800,
+            flags: TCP_ACK,
+            window: 65535,
+            mss: None,
+            wscale: None,
+            payload: &[],
+        };
+        c.on_segment([10, 0, 2, 2], &dup, 0, 50 + k * 5, &mut out);
+    }
+    assert!(c.cwnd < before_loss, "3 dup-ACKs must reduce cwnd");
+    assert!(!out.is_empty(), "3 dup-ACKs must fast-retransmit head segment");
+    out.clear();
+
+    // Peer ACKs everything sent so far and advertises zero window -> no full segments sent, ZWP armed.
+    let snd_nxt = c.snd_nxt;
+    let zw = TcpSegment {
+        src_port: 443,
+        dst_port: 50000,
+        seq: 5001,
+        ack: snd_nxt,
+        flags: TCP_ACK,
+        window: 0,
+        mss: None,
+        wscale: None,
+        payload: &[],
+    };
+    c.on_segment([10, 0, 2, 2], &zw, 0, 100, &mut out);
+    assert!(out.is_empty(), "must not transmit full segments into a zero window");
+    // Advance past ZWP interval (500 ms) -> emits zero-window probe ACK.
+    c.tick(700, &mut out);
+    assert_eq!(out.len(), 1, "expected zero-window persist probe on tick");
+    assert_eq!(out[0].seq, snd_nxt.wrapping_sub(1));
+    assert!(out[0].payload.is_empty());
+    out.clear();
+
+    // Peer reopens window -> remaining queued bytes resume flowing.
+    let reopen = TcpSegment {
+        src_port: 443,
+        dst_port: 50000,
+        seq: 5001,
+        ack: snd_nxt,
+        flags: TCP_ACK,
+        window: 32768,
+        mss: None,
+        wscale: None,
+        payload: &[],
+    };
+    c.on_segment([10, 0, 2, 2], &reopen, 0, 720, &mut out);
+    assert!(!out.is_empty(), "reopening peer window must resume transmission");
 }

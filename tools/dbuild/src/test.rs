@@ -410,6 +410,7 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
         "L3: 0 checks failed",
         "L4: epoll+eventfd ok",
         "L4: wayland ok:",
+        "L4: pulse gated ok",
         "L4: 0 checks failed",
         "Hello from Linux (L5): processes, pipes and descriptor passing on D-CMPL",
         "L5: fork ok",
@@ -1554,6 +1555,25 @@ fn all_test_cases(has_w2: bool) -> Vec<TestCase> {
                 "Power: switching off",
             ])
             .forbid(&["KERNEL PANIC", "FAIL", "blocked DMA", "exited with code", "user fault"])
+            .post(PostCheck::AudioWav(440)),
+
+        TestCase::boot("audio-compat")
+            .def("SHELL")
+            .audio_wav()
+            .qemu(&["-device", "virtio-sound-pci,audiodev=snd0,iommu_platform=on"])
+            .timeout(60)
+            .must_exit()
+            .keys_vec(
+                convert_to_qemu_keys(&["run /esp/DOS/APPS/LAUDIO", "@~500", "power off"], 400),
+                "shell: ready",
+            )
+            .expect(&[
+                "virtio-snd: ready on pci-",
+                "audio: backend 'VirtIO Sound Out'",
+                "LAUDIO: pulse playback ok (440 Hz F32LE)",
+                "Power: switching off",
+            ])
+            .forbid(&["KERNEL PANIC", "FAIL", "blocked DMA", "user fault"])
             .post(PostCheck::AudioWav(440)),
 
         TestCase::boot("audio-usb")

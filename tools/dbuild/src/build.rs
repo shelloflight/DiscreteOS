@@ -806,6 +806,9 @@ pub fn build_image(env: &Env, opts: &BuildOpts) -> Result<BuildResult, String> {
         if let Some(ld) = all_programs.iter().find(|p| p.name == "ld-linux-x86-64.so.2") {
             extra_files.push(("DOS/APPS/LDL3.SO".into(), ld.path.clone()));
         }
+        if let Some(la) = all_programs.iter().find(|p| p.name == "laudio") {
+            extra_files.push(("DOS/APPS/LAUDIO".into(), la.path.clone()));
+        }
     }
 
     if opts.kernel_test.as_deref() == Some("SERVICES") {
@@ -2018,6 +2021,10 @@ fn build_compat(env: &Env, out_dir: &Path, quiet: bool) -> Result<(Vec<ProgramEn
     // L5: static Linux ELF (processes: fork, execve, wait4, pipes, descriptor passing)
     let l5 = build_linux_compat(env, clang, lld, &src.join("linux/l5.c"), &out, "l5", quiet)?;
     progs.push(ProgramEntry { name: "l5".into(), path: l5 });
+
+    // LAUDIO: static Linux ELF (PulseAudio native protocol playback test)
+    let laudio = build_linux_compat(env, clang, lld, &src.join("linux/laudio.c"), &out, "laudio", quiet)?;
+    progs.push(ProgramEntry { name: "laudio".into(), path: laudio });
 
     Ok((progs, has_w2))
 }
